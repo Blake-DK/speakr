@@ -257,20 +257,58 @@
 
                     <!-- Recordings -->
                     <section v-if="tab === 'recordings'" data-studio-section="recordings">
-                        <div v-if="can.add_recording" class="mb-5 p-4 rounded-lg border-2 border-dashed text-center"
-                             :class="recordingDrag ? 'border-[var(--border-focus)] bg-[var(--bg-tertiary)]' : 'border-[var(--border-primary)]'"
-                             @dragover.prevent="recordingDrag = true" @dragleave.prevent="recordingDrag = false"
-                             @drop.prevent="onRecordingDrop">
-                            <button type="button" class="btn btn--primary" data-studio-add-recording @click="pickRecordings">
-                                <i class="fas fa-upload" aria-hidden="true"></i>
-                                <span v-text="st('studio.project.recordings.add')"></span>
-                            </button>
-                            <p class="mt-2 text-xs text-[var(--text-muted)]" v-text="st('studio.project.recordings.addHint')"></p>
-                            <p class="text-xs text-[var(--text-muted)] hidden sm:block" v-text="st('studio.project.recordings.dropHere')"></p>
+                        <!-- Two boxes, then Upload: the recording, and its Teams transcript (optional).
+                             A file dropped on either box goes to the box it belongs in. -->
+                        <div v-if="can.add_recording" class="mb-5" data-studio-add-recording-form>
+                            <div class="grid gap-3 sm:grid-cols-2">
+                                <div class="p-4 rounded-lg border-2 border-dashed text-center" data-studio-recording-box
+                                     :class="recordingDrag ? 'border-[var(--border-focus)] bg-[var(--bg-tertiary)]' : 'border-[var(--border-primary)]'"
+                                     @dragover.prevent="recordingDrag = true" @dragleave.prevent="recordingDrag = false"
+                                     @drop.prevent="onChosenDrop">
+                                    <p class="font-medium mb-2" v-text="st('studio.project.recordings.boxRecording')"></p>
+                                    <p v-if="chosen.file" class="text-sm break-words mb-2">
+                                        <span v-text="chosen.file.name"></span>
+                                        <button type="button" class="btn btn--sm ml-1" :aria-label="st('studio.project.recordings.remove')" @click="clearRecording">
+                                            <i class="fas fa-times" aria-hidden="true"></i>
+                                        </button>
+                                    </p>
+                                    <button type="button" class="btn" data-studio-add-recording @click="pickRecordings">
+                                        <i class="fas fa-film" aria-hidden="true"></i>
+                                        <span v-text="st(chosen.file ? 'studio.project.recordings.chooseOther' : 'studio.project.recordings.chooseRecording')"></span>
+                                    </button>
+                                    <p class="mt-2 text-xs text-[var(--text-muted)] hidden sm:block" v-text="st('studio.project.recordings.dropOne')"></p>
+                                </div>
+                                <div class="p-4 rounded-lg border-2 border-dashed text-center" data-studio-transcript-box
+                                     :class="transcriptDrag ? 'border-[var(--border-focus)] bg-[var(--bg-tertiary)]' : 'border-[var(--border-primary)]'"
+                                     @dragover.prevent="transcriptDrag = true" @dragleave.prevent="transcriptDrag = false"
+                                     @drop.prevent="onChosenDrop">
+                                    <p class="font-medium mb-2" v-text="st('studio.project.recordings.boxTranscript')"></p>
+                                    <p v-if="chosen.vtt" class="text-sm break-words mb-2"
+                                       :class="chosen.error ? 'text-[var(--text-danger)]' : ''">
+                                        <span v-text="chosen.error || st('studio.project.recordings.transcriptChosen', { name: chosen.vtt.name, speakers: chosen.speakers })"></span>
+                                        <button type="button" class="btn btn--sm ml-1" :aria-label="st('studio.project.recordings.remove')" @click="clearTranscript">
+                                            <i class="fas fa-times" aria-hidden="true"></i>
+                                        </button>
+                                    </p>
+                                    <button type="button" class="btn" data-studio-add-transcript @click="pickTranscript">
+                                        <i class="fas fa-users" aria-hidden="true"></i>
+                                        <span v-text="st(chosen.vtt ? 'studio.project.recordings.chooseOther' : 'studio.project.recordings.chooseTranscript')"></span>
+                                    </button>
+                                    <p class="mt-2 text-xs text-[var(--text-muted)]" v-text="st('studio.project.recordings.transcriptHint')"></p>
+                                </div>
+                            </div>
+                            <div class="mt-3 flex flex-wrap items-center gap-3">
+                                <button type="button" class="btn btn--primary" data-studio-upload :disabled="!canUpload" @click="submitUpload">
+                                    <i class="fas fa-upload" aria-hidden="true"></i>
+                                    <span v-text="st('studio.project.recordings.upload')"></span>
+                                </button>
+                                <span class="text-xs text-[var(--text-muted)]"
+                                      v-text="st(chosen.segments ? 'studio.project.recordings.uploadWithTeams' : 'studio.project.recordings.addHint')"></span>
+                            </div>
                             <!-- !hidden on the file choosers: the UI themes cards, focus and workspace
                                  give every input of the page display:block. -->
-                            <input ref="recordingInput" type="file" class="!hidden" accept="audio/*,video/*,.vtt,text/vtt" multiple
-                                   @change="onRecordingFiles">
+                            <input ref="recordingInput" type="file" class="!hidden" accept="audio/*,video/*" @change="onChosenFiles">
+                            <input ref="transcriptInput" type="file" class="!hidden" accept=".vtt,text/vtt" @change="onChosenFiles">
                         </div>
                         <ul v-if="uploads.length" class="mb-4 space-y-1 text-sm" aria-live="polite">
                             <li v-for="(item, index) in uploads" :key="index"

@@ -120,7 +120,11 @@
                 const hiddenRecordings = ref({ count: 0, owners: [] });
                 const uploads = ref([]);
                 const recordingInput = ref(null);
+                const transcriptInput = ref(null);
                 const recordingDrag = ref(false);
+                const transcriptDrag = ref(false);
+                // The two boxes above Upload: the recording, and its Teams transcript (optional).
+                const chosen = reactive({ file: null, vtt: null, segments: null, speakers: 0, error: '' });
                 let pollTimer = null;
 
                 async function loadRecordings() {
@@ -220,6 +224,10 @@
                     if (recordingInput.value) recordingInput.value.click();
                 }
 
+                function pickTranscript() {
+                    if (transcriptInput.value) transcriptInput.value.click();
+                }
+
                 async function folderForUpload() {
                     const res = await api.request('POST', `/api/studio/projects/${projectId}/recording-folder`);
                     if (res.ok && res.data && res.data.folder_id) return res.data.folder_id;
@@ -263,74 +271,62 @@
                     });
                 }
 
-                // A .vtt picked or dropped with recordings goes with the recording of the same name
-                // ("Meeting.mp4" + "Meeting.vtt"), or with the only recording when there is one.
-                function isVtt(file) {
-                    return /\.vtt$/i.test(file.name);
-                }
-
-                function baseName(file) {
-                    return file.name.replace(/\.[^.]*$/, '').toLowerCase();
-                }
-
-                function pairTranscripts(files) {
-                    const media = files.filter(f => !isVtt(f));
-                    const vtts = files.filter(isVtt);
-                    const pairs = media.map(file => ({ file, vtt: null }));
-                    const left = [];
-                    for (const vtt of vtts) {
-                        const pair = pairs.find(p => !p.vtt && baseName(p.file) === baseName(vtt));
-                        if (pair) pair.vtt = vtt;
-                        else left.push(vtt);
-                    }
-                    if (left.length === 1 && pairs.length === 1 && !pairs[0].vtt) pairs[0].vtt = left.pop();
-                    return { pairs, unpaired: left };
-                }
-
-                async function uploadRecordings(fileList) {
-                    const { pairs, unpaired } = pairTranscripts(Array.from(fileList || []));
-                    const failed = unpaired.map(vtt => reactive({ name: vtt.name, state: 'failed', error: st('studio.project.recordings.teamsUnpaired') }));
-                    const sends = [];
-                    for (const pair of pairs) {
-                        const item = reactive({ name: pair.file.name, percent: 0, state: 'uploading', error: '', speakers: 0 });
-                        let segments = null;
-                        if (pair.vtt) {
-                            segments = window.studioTeamsTranscript.parseTeamsVtt(await pair.vtt.text());
-                            if (!segments.length) {
-                                item.state = 'failed';
-                                item.error = st('studio.project.recordings.teamsNotTeams', { name: pair.vtt.name });
-                                failed.push(item);
-                                continue;
-                            }
-                            item.speakers = new Set(segments.map(s => s.speaker)).size;
+                // Whatever is picked or dropped on either box goes where it belongs: a .vtt into the
+                // transcript box, anything else into the recording box.
+                async function choose(fileList) {
+                    for (const file of Array.from(fileList || [])) {
+                        if (!/\.vtt$/i.test(file.name)) {
+                            chosen.file = file;
+                            continue;
                         }
-                        sends.push({ file: pair.file, item, segments });
+                        const segments = window.studioTeamsTranscript.parseTeamsVtt(await file.text());
+                        chosen.vtt = file;
+                        chosen.segments = segments.length ? segments : null;
+                        chosen.speakers = new Set(segments.map(x => x.speaker)).size;
+                        chosen.error = segments.length ? '' : st('studio.project.recordings.teamsNotTeams', { name: file.name });
                     }
-                    uploads.value = uploads.value.filter(u => u.state !== 'done').concat(failed, sends.map(s => s.item));
-                    if (!sends.length) return;
+                }
+
+                function clearRecording() {
+                    chosen.file = null;
+                }
+
+                function clearTranscript() {
+                    Object.assign(chosen, { vtt: null, segments: null, speakers: 0, error: '' });
+                }
+
+                const canUpload = computed(() => !!chosen.file && !chosen.error);
+
+                async function submitUpload() {
+                    if (!canUpload.value) return;
+                    const { file, segments, speakers } = chosen;
+                    clearRecording();
+                    clearTranscript();
+                    const item = reactive({ name: file.name, percent: 0, state: 'uploading', error: '', speakers: segments ? speakers : 0 });
+                    uploads.value = uploads.value.filter(u => u.state !== 'done').concat([item]);
                     let folderId;
                     try {
                         folderId = await folderForUpload();
                     } catch (err) {
-                        say(err.message, true);
+                        item.state = 'failed';
+                        item.error = err.message;
                         return;
                     }
-                    for (const send of sends) {
-                        await sendRecording(send.file, folderId, send.item, send.segments);
-                    }
+                    await sendRecording(file, folderId, item, segments);
                     await loadProject();
                     await loadRecordings();
                 }
 
-                function onRecordingFiles(event) {
-                    uploadRecordings(event.target.files);
+                function onChosenFiles(event) {
+                    choose(event.target.files);
                     event.target.value = '';
                 }
 
-                function onRecordingDrop(event) {
+                function onChosenDrop(event) {
                     recordingDrag.value = false;
+                    transcriptDrag.value = false;
                     if (!can.value.add_recording) return;
-                    uploadRecordings(event.dataTransfer && event.dataTransfer.files);
+                    choose(event.dataTransfer && event.dataTransfer.files);
                 }
 
                 // --- materials -----------------------------------------------
@@ -706,7 +702,8 @@
                     editing, saving, draft, startEdit, saveDetails, deleteProject,
                     recordings, hiddenRecordings, hiddenRecordingsLine,
                     uploads, recordingInput, recordingDrag, statusLabel, statusClass, uploadLine,
-                    pickRecordings, onRecordingFiles, onRecordingDrop,
+                    pickRecordings, pickTranscript, transcriptInput, transcriptDrag, chosen, canUpload,
+                    onChosenFiles, onChosenDrop, clearRecording, clearTranscript, submitUpload,
                     teamsInput, pickTeamsTranscript, onTeamsFile,
                     materials, materialInput, materialDrag, materialUploading, materialRefused, openText,
                     pickMaterials, onMaterialFiles, onMaterialDrop, materialUrl, materialIcon, materialMeta,

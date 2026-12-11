@@ -87,9 +87,7 @@
         "deleted": "The project was deleted."
       },
       "recordings": {
-        "add": "Add recording",
-        "addHint": "Audio or video. It is transcribed with the project's hints, in the recordings queue. Add a Teams meeting's .vtt transcript with its video to use the Teams transcript, with everyone's names, instead.",
-        "dropHere": "Drop audio or video files here",
+        "addHint": "It is transcribed with the project's hints, in the recordings queue.",
         "empty": "No recordings in this project yet.",
         "hiddenAll": "{{count}} recordings in this project belong to {{owners}}. You cannot open them.",
         "hiddenSome": "{{count}} more recordings in this project belong to {{owners}}. You cannot open them.",
@@ -118,7 +116,17 @@
         "teamsDone": "“{{title}}” now has the Teams transcript with {{speakers}} speakers. The summary is being written again.",
         "uploadingWithTeams": "Uploading {{name}} with its Teams transcript… {{percent}}",
         "queuedWithTeams": "{{name}}: queued, using its Teams transcript ({{speakers}} speakers); summarised once.",
-        "teamsUnpaired": "No recording to go with it. Add the .vtt together with its meeting's video, or use the Teams transcript button on a recording."
+        "boxRecording": "1. The recording",
+        "boxTranscript": "2. Its Teams transcript (optional)",
+        "chooseRecording": "Choose video or audio",
+        "chooseTranscript": "Choose .vtt",
+        "chooseOther": "Choose another",
+        "remove": "Remove",
+        "dropOne": "or drop the file here",
+        "transcriptHint": "In Teams: the meeting's Transcript, then Download as .vtt. With it, everyone's names are used and nothing waits on transcription.",
+        "transcriptChosen": "{{name}} ({{speakers}} speakers)",
+        "upload": "Upload",
+        "uploadWithTeams": "The Teams transcript is used instead of transcribing; the summary is written once."
       },
       "materials": {
         "add": "Add materials",
