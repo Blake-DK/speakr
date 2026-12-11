@@ -131,6 +131,11 @@ def test_the_job_uses_the_teams_transcript_once_and_summarises_once(world, tmp_p
         title, summary = _transcribe(recording_id, path, speech_to_text)
     finally:
         os.remove(path)
+        # The job records the minutes as usage; that row would keep the test's user (PostgreSQL).
+        from src.models import TranscriptionUsage
+        db.session.rollback()
+        TranscriptionUsage.query.filter_by(user_id=owner).delete(synchronize_session=False)
+        db.session.commit()
     speech_to_text.transcribe.assert_not_called()
     assert title.call_count == 1 and summary.call_count == 1
     db.session.expire_all()
