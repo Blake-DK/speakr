@@ -88,7 +88,7 @@
       },
       "recordings": {
         "add": "Add recording",
-        "addHint": "Audio or video. It is transcribed with the project's hints, in the recordings queue.",
+        "addHint": "Audio or video. It is transcribed with the project's hints, in the recordings queue. Add a Teams meeting's .vtt transcript with its video to use the Teams transcript, with everyone's names, instead.",
         "dropHere": "Drop audio or video files here",
         "empty": "No recordings in this project yet.",
         "hiddenAll": "{{count}} recordings in this project belong to {{owners}}. You cannot open them.",
@@ -115,7 +115,10 @@
         "teamsConfirmTitle": "Replace the transcript?",
         "teamsConfirm": "The transcript of “{{title}}” is replaced by the Teams transcript ({{lines}} lines, {{speakers}} speakers), and the summary is written again.",
         "teamsReplace": "Replace",
-        "teamsDone": "“{{title}}” now has the Teams transcript with {{speakers}} speakers. The summary is being written again."
+        "teamsDone": "“{{title}}” now has the Teams transcript with {{speakers}} speakers. The summary is being written again.",
+        "uploadingWithTeams": "Uploading {{name}} with its Teams transcript… {{percent}}",
+        "queuedWithTeams": "{{name}}: queued, using its Teams transcript ({{speakers}} speakers); summarised once.",
+        "teamsUnpaired": "No recording to go with it. Add the .vtt together with its meeting's video, or use the Teams transcript button on a recording."
       },
       "materials": {
         "add": "Add materials",
@@ -247,7 +250,8 @@
       "personNotFound": "Nobody is called “{{name}}”.",
       "peopleNotAllowed": "One of the people could not be found.",
       "tooManyPeople": "A project can be shared with at most {{max}} people.",
-      "folderHasSubfolders": "The project's folder has folders inside it in the recordings list. Move them out, then share again."
+      "folderHasSubfolders": "The project's folder has folders inside it in the recordings list. Move them out, then share again.",
+      "teamsTranscript": "The Teams transcript could not be read. In Teams, download the transcript as .vtt and add it again with the recording."
     },
     "materials": {
       "errors": {

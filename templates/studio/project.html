@@ -269,7 +269,7 @@
                             <p class="text-xs text-[var(--text-muted)] hidden sm:block" v-text="st('studio.project.recordings.dropHere')"></p>
                             <!-- !hidden on the file choosers: the UI themes cards, focus and workspace
                                  give every input of the page display:block. -->
-                            <input ref="recordingInput" type="file" class="!hidden" accept="audio/*,video/*" multiple
+                            <input ref="recordingInput" type="file" class="!hidden" accept="audio/*,video/*,.vtt,text/vtt" multiple
                                    @change="onRecordingFiles">
                         </div>
                         <ul v-if="uploads.length" class="mb-4 space-y-1 text-sm" aria-live="polite">

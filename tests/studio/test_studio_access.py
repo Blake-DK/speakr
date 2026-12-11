@@ -90,6 +90,7 @@ ROUTES = [
     ('delete', '/api/studio/projects/{p}', None),
     ('get', '/api/studio/projects/{p}/recordings', None),
     ('post', '/api/studio/projects/{p}/recording-folder', None),
+    ('post', '/api/studio/projects/{p}/recordings', None),
     ('put', '/api/studio/projects/{p}/people', {'user_ids': []}),
     ('get', '/api/studio/projects/{p}/materials', None),
     ('post', '/api/studio/projects/{p}/materials', None),

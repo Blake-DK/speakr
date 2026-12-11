@@ -162,9 +162,15 @@
                 }
 
                 function uploadLine(item) {
-                    if (item.state === 'uploading') return st('studio.project.recordings.uploading', { name: item.name, percent: api.formatPercent(item.percent) });
+                    if (item.state === 'uploading') {
+                        const key = item.speakers ? 'uploadingWithTeams' : 'uploading';
+                        return st('studio.project.recordings.' + key, { name: item.name, percent: api.formatPercent(item.percent) });
+                    }
                     if (item.state === 'processing') return st('studio.project.recordings.processing', { name: item.name });
-                    if (item.state === 'done') return st('studio.project.recordings.queued', { name: item.name });
+                    if (item.state === 'done') {
+                        if (item.speakers) return st('studio.project.recordings.queuedWithTeams', { name: item.name, speakers: item.speakers });
+                        return st('studio.project.recordings.queued', { name: item.name });
+                    }
                     return st('studio.project.recordings.failed', { name: item.name, error: item.error });
                 }
 
@@ -220,11 +226,16 @@
                     throw new Error(errorOf(res));
                 }
 
-                function sendRecording(file, folderId, item) {
+                // segments: a Teams transcript sent with the file (teams-transcript.js), then the
+                // studio's upload route stores it and the file is never sent to the transcriber.
+                function sendRecording(file, folderId, item, segments) {
                     return new Promise((resolve) => {
                         const body = new FormData();
                         body.append('file', file);
                         body.append('folder_id', String(folderId));
+                        if (segments) {
+                            body.append('teams_transcript', new Blob([JSON.stringify(segments)], { type: 'application/json' }), 'transcript.json');
+                        }
                         const xhr = new XMLHttpRequest();
                         xhr.upload.onprogress = (e) => {
                             if (e.lengthComputable) item.percent = Math.round((e.loaded / e.total) * 100);
@@ -246,15 +257,57 @@
                             item.error = st('studio.common.loadFailed');
                             resolve();
                         };
-                        xhr.open('POST', '/upload');
+                        xhr.open('POST', segments ? `/api/studio/projects/${projectId}/recordings` : '/upload');
                         xhr.setRequestHeader('X-CSRFToken', api.csrfToken());
                         xhr.send(body);
                     });
                 }
 
+                // A .vtt picked or dropped with recordings goes with the recording of the same name
+                // ("Meeting.mp4" + "Meeting.vtt"), or with the only recording when there is one.
+                function isVtt(file) {
+                    return /\.vtt$/i.test(file.name);
+                }
+
+                function baseName(file) {
+                    return file.name.replace(/\.[^.]*$/, '').toLowerCase();
+                }
+
+                function pairTranscripts(files) {
+                    const media = files.filter(f => !isVtt(f));
+                    const vtts = files.filter(isVtt);
+                    const pairs = media.map(file => ({ file, vtt: null }));
+                    const left = [];
+                    for (const vtt of vtts) {
+                        const pair = pairs.find(p => !p.vtt && baseName(p.file) === baseName(vtt));
+                        if (pair) pair.vtt = vtt;
+                        else left.push(vtt);
+                    }
+                    if (left.length === 1 && pairs.length === 1 && !pairs[0].vtt) pairs[0].vtt = left.pop();
+                    return { pairs, unpaired: left };
+                }
+
                 async function uploadRecordings(fileList) {
-                    const files = Array.from(fileList || []);
-                    if (!files.length) return;
+                    const { pairs, unpaired } = pairTranscripts(Array.from(fileList || []));
+                    const failed = unpaired.map(vtt => reactive({ name: vtt.name, state: 'failed', error: st('studio.project.recordings.teamsUnpaired') }));
+                    const sends = [];
+                    for (const pair of pairs) {
+                        const item = reactive({ name: pair.file.name, percent: 0, state: 'uploading', error: '', speakers: 0 });
+                        let segments = null;
+                        if (pair.vtt) {
+                            segments = window.studioTeamsTranscript.parseTeamsVtt(await pair.vtt.text());
+                            if (!segments.length) {
+                                item.state = 'failed';
+                                item.error = st('studio.project.recordings.teamsNotTeams', { name: pair.vtt.name });
+                                failed.push(item);
+                                continue;
+                            }
+                            item.speakers = new Set(segments.map(s => s.speaker)).size;
+                        }
+                        sends.push({ file: pair.file, item, segments });
+                    }
+                    uploads.value = uploads.value.filter(u => u.state !== 'done').concat(failed, sends.map(s => s.item));
+                    if (!sends.length) return;
                     let folderId;
                     try {
                         folderId = await folderForUpload();
@@ -262,10 +315,8 @@
                         say(err.message, true);
                         return;
                     }
-                    const items = files.map(file => reactive({ name: file.name, percent: 0, state: 'uploading', error: '' }));
-                    uploads.value = uploads.value.filter(u => u.state !== 'done').concat(items);
-                    for (let i = 0; i < files.length; i += 1) {
-                        await sendRecording(files[i], folderId, items[i]);
+                    for (const send of sends) {
+                        await sendRecording(send.file, folderId, send.item, send.segments);
                     }
                     await loadProject();
                     await loadRecordings();

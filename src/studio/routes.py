@@ -211,6 +211,34 @@ def recording_folder(project_id):
     return jsonify({'folder_id': folder.id})
 
 
+@studio_bp.route('/api/studio/projects/<int:project_id>/recordings', methods=['POST'])
+@login_required
+def upload_recording_with_transcript(project_id):
+    """A recording and its Teams transcript in one upload: transcribed from the .vtt, summarised once
+    (src/studio/teams_upload.py). Otherwise exactly Speakr's own upload, into the project's folder."""
+    from src.api.recordings import ingest_uploaded_recording
+    from src.studio import teams_upload
+    project, role = access.project_for(project_id, current_user)
+    if project is None:
+        return _not_found()
+    if not access.capabilities(project, role, current_user)['add_recording']:
+        return _error('studio.errors.membersOnly', 403)
+    try:
+        segments = teams_upload.read_segments(request.files.get('teams_transcript'))
+    except teams_upload.TranscriptError:
+        return _error('studio.errors.teamsTranscript', 400)
+    try:
+        folder = sharing.ensure_folder(project)
+        db.session.commit()
+    except sharing.SharingError as exc:
+        db.session.rollback()
+        return _error(exc.key, exc.status, **exc.params)
+    form = request.form.copy()
+    form['folder_id'] = str(folder.id)
+    return ingest_uploaded_recording(owner=current_user, uploaded_file=request.files.get('file'), form=form,
+                                     prepare=teams_upload.keep_with(segments))
+
+
 @studio_bp.route('/api/studio/projects/<int:project_id>/people', methods=['PUT'])
 @login_required
 def set_project_people(project_id):

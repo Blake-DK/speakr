@@ -15,7 +15,8 @@ of a deleted account) could no longer be found.
   deleted" and makes a new one when needed);
 - a group: projects shared through it become private, their People lists
   are emptied;
-- a recording: voice references made from it go;
+- a recording: voice references made from it go, and a Teams transcript
+  sent with it that its job has not used yet;
 - an account: the projects it owned go, with their materials (rows and
   files), voice references, chats and documents; its places on other
   projects' People lists go, and so does its record of the projects it
@@ -96,8 +97,11 @@ def group_deleted(mapper, connection, target):
 
 
 def recording_deleted(mapper, connection, target):
+    from src.studio.models import StudioUploadTranscript
     voices = _tables()[3]
     connection.execute(voices.delete().where(voices.c.recording_id == target.id))
+    transcripts = StudioUploadTranscript.__table__
+    connection.execute(transcripts.delete().where(transcripts.c.recording_id == target.id))
 
 
 def user_deleted(mapper, connection, target):

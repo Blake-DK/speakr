@@ -107,7 +107,8 @@ class World:
         if recording_ids:
             StudioVoiceReference.query.filter(StudioVoiceReference.recording_id.in_(recording_ids)).delete(
                 synchronize_session=False)
-            for model in (InternalShare, SharedRecordingState, RecordingTag, ProcessingJob):
+            from src.studio.models import StudioUploadTranscript
+            for model in (InternalShare, SharedRecordingState, RecordingTag, ProcessingJob, StudioUploadTranscript):
                 model.query.filter(model.recording_id.in_(recording_ids)).delete(synchronize_session=False)
             Recording.query.filter(Recording.id.in_(recording_ids)).delete(synchronize_session=False)
         InternalShare.query.filter(InternalShare.shared_with_user_id.in_(ids)).delete(synchronize_session=False)

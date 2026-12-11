@@ -1897,7 +1897,8 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             db.session.commit()
 
             # Get the active transcription connector
-            connector = get_connector()
+            from src.studio.teams_upload import transcript_connector as _studio_transcript_connector  # studio add-on: a Teams transcript sent with the upload (src/studio/teams_upload.py)
+            connector = _studio_transcript_connector(recording_id) or get_connector()  # studio add-on
             connector_name = connector.PROVIDER_NAME
             current_app.logger.info(f"Using transcription connector: {connector_name}")
 

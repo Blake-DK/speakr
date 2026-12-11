@@ -249,6 +249,21 @@ class StudioDocument(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
+class StudioUploadTranscript(db.Model):
+    """A Teams transcript sent with a recording's upload (src/studio/teams_upload.py).
+
+    The recording's transcription job takes it in place of the speech-to-text
+    service, once: the row goes when the job has used it, so a later
+    "reprocess transcription" goes to the service as usual.
+    """
+
+    __tablename__ = 'studio_upload_transcript'
+
+    recording_id = db.Column(db.Integer, db.ForeignKey('recording.id', ondelete='CASCADE'), primary_key=True)
+    segments = db.Column(db.Text, nullable=False)  # Speakr's stored transcript form, JSON
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
 class StudioSchemaStep(db.Model):
     """The schema steps of src/studio/schema.py that have run on this database."""
 
