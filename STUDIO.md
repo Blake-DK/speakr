@@ -27,6 +27,13 @@ site running this code can get its source.
   `/` inside the app, a reload, any other path and any query string still
   show Speakr's recordings page; the Projects page links there too ("All
   recordings"). The rule is in `src/studio/landing.py`.
+- With `STUDIO_SITE_URL` set to the address of the storyboards and tasks site, a
+  project's page links to the same project there (Storyboards, Tasks). Off by
+  default. The site decides for itself what the person may see
+  (`src/studio/site_links.py`).
+- An API token with the read scope may read projects and, in them, recordings,
+  materials, documents and chats. Files, voice references, settings and every
+  change stay closed to scoped tokens (`tests/test_studio_read_scope.py`).
 - "What to share": on Speakr's recorder, "System audio" and "Microphone +
   system" first show a short dialog that says what to pick in the browser's
   share dialog on this computer and browser (Entire Screen with "Share system

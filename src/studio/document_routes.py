@@ -11,6 +11,7 @@ from flask_login import current_user, login_required
 
 from src.database import db
 from src.studio import access, documents, export, images, materials
+from src.utils.token_auth import require_scope
 from src.studio.routes import _error, _not_found, studio_bp
 
 
@@ -22,6 +23,7 @@ def _refused(exc):
 # --- documents --------------------------------------------------------------
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/documents', methods=['GET'])
+@require_scope('read')
 @login_required
 def list_project_documents(project_id):
     project, role = access.project_for(project_id, current_user)
@@ -46,6 +48,7 @@ def create_project_document(project_id):
 
 
 @studio_bp.route('/api/studio/documents/<int:document_id>', methods=['GET'])
+@require_scope('read')
 @login_required
 def get_document(document_id):
     document, project, role = documents.document_for(document_id, current_user)

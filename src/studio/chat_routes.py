@@ -12,6 +12,7 @@ from flask import abort, jsonify, request
 from flask_login import current_user, login_required
 
 from src.database import db
+from src.utils.token_auth import require_scope
 from src.studio import access, attachments, chats, images, providers, workflows
 from src.studio.i18n import studio_message, studio_t
 from src.studio.routes import _error, _not_found, _page, studio_bp
@@ -58,6 +59,7 @@ def project_attachables(project_id):
 # --- chats ------------------------------------------------------------------
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/chats', methods=['GET'])
+@require_scope('read')
 @login_required
 def list_project_chats(project_id):
     project, role = access.project_for(project_id, current_user)
@@ -82,6 +84,7 @@ def create_project_chat(project_id):
 
 
 @studio_bp.route('/api/studio/chats/<int:chat_id>', methods=['GET'])
+@require_scope('read')
 @login_required
 def get_chat(chat_id):
     chat, project, role = _chat_or_404(chat_id)

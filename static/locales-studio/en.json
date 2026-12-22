@@ -49,6 +49,10 @@
     },
     "project": {
       "back": "Projects",
+      "site": {
+        "storyboards": "Storyboards",
+        "tasks": "Tasks"
+      },
       "tabs": {
         "details": "Details",
         "recordings": "Recordings",

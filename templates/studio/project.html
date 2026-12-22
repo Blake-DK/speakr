@@ -56,11 +56,15 @@
     {% include 'components/page-header.html' %}
     <div id="app" v-cloak class="container mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col min-h-screen">
         <main class="flex-grow" data-studio-project>
-            <nav class="mb-4 text-sm">
+            <nav class="mb-4 text-sm flex flex-wrap items-center gap-x-4 gap-y-1">
                 <a href="/studio" class="inline-flex items-center gap-1 text-[var(--text-accent)] hover:underline">
                     <i class="fas fa-arrow-left" aria-hidden="true"></i>
                     <span v-text="st('studio.project.back')"></span>
                 </a>
+                {% for link in studio_site_links %}
+                <a href="{{ link.url }}" data-studio-site-link="{{ link.tab }}" class="text-[var(--text-accent)] hover:underline"
+                   >{{ studio_t('studio.project.site.' ~ link.tab) }}</a>
+                {% endfor %}
             </nav>
 
             <div v-if="loading" class="py-12 text-center text-[var(--text-muted)]">

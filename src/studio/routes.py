@@ -15,6 +15,7 @@ from src.studio import access, admin_access, admin_owner, landing, materials, pr
 from src.studio.i18n import studio_message, studio_strings, studio_strings_for, studio_t, user_language
 
 from src.studio.brand import DEFAULT_SOURCE_URL, app_name, release, source_link, source_url  # noqa: F401
+from src.studio.site_links import project_links
 
 studio_bp = Blueprint('studio', __name__)
 
@@ -100,7 +101,8 @@ def project_page(project_id):
     if project is None:
         abort(404)
     projects.record_visit(project, current_user)
-    return _page('studio/project.html', project.name, studio_project_id=project.id)
+    return _page('studio/project.html', project.name, studio_project_id=project.id,
+                 studio_site_links=project_links(project.id))
 
 
 @studio_bp.route('/api/studio/health', methods=['GET'])
@@ -275,6 +277,7 @@ def _material_for(material_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/materials', methods=['GET'])
+@require_scope('read')
 @login_required
 def list_materials(project_id):
     from src.studio.models import StudioMaterial
@@ -321,6 +324,7 @@ def upload_materials(project_id):
 
 
 @studio_bp.route('/api/studio/materials/<int:material_id>', methods=['GET'])
+@require_scope('read')
 @login_required
 def get_material(material_id):
     material, project, role = _material_for(material_id)
