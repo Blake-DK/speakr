@@ -374,6 +374,7 @@ def _voice_for(reference_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/voice', methods=['GET'])
+@require_scope('read')
 @login_required
 def list_voice(project_id):
     from src.studio.models import StudioVoiceReference
@@ -415,6 +416,7 @@ def add_voice(project_id):
 
 
 @studio_bp.route('/api/studio/voice/<int:reference_id>', methods=['GET'])
+@require_scope('read')
 @login_required
 def get_voice(reference_id):
     reference, project, role = _voice_for(reference_id)

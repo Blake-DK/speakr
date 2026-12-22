@@ -1,4 +1,4 @@
-"""Read-scoped API tokens may read projects and what is in them: recordings, materials, documents, chats.
+"""Read-scoped API tokens may read projects and what is in them: recordings, materials, documents, chats, voice references.
 
 Every other studio route stays closed to scoped tokens: a route without
 require_scope refuses them (src/app.py, enforce_token_scopes).
@@ -14,7 +14,8 @@ from src.app import app
 READ_ROUTES = ('studio.list_projects', 'studio.get_project', 'studio.project_recordings',
                'studio.list_materials', 'studio.get_material',
                'studio.list_project_documents', 'studio.get_document',
-               'studio.list_project_chats', 'studio.get_chat')
+               'studio.list_project_chats', 'studio.get_chat',
+               'studio.list_voice', 'studio.get_voice')
 
 
 def test_read_routes_accept_a_read_scoped_token():
