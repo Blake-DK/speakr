@@ -32,7 +32,7 @@ site running this code can get its source.
   default. The site decides for itself what the person may see
   (`src/studio/site_links.py`).
 - An API token with the read scope may read projects and, in them, recordings,
-  materials, documents and chats. Files, voice references, settings and every
+  materials, documents, chats and voice references. Files, settings and every
   change stay closed to scoped tokens (`tests/test_studio_read_scope.py`).
 - "What to share": on Speakr's recorder, "System audio" and "Microphone +
   system" first show a short dialog that says what to pick in the browser's
