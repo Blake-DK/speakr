@@ -15,7 +15,8 @@ from flask import redirect
 
 from src.app import app, bcrypt, db
 from src.auth.sso import get_sso_config
-from src.models import User
+from src.models import AuditEvent, User
+from src.services import audit
 from src.studio import sign_in
 from tests.studio.support import world  # noqa: F401
 
@@ -33,6 +34,17 @@ def sso(monkeypatch):
                         'SSO_DISABLE_PASSWORD_LOGIN': 'true'}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv(sign_in.SIGN_OUT_SETTING, raising=False)
+    with app.app_context():
+        audit.flush()
+        before = db.session.query(db.func.max(AuditEvent.id)).scalar() or 0
+    yield
+    # The log keeps one failed sign-in a minute per address: one left here would swallow
+    # the next test's (tests/test_audit_log_auth.py).
+    with app.app_context():
+        audit.flush()
+        AuditEvent.query.filter(AuditEvent.id > before).delete(synchronize_session=False)
+        db.session.commit()
+    audit.reset_memory()
 
 
 @pytest.fixture
