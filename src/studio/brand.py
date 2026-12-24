@@ -1,4 +1,5 @@
-"""The app's name, the studio release that runs, and where its source code is.
+"""The app's name, the studio release that runs, where its source code is, and
+the paths the app answers at.
 
 The name a person reads is ScriptBot, not Speakr. Upstream's files keep their
 text in this repository; src/studio/rebrand.py rewrites them when the image is
@@ -22,6 +23,18 @@ DEFAULT_APP_NAME = 'ScriptBot'
 # overrides it for a copy published somewhere else.
 DEFAULT_SOURCE_URL = 'https://github.com/Blake-DK/speakr'
 
+# The first part of every path this app answers at, besides the bare address. A
+# site that shares the address sends these here and keeps the rest
+# (STUDIO.md, "One address"); static/sw.js leaves the other site's pages to the
+# browser (src/studio/rebrand.py). tests/studio/test_one_address.py fails when a
+# route is missing: add it here, in STUDIO.md and in the reverse proxy.
+ROOT_PATHS = (
+    'account', 'admin', 'api', 'ask', 'audio', 'auth/sso', 'change_password', 'chat', 'docs', 'forgot-password',
+    'group-management', 'inquire', 'label', 'login', 'logout', 'recording', 'recordings', 'register',
+    'resend-verification', 'reset-password', 'robots.txt', 'save', 'share', 'share-target', 'speakers', 'static',
+    'status', 'studio', 'sw.js', 'upload', 'verify-email',
+)
+
 # Letters, digits, spaces and . ' - only: the name is written into HTML, JSON and
 # JavaScript strings as it is, so nothing in it may need escaping.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .'-]{0,39}$")
@@ -32,6 +45,11 @@ def app_name():
     """The name a person reads; ``DEFAULT_APP_NAME`` when the setting is empty or not a plain name."""
     name = os.environ.get('STUDIO_APP_NAME', '').strip()
     return name if _NAME_RE.match(name) else DEFAULT_APP_NAME
+
+
+def routing_rule():
+    """ROOT_PATHS as the regular expression a reverse proxy matches paths with."""
+    return '^/(' + '|'.join(path.replace('.', r'\.') for path in ROOT_PATHS) + ')(/|$)'
 
 
 def valid_name(name):

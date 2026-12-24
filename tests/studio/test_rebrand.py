@@ -143,6 +143,30 @@ def test_the_manifest(image):
     assert 'screenshots' not in after
     # The installed app stays the same app: its id and icons are where they were.
     assert after['id'] == before['id'] and after['icons'] == before['icons']
+    # It opens on the Projects page, and nothing in it points at the bare address.
+    assert after['start_url'] == '/studio' and after['scope'] == '/'
+    assert [s['url'] for s in after['shortcuts']] == ['/studio/recordings#upload', '/studio/recordings#gallery']
+    assert [h['action'] for h in after['file_handlers']] == ['/studio/recordings']
+    assert [h['url'] for h in after['protocol_handlers']] == ['/studio/recordings?audio=%s']
+    assert after['share_target'] == before['share_target']
+
+
+# "/" as an address: a link, a page the script opens, or "/?..." and "/#..." in quotes.
+BARE_ADDRESS = re.compile(r'''(?:href|action)=["']/["']|location(?:\.href)?\s*=\s*["'`]/["'`?#]|["'`]/[?#][\w$]|\bgo\('/'\)|\|\| '/'\)''')
+
+
+def test_nothing_in_the_image_points_at_the_bare_address(image):
+    """On an address shared with another site "/" is that site's (STUDIO.md, "One address")."""
+    root, _report = image
+    files = rb.name_files(root)
+    assert sum(len(BARE_ADDRESS.findall(_read(ROOT, rel))) for rel in files) >= 10  # it finds upstream's
+    assert {rel: BARE_ADDRESS.findall(_read(root, rel)) for rel in files if BARE_ADDRESS.search(_read(root, rel))} == {}
+
+
+def test_the_service_worker_knows_the_apps_own_paths(image):
+    root, _report = image
+    own = re.search(r"if \(request\.mode === 'navigate'\) \{\n    const own = (\[.*?\]);\n", _read(root, 'static/sw.js'))
+    assert json.loads(own.group(1)) == [f'/{path}' for path in brand.ROOT_PATHS]
 
 
 def test_the_icons_are_the_studios(image):

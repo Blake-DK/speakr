@@ -11,7 +11,7 @@ from flask_login import current_user, login_required
 
 from src.database import db
 from src.utils.token_auth import require_scope
-from src.studio import access, admin_access, admin_owner, landing, materials, projects, sharing, speaker_view, voice
+from src.studio import access, admin_access, admin_owner, landing, materials, projects, sharing, sign_in, speaker_view, voice
 from src.studio.i18n import studio_message, studio_strings, studio_strings_for, studio_t, user_language
 
 from src.studio.brand import DEFAULT_SOURCE_URL, app_name, release, source_link, source_url  # noqa: F401
@@ -42,6 +42,10 @@ studio_bp.record_once(_apply_schema_steps)
 # The bare address reached from outside the app opens the Projects page
 # (src/studio/landing.py).
 landing.register(studio_bp)
+
+# The sign-in page goes on to the provider by itself, and where a sign-out ends
+# (src/studio/sign_in.py).
+sign_in.register(studio_bp)
 
 # Site admins' memberships follow their admin status, before and after requests
 # (src/studio/admin_access.py; does nothing while the setting is off).

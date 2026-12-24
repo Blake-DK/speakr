@@ -1,6 +1,11 @@
 """Where a signed-in person lands: the Projects page, when they arrive at the
 bare address from outside the app.
 
+The recordings page has two addresses: ``/``, and ``/studio/recordings``, which
+the app itself uses everywhere (STUDIO.md, "One address"). Right after signing
+in both count as the bare address, since Speakr sends a sign-in without a
+``next`` to the recordings page.
+
 "From outside the app" means:
 
 - the first page right after signing in (the password form or the single
@@ -15,14 +20,14 @@ bare address from outside the app.
   own browser tests open ``/`` that way and expect the recordings page.
 
 Everything else is left to Speakr, so its recordings page shows as before:
-a link or redirect inside the app (``same-origin``), a reload, any path other
-than ``/``, any query string, a request that is not a top-level page
-navigation (fetch, iframe, the service worker's own requests), a HEAD
-request, a browser that sends no Fetch Metadata (except right after signing
-in), and a signed-out visitor (Speakr sends them to sign in with ``next=/``,
-and signing in brings them back here). The Projects page is never redirected,
-so there is no loop, and every link to ``/`` inside the app reaches the
-recordings page.
+a link or redirect inside the app (``same-origin``), a reload, any other path
+(``/studio/recordings`` too, except right after signing in), any query string,
+a request that is not a top-level page navigation (fetch, iframe, the service
+worker's own requests), a HEAD request, a browser that sends no Fetch Metadata
+(except right after signing in), and a signed-out visitor (Speakr sends them to
+sign in with ``next=/``, and signing in brings them back here). The Projects
+page is never redirected, so there is no loop, and every link to the recordings
+inside the app reaches them.
 
 Nothing here edits an upstream file: a request hook and a signal handler,
 both registered by the studio blueprint.
@@ -44,6 +49,9 @@ SIGNED_IN_WINDOW_SECONDS = 120
 # change) are not a first sign-in. tests/studio/test_studio_landing.py fails
 # if an upstream release renames one of these.
 SIGN_IN_ENDPOINTS = ('auth.login', 'auth.sso_callback')
+
+# The recordings page's addresses (src/api/recordings.py, index).
+RECORDINGS_PATHS = ('/', '/studio/recordings')
 
 # Sec-Fetch-Site values of a navigation that did not start on this site.
 _FROM_OUTSIDE = frozenset({'none', 'cross-site', 'same-site'})
@@ -100,12 +108,12 @@ def landing_redirect():
     # goes: a sign-in with next=/account must not send a later click on the
     # logo to the Projects page.
     just_signed_in = _take_sign_in_note()
-    if request.path != '/' or request.query_string:
+    if request.path not in RECORDINGS_PATHS or request.query_string:
         return None
     if not current_user.is_authenticated:
         return None
     if not just_signed_in:
-        if not from_outside_enabled():
+        if request.path != '/' or not from_outside_enabled():
             return None
         if request.headers.get('Sec-Fetch-Site') not in _FROM_OUTSIDE or _is_reload():
             return None

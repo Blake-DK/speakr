@@ -18,9 +18,10 @@ Two kinds of change:
 * EDITS, below: the few places where something goes or changes shape (the About
   tab's links, the help link into Speakr's documentation, the share page's foot,
   the version line in page feet, the About tab's version, the export foot's
-  link, the manifest's screenshots). Each must match exactly as often as listed,
-  or the build stops: an upstream release that moves one of them is noticed
-  instead of a link to GitHub coming back unseen.
+  link, the manifest's screenshots, and "/" where it means the recordings page,
+  which has an address of its own: STUDIO.md, "One address"). Each must match
+  exactly as often as listed, or the build stops: an upstream release that moves
+  one of them is noticed instead of a link to GitHub coming back unseen.
 * The name: the word Speakr where a person reads it, in upstream's templates,
   locale files, manifest, service worker, scripts and stylesheets, and in the
   few Python files that write text for people (mail, exports, the assistant's
@@ -43,14 +44,14 @@ import shutil
 import sys
 
 if __package__:
-    from src.studio.brand import app_name, valid_name
+    from src.studio.brand import ROOT_PATHS, app_name, valid_name
 else:  # run as a file: brand.py by its path, without src.studio's __init__ (which imports the app)
     import importlib.util
     _spec = importlib.util.spec_from_file_location(
         'studio_brand', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'brand.py'))
     _brand = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_brand)
-    app_name, valid_name = _brand.app_name, _brand.valid_name
+    ROOT_PATHS, app_name, valid_name = _brand.ROOT_PATHS, _brand.app_name, _brand.valid_name
 
 REPORT_NAME = 'studio-rebrand.json'
 
@@ -162,6 +163,48 @@ EDITS = (
          ['static/manifest.json'],
          r',\s*"screenshots"\s*:\s*\[.*?\]',
          ''),
+    Edit('One address: links to the recordings page',
+         ['templates/inquire.html', 'templates/components/header.html', 'src/api/auth.py'],
+         r'<a href="/" class=',
+         '<a href="/studio/recordings" class='),
+    Edit('One address: from the assistant to the upload form',
+         ['templates/inquire.html'],
+         r"window\.location\.href = '/\?upload=1'",
+         "window.location.href = '/studio/recordings?upload=1'"),
+    Edit('One address: from the shared header to the list of shared transcripts',
+         ['static/js/shared-components.js'],
+         r'window\.location\.href = "/\?open=shares"',
+         'window.location.href = "/studio/recordings?open=shares"'),
+    Edit('One address: from the header of the other pages to the recordings page',
+         ['static/js/global-header.js'],
+         r'window\.location\.href = `/\?\$\{query\}`',
+         'window.location.href = `/studio/recordings?${query}`'),
+    Edit('One address: the shortcut to the recordings page',
+         ['static/js/modules/utils/shortcut-help.js'],
+         r"home \|\| go\('/'\)",
+         "home || go('/studio/recordings')"),
+    Edit('One address: what the recordings page writes into the address bar',
+         ['static/js/app.modular.js'],
+         r"(labelPathForFilter\(filterTags\.value, availableTags\.value\)) \|\| '/'\)",
+         r"\1 || '/studio/recordings')"),
+    Edit('One address: the installed app opens on the Projects page',
+         ['static/manifest.json'],
+         r'"start_url": "/"',
+         '"start_url": "/studio"'),
+    Edit("One address: the installed app's shortcuts and links",
+         ['static/manifest.json'],
+         r'"url": "/([#?])',
+         r'"url": "/studio/recordings\1', count=3),
+    Edit('One address: files opened with the installed app',
+         ['static/manifest.json'],
+         r'"action": "/"',
+         '"action": "/studio/recordings"'),
+    Edit("One address: the service worker leaves another site's pages to the browser",
+         ['static/sw.js'],
+         r"if \(request\.mode === 'navigate'\) \{\n",
+         "if (request.mode === 'navigate') {\n"
+         f"    const own = {json.dumps(['/' + path for path in ROOT_PATHS])};\n"
+         "    if (!own.some((root) => path === root || path.startsWith(`${root}/`))) return 'bypass';\n"),
 )
 
 ICONS = ('favicon.ico', 'icon-16x16.png', 'icon-32x32.png', 'icon-64.png', 'icon-128.png', 'icon-180x180.png',

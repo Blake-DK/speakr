@@ -20,13 +20,17 @@ site running this code can get its source.
   there are more than seven. The Projects page uses the same order. When a
   person last opened each project is kept per person on the server
   (`studio_project_visit`), so every device shows the same order.
-- Right after signing in, the bare address (`/`) opens the Projects page.
-  With `STUDIO_LANDING_FROM_OUTSIDE=true` it also does so for a typed address,
-  a bookmark or a link from another site (off by default: Speakr's own
-  browser tests open `/` that way and expect the recordings page). A link to
-  `/` inside the app, a reload, any other path and any query string still
-  show Speakr's recordings page; the Projects page links there too ("All
+- The recordings page's own address is `/studio/recordings`; `/` shows it too
+  (see "One address" below).
+- Right after signing in, the recordings page's address opens the Projects page.
+  With `STUDIO_LANDING_FROM_OUTSIDE=true` the bare address (`/`) also does so
+  when it is typed, a bookmark or a link from another site (off by default:
+  Speakr's own browser tests open `/` that way and expect the recordings
+  page). A link inside the app, a reload, any other path and any query string
+  still show Speakr's recordings page; the Projects page links there too ("All
   recordings"). The rule is in `src/studio/landing.py`.
+- With single sign-on on and password sign-in off, the sign-in page goes on to
+  the provider by itself (see "Signing in" below).
 - With `STUDIO_SITE_URL` set to the address of the storyboards and tasks site, a
   project's page links to the same project there (Storyboards, Tasks). Off by
   default. The site decides for itself what the person may see
@@ -212,6 +216,11 @@ Upstream files the add-on touches, each in one marked block:
 - `src/app.py`: registers the studio blueprint, and replaces upstream's
   `_app_version` with the asset version (see "The asset version" below);
 - `src/models/__init__.py`: imports `src.studio.models`;
+- `src/api/auth.py` (`sso_login`): what the request to the provider says
+  (see "Signing in" below);
+- `src/api/recordings.py` (`index`): the recordings page's address
+  `/studio/recordings`, one line, the last of the routes so that `url_for`
+  gives it;
 - `templates/components/header-controls.html`: the Projects button;
 - `templates/index.html` (Speakr's main page): one line at the end of the
   body that includes `templates/studio/main_page.html`, the studio's scripts
@@ -247,8 +256,9 @@ Rules:
 
 - No column on an upstream table; studio tables point at upstream rows by id.
 - No other upstream file is edited, upstream's locale files and workflows included.
-  The image's copy of upstream's files is rewritten for the name (see "The
-  name"); this repository's copy never is.
+  The image's copy of upstream's files is rewritten for the name and for the
+  recordings page's address (see "The name" and "One address"); this
+  repository's copy never is.
 - Studio strings are looked up with `st()` / `studio_t()`, never `t()`:
   upstream's tests read every `t('...')` call as a key of upstream's locale files.
 - `db.create_all()` creates the studio tables but never changes one that
@@ -329,7 +339,7 @@ upstream's version (`get_version()`); the About tab shows the studio release
 A page of the new release asks for its files with the new `v`. A worker of
 an earlier release lets those requests through to the server and stores
 nothing; the new worker is registered at the next visit to a page that
-registers it (`/`, the account, admin, group admin and Inquire pages) and
+registers it (the recordings, account, admin, group admin and Inquire pages) and
 deletes the caches of every other version.
 
 ## The name
@@ -350,8 +360,10 @@ upstream release merges and upstream's tests read what they expect.
   signed in and cannot reach About); the version line in page feet loses
   Speakr's version; the About tab shows the studio release; the export foot
   reads "Generated with ScriptBot", without a link; the manifest offers no
-  screenshots of Speakr. Each edit must match exactly as often as the script
-  lists, or the build stops: an upstream release that moves one is noticed.
+  screenshots of Speakr; and "/" becomes `/studio/recordings` where it means
+  the recordings page (see "One address"). Each edit must match exactly as often
+  as the script lists, or the build stops: an upstream release that moves one is
+  noticed.
 - The name: the word Speakr where a person reads it, in upstream's templates,
   locale files, manifest, service worker, scripts and stylesheets, and in the
   Python files that write text for people (mail, exports, the assistant's
@@ -383,6 +395,62 @@ serves them (a step of `studio-publish.yml`).
 
 Speakr's "What's new" notes are switched off on the site (the system setting
 `show_whats_new`, in the admin page).
+
+## Signing in
+
+With single sign-on on (`ENABLE_SSO`) and password sign-in off
+(`SSO_DISABLE_PASSWORD_LOGIN=true`), `/login` goes on to the provider by
+itself and keeps `next` (`src/studio/sign_in.py`). The page stays:
+
+- when there is a message to read. A failed sign-in comes back with one, so it
+  cannot go round in circles. "Log in to continue" does not count: Speakr
+  flashes it on every way to the page;
+- after a sign-out, until somebody has signed in again;
+- at `/login?admin=1`, for "Administrator sign-in": an administrator's password
+  works even with password sign-in off.
+
+When the provider is Microsoft (`login.microsoftonline.com` in
+`SSO_DISCOVERY_URL`), the request to it says which account to offer: after a
+sign-out or a refused sign-in `prompt=select_account`, else `login_hint` with
+the address in the header `Remote-Email`, which a reverse proxy with a sign-in
+of its own may add. It is a hint and nothing else: who somebody is comes from
+the provider's answer. Other providers are sent neither.
+
+The cookie `studio_ask_account` (no data, HttpOnly, 90 days or until the next
+sign-in) is what remembers a sign-out.
+
+## One address
+
+This app can share an address with another site that owns the rest of it, `/`
+included. The reverse proxy sends the paths below here, unchanged, and
+everything else to the other site:
+
+```
+^/(account|admin|api|ask|audio|auth/sso|change_password|chat|docs|forgot-password|group-management|inquire|label|login|logout|recording|recordings|register|resend-verification|reset-password|robots\.txt|save|share|share-target|speakers|static|status|studio|sw\.js|upload|verify-email)(/|$)
+```
+
+- It is `ROOT_PATHS` in `src/studio/brand.py`.
+  `tests/studio/test_one_address.py` fails when a route of the app is missing
+  there, which an upstream merge can cause. Then add it there and here, and to
+  the reverse proxy before the release, or the other site gets those requests.
+- The recordings page is `/studio/recordings`. `/` still shows it where this
+  app has the address to itself. `src/studio/rebrand.py` rewrites the places
+  where upstream's pages and scripts name `/`, and the installed app opens on
+  `/studio`.
+- The service worker (`/sw.js`, scope `/`) controls the other site's pages
+  too. The image's copy leaves every page outside `ROOT_PATHS` to the browser.
+  The other site must not remove it: its address is `/sw.js?v=...`.
+- Both sites share the browser's storage and cookies. This app's cookies are
+  `session`, `remember_token`, `speakr_signed_out` and `studio_ask_account`.
+  A script on one site can act as the person on the other: put only sites that
+  trust each other on one address.
+- Signing out of both: `STUDIO_SIGN_OUT_URL` is a path on this address where a
+  sign-out here goes on to, for example `/auth/logout?then=/login`. It should
+  end on `/login`, whose script clears what the account left in the browser.
+  Empty (the default) or not a local path: `/login` at once. The other way
+  round, the other site's sign-out expires `session` and `remember_token`
+  (no Domain, `Path=/`) and sets `studio_ask_account=1`.
+- Set `SESSION_COOKIE_SECURE=true` when every address is https.
 
 ## No placeholder speaker
 

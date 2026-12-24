@@ -458,7 +458,8 @@ def sso_login():
     # "Remember me" on the sign-in page, as for a password sign-in (#437)
     session['sso_remember'] = request.args.get('remember') == '1'
 
-    return _leave_for_provider(oauth.sso.authorize_redirect(redirect_uri=get_sso_config().get('redirect_uri')))
+    from src.studio.sign_in import authorize_params as _studio_authorize_params  # studio add-on: which account to offer (src/studio/sign_in.py)
+    return _leave_for_provider(oauth.sso.authorize_redirect(redirect_uri=get_sso_config().get('redirect_uri'), **_studio_authorize_params()))
 
 
 def _leave_for_provider(provider_redirect):
