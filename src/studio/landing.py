@@ -2,8 +2,8 @@
 bare address from outside the app.
 
 The recordings page has two addresses: ``/``, and ``/studio/recordings``, which
-the app itself uses everywhere (STUDIO.md, "One address"). Right after signing
-in both count as the bare address, since Speakr sends a sign-in without a
+the image uses everywhere (STUDIO.md, "One address"). Right after signing in
+both count as the bare address, since Speakr sends a sign-in without a
 ``next`` to the recordings page.
 
 "From outside the app" means:

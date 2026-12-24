@@ -247,7 +247,7 @@ def test_an_administrator_still_signs_in_with_a_password(world):
     admin.password = bcrypt.generate_password_hash(PASSWORD).decode()
     db.session.commit()
     response = world.client().post('/login?admin=1', data={'email': admin.email, 'password': PASSWORD})
-    assert response.status_code == 302 and response.headers['Location'].endswith('/studio/recordings')
+    assert response.status_code == 302 and response.headers['Location'] in ('/', '/studio/recordings')
 
 
 def test_the_settings_these_tests_rest_on_are_read_from_the_environment():

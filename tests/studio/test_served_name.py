@@ -36,6 +36,15 @@ pytestmark = pytest.mark.skipif(not REBRANDED and not REQUIRED, reason='the file
 def test_the_files_were_rewritten():
     assert REBRANDED, f'{ROOT}/studio-rebrand.json is missing: src/studio/rebrand.py did not run'
 
+
+def test_the_app_uses_the_recordings_pages_own_address():
+    """STUDIO.md, "One address": on a shared address "/" is another site's."""
+    from flask import url_for
+    with app.test_request_context('/'):
+        assert url_for('recordings.index') == '/studio/recordings'
+        assert url_for('recordings.index', recording_id=7) == '/recordings/7'
+
+
 WORD = re.compile(r'Speakr')
 # What may follow a "Speakr" that is part of a name in code: the rest of a CamelCase name
 # (SpeakrOrganizer, SpeakrRecordings), a webhook header name, the worker's cache prefix.

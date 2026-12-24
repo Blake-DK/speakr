@@ -219,8 +219,8 @@ Upstream files the add-on touches, each in one marked block:
 - `src/api/auth.py` (`sso_login`): what the request to the provider says
   (see "Signing in" below);
 - `src/api/recordings.py` (`index`): the recordings page's address
-  `/studio/recordings`, one line, the last of the routes so that `url_for`
-  gives it;
+  `/studio/recordings`, one line. `url_for` gives it in the image only, where
+  the rewrite moves the line (see "One address" below);
 - `templates/components/header-controls.html`: the Projects button;
 - `templates/index.html` (Speakr's main page): one line at the end of the
   body that includes `templates/studio/main_page.html`, the studio's scripts
@@ -434,9 +434,10 @@ everything else to the other site:
   there, which an upstream merge can cause. Then add it there and here, and to
   the reverse proxy before the release, or the other site gets those requests.
 - The recordings page is `/studio/recordings`. `/` still shows it where this
-  app has the address to itself. `src/studio/rebrand.py` rewrites the places
-  where upstream's pages and scripts name `/`, and the installed app opens on
-  `/studio`.
+  app has the address to itself. The app uses the new address in the image
+  only: `src/studio/rebrand.py` makes `url_for` give it and rewrites the places
+  where upstream's pages and scripts name `/`; the installed app opens on
+  `/studio`. In this repository `/` stays what upstream's tests expect.
 - The service worker (`/sw.js`, scope `/`) controls the other site's pages
   too. The image's copy leaves every page outside `ROOT_PATHS` to the browser.
   The other site must not remove it: its address is `/sw.js?v=...`.

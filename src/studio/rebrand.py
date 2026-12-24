@@ -163,6 +163,11 @@ EDITS = (
          ['static/manifest.json'],
          r',\s*"screenshots"\s*:\s*\[.*?\]',
          ''),
+    # Of two routes without parameters url_for takes the one registered first, the lower decorator.
+    Edit("One address: url_for gives the recordings page's own address",
+         ['src/api/recordings.py'],
+         r"(@recordings_bp\.route\('/studio/recordings'\)[^\n]*\n)(@recordings_bp\.route\('/'\)\n)",
+         r'\2\1'),
     Edit('One address: links to the recordings page',
          ['templates/inquire.html', 'templates/components/header.html', 'src/api/auth.py'],
          r'<a href="/" class=',

@@ -1055,10 +1055,10 @@ def _text_model_configured():
     return TEXT_MODEL_CONFIGURED
 
 
+@recordings_bp.route('/studio/recordings')  # studio add-on: the page's own address (STUDIO.md, "One address")
 @recordings_bp.route('/')
 @recordings_bp.route('/recordings/<int:recording_id>')
 @recordings_bp.route('/label/<label_name>')
-@recordings_bp.route('/studio/recordings')  # studio add-on: the page's own address, last so that url_for gives it (STUDIO.md, "One address")
 @login_required
 def index(recording_id=None, label_name=None):
     # recording_id is a deep link (#301): the server just serves the SPA shell

@@ -146,7 +146,7 @@ def test_no_loop_from_the_bare_address_to_the_recordings_page(world, from_outsid
 def test_the_projects_page_links_to_all_recordings(world):
     page = world.client(world.user()).get('/studio').get_data(as_text=True)
     assert 'data-studio-all-recordings' in page
-    assert 'href="/studio/recordings"' in page
+    assert 'href="/"' in page
 
 
 # --- right after signing in -------------------------------------------------
@@ -154,7 +154,7 @@ def test_the_projects_page_links_to_all_recordings(world):
 def test_after_the_password_form_the_bare_address_lands_on_the_projects_page(password_user):
     client = app.test_client()
     signed_in = _sign_in(client, password_user)
-    assert signed_in.headers['Location'].endswith('/studio/recordings')  # Speakr's own answer: its recordings page
+    assert signed_in.headers['Location'].endswith('/')  # Speakr's own answer, unchanged
     # The redirect from a same-origin form post is a same-origin navigation:
     # only the sign-in note can tell it from a link inside the app.
     assert _lands_on_projects(client.get('/', headers=IN_APP))
@@ -162,10 +162,11 @@ def test_after_the_password_form_the_bare_address_lands_on_the_projects_page(pas
     assert client.get('/', headers=IN_APP).status_code == 200
 
 
-def test_after_the_password_form_the_recordings_pages_own_address_lands_there_too(password_user):
+def test_after_signing_in_the_recordings_pages_own_address_lands_on_projects_too(password_user):
+    # Where the image sends a sign-in without next (src/studio/rebrand.py).
     client = app.test_client()
-    signed_in = _sign_in(client, password_user)
-    assert _lands_on_projects(client.get(signed_in.headers['Location'], headers=IN_APP))
+    _sign_in(client, password_user)
+    assert _lands_on_projects(client.get('/studio/recordings', headers=IN_APP))
     assert client.get('/studio/recordings', headers=IN_APP).status_code == 200
 
 

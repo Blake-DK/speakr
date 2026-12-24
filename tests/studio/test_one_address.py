@@ -1,6 +1,7 @@
 """Sharing one address with another site (STUDIO.md, "One address"): every path
 this app answers at is in ROOT_PATHS (src/studio/brand.py), and the recordings
-page has an address of its own that the app uses everywhere.
+page has an address of its own. That the image uses it everywhere is checked in
+test_rebrand.py and, on the image itself, in test_served_name.py.
 
 When a route is missing here after an upstream merge: add its first part to
 ROOT_PATHS and STUDIO.md, and to the reverse proxy's rule before the release.
@@ -56,15 +57,6 @@ def test_the_recordings_page_answers_at_both_addresses(world):
     client = world.client(world.user())
     for path in ('/', '/studio/recordings'):
         assert client.get(path).status_code == 200, path
-
-
-def test_the_app_links_to_the_recordings_page_under_studio():
-    with app.test_request_context('/'):
-        from flask import url_for
-        assert url_for('recordings.index') == '/studio/recordings'
-        assert url_for('recordings.index', open='shares') == '/studio/recordings?open=shares'
-        assert url_for('recordings.index', recording_id=7) == '/recordings/7'
-        assert url_for('recordings.index', label_name='interviews') == '/label/interviews'
 
 
 def test_the_recordings_page_needs_a_sign_in_at_its_new_address_too(world):

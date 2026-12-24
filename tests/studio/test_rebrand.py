@@ -11,6 +11,7 @@ import re
 import shutil
 
 import pytest
+from flask import Blueprint, Flask, url_for
 
 from src.app import app
 from src.studio import brand
@@ -22,7 +23,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 def _copy(dest, rels=()):
     for top in ('templates', 'static/locales', 'static/js', 'static/css', 'static/img'):
         shutil.copytree(os.path.join(ROOT, top), os.path.join(dest, top))
-    for rel in ('static/manifest.json', 'static/sw.js') + rb.PYTHON_FILES + tuple(rels):
+    edited = tuple(rel for edit in rb.EDITS for rel in edit.where if '*' not in rel)
+    for rel in ('static/manifest.json', 'static/sw.js') + rb.PYTHON_FILES + edited + tuple(rels):
         os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
         shutil.copyfile(os.path.join(ROOT, rel), os.path.join(dest, rel))
     return str(dest)
@@ -161,6 +163,22 @@ def test_nothing_in_the_image_points_at_the_bare_address(image):
     files = rb.name_files(root)
     assert sum(len(BARE_ADDRESS.findall(_read(ROOT, rel))) for rel in files) >= 10  # it finds upstream's
     assert {rel: BARE_ADDRESS.findall(_read(root, rel)) for rel in files if BARE_ADDRESS.search(_read(root, rel))} == {}
+
+
+def test_url_for_gives_the_recordings_pages_own_address_in_the_image(image):
+    """The routes as the image has them, on a bare app; test_served_name.py asks the image itself."""
+    root, _report = image
+    routes = re.search(r"((?:@recordings_bp\.route\([^\n]*\n)+)@login_required\ndef index\(", _read(root, 'src/api/recordings.py'))
+    recordings_bp = Blueprint('recordings', __name__)
+    exec(routes.group(1) + "def index(**values):\n    return ''\n", {'recordings_bp': recordings_bp})
+    bare = Flask(__name__)
+    bare.register_blueprint(recordings_bp)
+    with bare.test_request_context('/'):
+        assert url_for('recordings.index') == '/studio/recordings'
+        assert url_for('recordings.index', open='shares') == '/studio/recordings?open=shares'
+        assert url_for('recordings.index', recording_id=7) == '/recordings/7'
+        assert url_for('recordings.index', label_name='interviews') == '/label/interviews'
+    assert bare.test_client().get('/').status_code == 200
 
 
 def test_the_service_worker_knows_the_apps_own_paths(image):
