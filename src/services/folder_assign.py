@@ -200,6 +200,9 @@ def folder_share_refusal(folder, owner_id, sharing_enabled=None):
     """The 403 for a scoped API token without the share scope when putting a new
     recording of owner_id into folder (an upload) would share it, else None."""
     from src.services.recording_access import SHARE_GROUP, scope_refusal
+    from src.studio.engine import decides_place as _studio_decides_place  # studio add-on: a project's folder (src/studio/engine.py)
+    if _studio_decides_place(folder):  # studio add-on: who sees a project is decided on its People list
+        return None
     return scope_refusal(SHARE_GROUP, lambda: folder_share_targets(folder, owner_id, sharing_enabled=sharing_enabled))
 
 

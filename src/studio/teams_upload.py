@@ -32,14 +32,31 @@ class TranscriptError(ValueError):
 
 
 def read_segments(upload):
-    """The segments of the ``teams_transcript`` part as stored JSON; TranscriptError when unusable."""
-    raw = upload.read(MAX_BYTES + 1) if upload else b''
+    """The segments of the ``teams_transcript`` part (a file, or a text field) as stored JSON;
+    TranscriptError when unusable."""
+    raw = upload.encode() if isinstance(upload, str) else upload.read(MAX_BYTES + 1) if upload else b''
     if not raw or len(raw) > MAX_BYTES:
         raise TranscriptError('size')
     try:
         items = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
         raise TranscriptError('json')
+    return json.dumps(clean_segments(items))
+
+
+def _seconds(value, required):
+    if value is None and not required:
+        return True
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def clean_segments(items, times_required=True):
+    """A list of {speaker, sentence, start_time, end_time} as it is stored; TranscriptError when unusable.
+
+    A line without text is left out. times_required=False is for a transcript
+    a person corrected: a line may have no times (None), no speaker, and a
+    name is kept whole, for Speakr's own rule on long names to refuse.
+    """
     if not isinstance(items, list) or not items or len(items) > MAX_SEGMENTS:
         raise TranscriptError('shape')
     clean = []
@@ -48,18 +65,26 @@ def read_segments(upload):
             raise TranscriptError('shape')
         speaker, sentence = item.get('speaker'), item.get('sentence')
         start, end = item.get('start_time'), item.get('end_time')
+        if speaker is None and not times_required:
+            speaker = ''
         if not isinstance(speaker, str) or not isinstance(sentence, str):
             raise TranscriptError('shape')
-        if not all(isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t >= 0
-                   for t in (start, end)):
+        if not _seconds(start, times_required) or not _seconds(end, times_required):
             raise TranscriptError('shape')
-        speaker, sentence = speaker.strip()[:MAX_SPEAKER], sentence.strip()[:MAX_SENTENCE]
+        speaker, sentence = speaker.strip(), sentence.strip()
+        if times_required:
+            speaker, sentence = speaker[:MAX_SPEAKER] or 'Unknown', sentence[:MAX_SENTENCE]
+        elif len(sentence) > MAX_SENTENCE:
+            raise TranscriptError('shape')
+        if start is not None and end is not None:
+            end = max(start, end)
         if sentence:
-            clean.append({'speaker': speaker or 'Unknown', 'sentence': sentence,
-                          'start_time': float(start), 'end_time': float(max(start, end))})
+            clean.append({'speaker': speaker, 'sentence': sentence,
+                          'start_time': None if start is None else float(start),
+                          'end_time': None if end is None else float(end)})
     if not clean:
         raise TranscriptError('shape')
-    return json.dumps(clean)
+    return clean
 
 
 def keep_with(segments_json):

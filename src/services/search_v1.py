@@ -183,7 +183,8 @@ def candidate_query(user, terms, fields, recording_ids=None, tag_id=None, folder
                     include_children=False):
     from src.models import Recording
     from src.services.recording_scope import scope_condition
-    query = Recording.query.filter(scope_condition(user.id, scope))
+    from src.studio.admin_owner import from_others as _studio_everybodys, is_admin as _studio_is_admin, enabled as _studio_enabled  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
+    query = Recording.query.filter(_studio_everybodys(user, scope == 'all', scope_condition(user.id, scope)))  # studio add-on: scope=all is every recording for an administrator
     if recording_ids:
         query = query.filter(Recording.id.in_(recording_ids))
     if tag_id:
@@ -200,6 +201,8 @@ def candidate_query(user, terms, fields, recording_ids=None, tag_id=None, folder
     def contains(field, term):
         if field == 'transcript':
             return transcript_contains(columns[field], term)
+        if field == 'notes' and _studio_enabled() and _studio_is_admin(user):  # studio add-on: the recording's own notes
+            return text_contains(Recording.notes, term)
         if field == 'notes':
             # The caller's own notes only: on a shared recording their
             # personal notes, never the owner's notes column
@@ -261,7 +264,8 @@ def keyword_search(user, query_text, fields=FIELDS, speaker=None, limit=20, page
         if 'participants' in fields and recording.participants:
             found.append(_hit(recording, 'participants', recording.participants, terms, when))
         if 'notes' in fields:
-            notes = (recording.notes if is_owner(recording, user)
+            from src.studio.admin_owner import on_recording as _studio_as_owner  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
+            notes = (recording.notes if is_owner(recording, user) or _studio_as_owner(user, recording)  # studio add-on: the recording's own notes
                      else personal_notes.get(recording.id))
             for line in _lines(notes):
                 found.append(_hit(recording, 'notes', line, terms, when))
@@ -308,7 +312,8 @@ def semantic_search(user, query_text, limit=20, recording_ids=None, tag_id=None,
     from src.models import Recording
     from src.services.embeddings import SearchResults, search_mode_of, semantic_search_chunks
     from src.services.recording_scope import scope_condition
-    candidates = db.session.query(Recording.id).filter(scope_condition(user.id, scope))
+    from src.studio.admin_owner import from_others as _studio_everybodys  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
+    candidates = db.session.query(Recording.id).filter(_studio_everybodys(user, scope == 'all', scope_condition(user.id, scope)))  # studio add-on: as in candidate_query
     folder = folder_condition(folder_id, include_children, viewer_id=user.id)
     if folder is not None:
         candidates = candidates.filter(folder)

@@ -15,12 +15,17 @@ from src.database import db
 from src.models.sharing import SharedRecordingState
 
 
+def _studio_marks(user, recording):  # studio add-on: the account of another site marks the recording itself (src/studio/admin_owner.py)
+    from src.studio.admin_owner import marks_on_recording
+    return marks_on_recording(user, recording)
+
+
 def _state(recording, user):
     return SharedRecordingState.query.filter_by(recording_id=recording.id, user_id=user.id).first()
 
 
 def get_user_archived(recording, user):
-    if is_owner(recording, user):
+    if is_owner(recording, user) or _studio_marks(user, recording):  # studio add-on: the recording's own marks
         return bool(recording.is_archived)
     state = _state(recording, user)
     return bool(state and state.is_archived)
@@ -28,7 +33,7 @@ def get_user_archived(recording, user):
 
 def set_user_archived(recording, user, value, commit=True):
     value = bool(value)
-    if is_owner(recording, user):
+    if is_owner(recording, user) or _studio_marks(user, recording):  # studio add-on: the recording's own marks
         recording.is_archived = value
     else:
         state = _state(recording, user)
@@ -114,7 +119,7 @@ def get_user_recording_status(recording, user):
         Tuple of (is_inbox, is_highlighted)
     """
     # Owner uses the Recording model's global fields
-    if is_owner(recording, user):
+    if is_owner(recording, user) or _studio_marks(user, recording):  # studio add-on: the recording's own marks
         return (recording.is_inbox, recording.is_highlighted)
 
     # Shared recipient uses SharedRecordingState
@@ -145,7 +150,7 @@ def set_user_recording_status(recording, user, is_inbox=None, is_highlighted=Non
         Tuple of (is_inbox, is_highlighted) after update
     """
     # Owner updates the Recording model's global fields
-    if is_owner(recording, user):
+    if is_owner(recording, user) or _studio_marks(user, recording):  # studio add-on: the recording's own marks
         if is_inbox is not None:
             recording.is_inbox = is_inbox
         if is_highlighted is not None:

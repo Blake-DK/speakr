@@ -33,6 +33,7 @@ def _chat_or_404(chat_id):
 # --- what the page needs ----------------------------------------------------
 
 @studio_bp.route('/api/studio/chat-config', methods=['GET'])
+@require_scope('read')
 @login_required
 def chat_config():
     """The providers (no keys, only whether one is set), the workflows (no prompt text) and image generation."""
@@ -48,6 +49,7 @@ def chat_config():
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/attachables', methods=['GET'])
+@require_scope('read')
 @login_required
 def project_attachables(project_id):
     project, _role = access.project_for(project_id, current_user)
@@ -69,6 +71,7 @@ def list_project_chats(project_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/chats', methods=['POST'])
+@require_scope('write')
 @login_required
 def create_project_chat(project_id):
     project, role = access.project_for(project_id, current_user)
@@ -95,6 +98,7 @@ def get_chat(chat_id):
 
 
 @studio_bp.route('/api/studio/chats/<int:chat_id>', methods=['PUT'])
+@require_scope('write')
 @login_required
 def rename_chat(chat_id):
     chat, project, role = _chat_or_404(chat_id)
@@ -111,6 +115,7 @@ def rename_chat(chat_id):
 
 
 @studio_bp.route('/api/studio/chats/<int:chat_id>', methods=['DELETE'])
+@require_scope('delete')
 @login_required
 def delete_chat(chat_id):
     chat, project, role = _chat_or_404(chat_id)
@@ -126,6 +131,7 @@ def delete_chat(chat_id):
 
 
 @studio_bp.route('/api/studio/chats/<int:chat_id>/stream', methods=['POST'])
+@require_scope('process')
 @login_required
 def stream_chat_message(chat_id):
     chat, project, role = _chat_or_404(chat_id)
@@ -137,7 +143,19 @@ def stream_chat_message(chat_id):
         return _refused(exc)
 
 
+@studio_bp.route('/api/studio/chats/<int:chat_id>/stop', methods=['POST'])
+@require_scope('process')
+@login_required
+def stop_chat_answer(chat_id):
+    """Stop the answer being written; what is there so far is kept, marked "(stopped)"."""
+    chat, project, role = _chat_or_404(chat_id)
+    if chat is None:
+        return _not_found()
+    return jsonify({'success': True, 'stopping': chats.request_stop(chat)}), 202
+
+
 @studio_bp.route('/api/studio/chats/<int:chat_id>/regenerate', methods=['POST'])
+@require_scope('process')
 @login_required
 def regenerate_chat_answer(chat_id):
     chat, project, role = _chat_or_404(chat_id)
@@ -150,6 +168,7 @@ def regenerate_chat_answer(chat_id):
 
 
 @studio_bp.route('/api/studio/messages/<int:message_id>', methods=['PUT'])
+@require_scope('write')
 @login_required
 def edit_chat_message(message_id):
     from src.studio.models import StudioMessage

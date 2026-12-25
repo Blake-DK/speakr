@@ -506,8 +506,9 @@ def _searchable_chunks_query(user_id, filters=None):
     """
     # The access rule stays in SQL as a subquery, so a large library does not
     # materialize every accessible recording id into a Python list first.
+    from src.studio.admin_owner import named_recordings as _studio_named  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
     accessible_recordings = db.session.query(Recording.id).filter(
-        scope_condition(user_id, 'all')
+        _studio_named(user_id, filters, scope_condition(user_id, 'all'))  # studio add-on: and the ones an administrator names
     )
     chunks_query = TranscriptChunk.query.filter(
         TranscriptChunk.recording_id.in_(accessible_recordings)

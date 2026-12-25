@@ -93,10 +93,19 @@ AUDITED = {
     'api_v1.v1_delete_attachment': EDITED,
     'api_v1.v1_update_transcript': EDITED,
     'api_v1.v1_translate_transcript': REPROCESSED,
+    # studio add-on: what another site can do with a key (STUDIO.md)
+    'studio.replace_recording_transcript': EDITED,
+    'studio.keep_recording': EDITED,
+    'studio.translate_recording': REPROCESSED,
 }
 
 # endpoint -> why no event is recorded
 NOT_AUDITED = {
+    # studio add-on: what another site can do with a key (STUDIO.md)
+    'studio.recording_progress': 'status of processing, no content',
+    'studio.recording_speaker_suggestions': 'names of saved speakers for the dialog',
+    'studio.move_recording': 'folder assignment',
+    'studio.set_recording_tags': 'tag assignment',
     # Requested on a timer or with every view of a recording; the view itself is recorded
     'recordings.get_recording_status_only': 'status poll (BACKGROUND_ENDPOINTS)',
     'api_v1.get_recording_status': 'status of processing, no content',
@@ -210,6 +219,7 @@ ADMIN_AUDITED = {
     'admin.admin_job_retry': {'admin.job.retried'},
     'admin.admin_job_retry_now': {'admin.job.retried'},
     'admin.admin_job_cancel': {'recording.job.canceled', 'admin.job.canceled'},
+    'studio.cancel_job': {'recording.job.canceled', 'admin.job.canceled'},  # studio add-on
     'admin.admin_job_delete': {'recording.job.canceled', 'admin.job.canceled', 'admin.job.deleted'},
     'admin.admin_jobs_bulk': {'recording.job.canceled', 'admin.job.retried', 'admin.job.canceled', 'admin.job.deleted'},
     'admin.admin_jobs_clear': {'admin.jobs.cleared', 'admin.job.retried'},

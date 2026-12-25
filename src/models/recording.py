@@ -265,11 +265,12 @@ class Recording(db.Model):
         templates and transcription defaults read get_visible_tags, so the
         settings of such a tag do not apply to the owner's recording.
         """
+        from src.studio.admin_owner import display_tags as _studio_display_tags  # studio add-on: the account of another site (src/studio/admin_owner.py)
         visible = self.get_visible_tags(viewer_user, member_group_ids)
         if viewer_user is None or not _is_owner(self, viewer_user):
-            return visible
+            return _studio_display_tags(self, viewer_user, visible)  # studio add-on: its tags are for everybody
         shown = {tag.id for tag in visible}
-        return [tag for tag in (self.tags or []) if tag.id in shown or tag.group_id]
+        return _studio_display_tags(self, viewer_user, [tag for tag in (self.tags or []) if tag.id in shown or tag.group_id])  # studio add-on: its tags are for everybody
 
     @validates('title')
     def _clip_title(self, key, value):

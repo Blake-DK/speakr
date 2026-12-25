@@ -88,7 +88,7 @@ def test_the_upload_keeps_the_transcript_with_the_recording_in_the_project(world
 def test_an_unreadable_transcript_stops_the_upload(world):
     owner = world.user()
     project_id = world.project(owner)
-    for transcript in (None, b'nope', []):
+    for transcript in (b'nope', []):  # none at all is an upload for speech-to-text (test_engine_uploads.py)
         response = _upload(world.client(owner), project_id, transcript)
         assert response.status_code == 400
     assert Recording.query.filter_by(user_id=owner).count() == 0

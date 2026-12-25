@@ -28,8 +28,20 @@ from src.database import db
 
 logger = logging.getLogger(__name__)
 
-# (step id, callable taking the engine). Empty: the tables are as created.
-STEPS = []
+
+def _another_sites_people(engine):
+    """The name another site gives for a row (src/studio/authors.py), and the stop of an answer."""
+    from src.utils.database import add_column_if_not_exists
+    for table in ('studio_message', 'studio_document', 'studio_material', 'studio_chat', 'studio_voice_reference'):
+        add_column_if_not_exists(engine, table, 'by_name', 'VARCHAR(100)')
+    add_column_if_not_exists(engine, 'studio_document', 'updated_by_name', 'VARCHAR(100)')
+    add_column_if_not_exists(engine, 'studio_chat', 'stop_token', 'VARCHAR(64)')
+
+
+# (step id, callable taking the engine).
+STEPS = [
+    ('0001_another_sites_people', _another_sites_people),
+]
 
 
 def _applied(engine):

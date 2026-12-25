@@ -236,7 +236,20 @@ REUSED = {
          "test_upload_join.py::test_join_groups_belong_to_one_user")),
     "recordings._playable_recording": through(PARITY + "v1_recording_peaks", SHARED_ROWS, ONE_SCOPE),
     "recordings.apply_transcription_update": through(PARITY + "v1_update_transcript", SHARED_ROWS, ONE_SCOPE),
-    "recordings.translate_transcription": through(PARITY + "v1_translate_transcript", SHARED_ROWS, ONE_SCOPE),
+    "recordings.translate_transcription": {
+        **through(PARITY + "v1_translate_transcript", SHARED_ROWS, ONE_SCOPE),
+        **through("src.studio.engine_routes:translate_recording",  # studio add-on
+                  ("checks in its own body what current_user may do with the recording",
+                   "studio/test_engine_scopes.py::test_another_persons_key_reaches_neither_the_project_nor_its_recording"),
+                  ("takes every right of the account for granted; the scope of the route covers all it does",
+                   "studio/test_engine_scopes.py::test_each_route_works_with_its_scope_and_is_closed_without_it"))},
+    "recordings.upload_incognito": through(
+        "src.studio.engine_routes:upload_unkept",  # studio add-on
+        ("stores nothing, whoever sends it", "studio/test_engine_uploads.py::test_an_upload_that_keeps_nothing_answers_with_everything"),
+        ("checks itself that the site has it on",
+         "studio/test_engine_uploads.py::test_an_upload_that_keeps_nothing_is_refused_while_the_site_has_it_off"),
+        ("does not look at scopes; the route needs upload and process",
+         "studio/test_engine_scopes.py::test_an_upload_that_keeps_nothing_needs_both_scopes")),
     "recordings.regenerate_title": through(API + "api_regenerate_title", SHARED_ROWS, ONE_SCOPE),
     "recordings.reset_status": through(PARITY + "v1_reset_recording_status", SHARED_ROWS, ONE_SCOPE),
     "recordings.auto_identify_speakers": through(
@@ -281,9 +294,9 @@ REUSED = {
         **through("src.file_monitor:FileMonitor._process_file",
                   (NO_REQUEST + "the owner and the tag are those of the watch folder",
                    "test_ingestion_characterization_entrypoints.py::test_file_monitor")),
-        **through("src.studio.routes:upload_recording_with_transcript",  # studio add-on
-                  ("does not ask for the share scope; no token with scopes reaches this route",
-                   "test_studio_read_scope.py::test_every_other_studio_api_route_refuses_scoped_tokens"),
+        **through("src.studio.engine:upload",  # studio add-on
+                  ("does not ask for the share scope; the caller asks for it for a tag that shares, and a project's people see what is added to it",
+                   "studio/test_engine_uploads.py::test_an_upload_into_a_shared_project_needs_no_share_scope_and_its_people_see_it"),
                   ("stores in the folder it is given; the caller finds the project for current_user",
                    "studio/test_teams_upload.py::test_someone_without_the_project_gets_404")),
         **through("src.services.meeting_bots.service:run_fetch",

@@ -54,15 +54,15 @@ def create_from_recording(project, user, recording_id, title=None):
     Shared by the route and by importers, so both make the same row.
     """
     from src.database import db
-    from src.studio import projects
+    from src.studio import authors, projects
     from src.studio.i18n import studio_t
     from src.studio.models import StudioVoiceReference
     source = projects.recording_for_voice(project, user, recording_id)
     if StudioVoiceReference.query.filter_by(project_id=project.id, recording_id=source.id).first():
         raise projects.ProjectError('studio.voice.errors.already')
     fallback = projects.recording_titles([source.id], user).get(source.id) or studio_t('studio.voice.untitledRecording')
-    reference = StudioVoiceReference(project_id=project.id, created_by=user.id, recording_id=source.id,
-                                     title=clean_title(title, fallback))
+    reference = StudioVoiceReference(project_id=project.id, created_by=user.id, by_name=authors.by_name(),
+                                     recording_id=source.id, title=clean_title(title, fallback))
     db.session.add(reference)
     return reference
 
@@ -73,7 +73,7 @@ def create_from_text(project, user, text, title=None):
     Raises projects.ProjectError when nothing is left after the clean-up.
     """
     from src.database import db
-    from src.studio import projects
+    from src.studio import authors, projects
     from src.studio.i18n import studio_t
     from src.studio.models import StudioVoiceReference
     if not isinstance(text, str):
@@ -81,13 +81,30 @@ def create_from_text(project, user, text, title=None):
     cleaned = clean_transcript(text)[:MAX_TEXT_CHARS]
     if not cleaned:
         raise projects.ProjectError('studio.voice.errors.empty')
-    reference = StudioVoiceReference(project_id=project.id, created_by=user.id, text=cleaned,
-                                     title=clean_title(title, studio_t('studio.voice.untitledText')))
+    reference = StudioVoiceReference(project_id=project.id, created_by=user.id, by_name=authors.by_name(),
+                                     text=cleaned, title=clean_title(title, studio_t('studio.voice.untitledText')))
     db.session.add(reference)
     return reference
 
 
-def to_dict(reference, recording_title, can_delete, with_text=False):
+def update(reference, data):
+    """Change the title, and the text of a pasted one. Not committed. Raises projects.ProjectError."""
+    from src.studio import projects
+    if 'text' in data:
+        if reference.recording_id:
+            raise projects.ProjectError('studio.voice.errors.fromRecording')
+        text = data['text']
+        cleaned = clean_transcript(text)[:MAX_TEXT_CHARS] if isinstance(text, str) else ''
+        if not cleaned:
+            raise projects.ProjectError('studio.voice.errors.empty')
+        reference.text = cleaned
+    if 'title' in data:
+        reference.title = clean_title(data['title'], reference.title)
+
+
+def to_dict(reference, recording_title, can_delete, with_text=False, names=None):
+    from src.studio import authors
+    names = names if names is not None else authors.usernames([reference.created_by])
     data = {
         'id': reference.id,
         'project_id': reference.project_id,
@@ -97,6 +114,7 @@ def to_dict(reference, recording_title, can_delete, with_text=False):
         'recording_title': recording_title,
         'chars': len(reference.text or ''),
         'created_by': reference.created_by,
+        'created_by_name': reference.by_name or names.get(reference.created_by),
         'created_at': reference.created_at.isoformat() + 'Z' if reference.created_at else None,
         'can_delete': can_delete,
     }

@@ -10,8 +10,8 @@ from flask import Blueprint, abort, jsonify, render_template, request
 from flask_login import current_user, login_required
 
 from src.database import db
-from src.utils.token_auth import require_scope
-from src.studio import access, admin_access, admin_owner, landing, materials, projects, sharing, sign_in, speaker_view, voice
+from src.utils.token_auth import is_token_request, require_scope
+from src.studio import access, admin_access, admin_owner, authors, landing, materials, projects, sharing, sign_in, speaker_view, voice
 from src.studio.i18n import studio_message, studio_strings, studio_strings_for, studio_t, user_language
 
 from src.studio.brand import DEFAULT_SOURCE_URL, app_name, release, source_link, source_url  # noqa: F401
@@ -135,6 +135,7 @@ def project_switcher():
 
 
 @studio_bp.route('/api/studio/projects', methods=['POST'])
+@require_scope('write')
 @login_required
 def create_project():
     try:
@@ -156,6 +157,7 @@ def get_project(project_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>', methods=['PUT'])
+@require_scope('write')
 @login_required
 def update_project(project_id):
     project, role = access.project_for(project_id, current_user)
@@ -171,13 +173,17 @@ def update_project(project_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>', methods=['DELETE'])
+@require_scope('delete')
 @login_required
 def delete_project(project_id):
+    """Recordings stay with their owners. A person is asked on the page; a key is refused while there are any."""
     project, role = access.project_for(project_id, current_user)
     if project is None:
         return _not_found()
     if not access.capabilities(project, role, current_user)['delete']:
         return _error('studio.errors.ownerOnly', 403)
+    if is_token_request() and projects.has_recordings(project):
+        return _error('studio.errors.hasRecordings', 409)
     try:
         sharing.delete_project(project)
         db.session.commit()
@@ -195,7 +201,7 @@ def project_recordings(project_id):
     if project is None:
         return _not_found()
     visible, hidden = projects.split_recordings(project, current_user)
-    return jsonify({'items': projects.recording_list(project, current_user, visible),
+    return jsonify({'items': projects.recording_list(current_user, visible),
                     'hidden': projects.hidden_summary(hidden)})
 
 
@@ -218,31 +224,21 @@ def recording_folder(project_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/recordings', methods=['POST'])
+@require_scope('upload')
 @login_required
 def upload_recording_with_transcript(project_id):
-    """A recording and its Teams transcript in one upload: transcribed from the .vtt, summarised once
-    (src/studio/teams_upload.py). Otherwise exactly Speakr's own upload, into the project's folder."""
-    from src.api.recordings import ingest_uploaded_recording
-    from src.studio import teams_upload
+    """Speakr's own upload, into the project's folder. With a Teams transcript in the same request it is
+    transcribed from that and summarised once (src/studio/teams_upload.py, src/studio/engine.py)."""
+    from src.studio import engine
     project, role = access.project_for(project_id, current_user)
     if project is None:
         return _not_found()
-    if not access.capabilities(project, role, current_user)['add_recording']:
-        return _error('studio.errors.membersOnly', 403)
     try:
-        segments = teams_upload.read_segments(request.files.get('teams_transcript'))
-    except teams_upload.TranscriptError:
-        return _error('studio.errors.teamsTranscript', 400)
-    try:
-        folder = sharing.ensure_folder(project)
-        db.session.commit()
-    except sharing.SharingError as exc:
+        folder = engine.project_folder_for_adding(project, role, current_user)
+        return engine.upload(current_user, request.files, request.form, folder)
+    except projects.ProjectError as exc:
         db.session.rollback()
         return _error(exc.key, exc.status, **exc.params)
-    form = request.form.copy()
-    form['folder_id'] = str(folder.id)
-    return ingest_uploaded_recording(owner=current_user, uploaded_file=request.files.get('file'), form=form,
-                                     prepare=teams_upload.keep_with(segments))
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/people', methods=['PUT'])
@@ -290,11 +286,14 @@ def list_materials(project_id):
         return _not_found()
     rows = StudioMaterial.query.filter_by(project_id=project.id).order_by(
         StudioMaterial.created_at.desc(), StudioMaterial.id.desc()).all()
+    names = authors.usernames([m.uploaded_by for m in rows])
     return jsonify({'items': [
-        materials.to_dict(m, access.may_delete_item(project, role, current_user, m.uploaded_by)) for m in rows]})
+        materials.to_dict(m, access.may_delete_item(project, role, current_user, m.uploaded_by), names=names)
+        for m in rows]})
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/materials', methods=['POST'])
+@require_scope('upload')
 @login_required
 def upload_materials(project_id):
     project, role = access.project_for(project_id, current_user)
@@ -339,6 +338,7 @@ def get_material(material_id):
 
 
 @studio_bp.route('/api/studio/materials/<int:material_id>/file', methods=['GET'])
+@require_scope('read')
 @login_required
 def material_file(material_id):
     material, _project, _role = _material_for(material_id)
@@ -351,6 +351,7 @@ def material_file(material_id):
 
 
 @studio_bp.route('/api/studio/materials/<int:material_id>', methods=['DELETE'])
+@require_scope('delete')
 @login_required
 def delete_material(material_id):
     material, project, role = _material_for(material_id)
@@ -388,13 +389,15 @@ def list_voice(project_id):
     rows = StudioVoiceReference.query.filter_by(project_id=project.id).order_by(
         StudioVoiceReference.created_at.desc(), StudioVoiceReference.id.desc()).all()
     titles = projects.recording_titles([r.recording_id for r in rows], current_user)
+    names = authors.usernames([r.created_by for r in rows])
     return jsonify({'items': [
         voice.to_dict(r, titles.get(r.recording_id), access.may_delete_item(project, role, current_user,
-                                                                          r.created_by))
+                                                                          r.created_by), names=names)
         for r in rows]})
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/voice', methods=['POST'])
+@require_scope('write')
 @login_required
 def add_voice(project_id):
     project, role = access.project_for(project_id, current_user)
@@ -432,7 +435,30 @@ def get_voice(reference_id):
                                  with_text=True))
 
 
+@studio_bp.route('/api/studio/voice/<int:reference_id>', methods=['PUT'])
+@require_scope('write')
+@login_required
+def update_voice(reference_id):
+    """{"title": "...", "text": "..."}; the text only of a pasted one."""
+    reference, project, role = _voice_for(reference_id)
+    if reference is None:
+        return _not_found()
+    may_change = access.may_delete_item(project, role, current_user, reference.created_by)
+    if not may_change:
+        return _error('studio.errors.uploaderOrOwner', 403)
+    data = request.get_json(silent=True)
+    try:
+        voice.update(reference, data if isinstance(data, dict) else {})
+    except projects.ProjectError as exc:
+        db.session.rollback()
+        return _error(exc.key, exc.status, **exc.params)
+    db.session.commit()
+    titles = projects.recording_titles([reference.recording_id], current_user)
+    return jsonify(voice.to_dict(reference, titles.get(reference.recording_id), may_change, with_text=True))
+
+
 @studio_bp.route('/api/studio/voice/<int:reference_id>', methods=['DELETE'])
+@require_scope('delete')
 @login_required
 def delete_voice(reference_id):
     reference, project, role = _voice_for(reference_id)
@@ -445,7 +471,9 @@ def delete_voice(reference_id):
     return jsonify({'success': True})
 
 
-# The chats (src/studio/chat_routes.py) and the documents and generated images
-# (src/studio/document_routes.py) are routes of this blueprint too.
+# The chats (src/studio/chat_routes.py), the documents and generated images
+# (src/studio/document_routes.py) and what another site needs
+# (src/studio/engine_routes.py) are routes of this blueprint too.
 from src.studio import chat_routes as _chat_routes  # noqa: E402,F401
 from src.studio import document_routes as _document_routes  # noqa: E402,F401
+from src.studio import engine_routes as _engine_routes  # noqa: E402,F401

@@ -254,6 +254,13 @@
       "ownerOnly": "Only the project's owner can do that.",
       "membersOnly": "Only the owner and the people on the project's People list can add recordings.",
       "uploaderOrOwner": "Only the person who added it, or the project's owner, can delete it.",
+      "foldersOff": "The Folders feature is switched off on this site, so a recording cannot go into a project. An administrator can switch it on under Admin, System settings.",
+      "projectPrivate": "That project is private, so its owner could not open a recording of somebody else. Add people to the project first.",
+      "mergeOneProject": "Recordings of different people can be merged only when they are all in the same project.",
+      "tags": "Tags are a list of at most {{max}} words, each of at most {{length}} characters.",
+      "transcript": "The transcript could not be read: it needs at least one line, each with a speaker, its text, and a start and end in seconds or none.",
+      "adminOnly": "Only an administrator can do that.",
+      "hasRecordings": "The project still has recordings. Move them out or delete them first.",
       "nameRequired": "Give the project a name.",
       "fieldInvalid": "The {{field}} is not text.",
       "fieldTooLong": "The {{field}} is too long (at most {{max}} characters).",
@@ -282,6 +289,7 @@
       "errors": {
         "recording": "That recording is not in this project, or you cannot open it.",
         "already": "That recording is a voice reference already.",
+        "fromRecording": "The text of this voice reference is a recording's transcript, so it is changed there.",
         "empty": "There is no text left after removing timestamps and cue numbers."
       }
     },

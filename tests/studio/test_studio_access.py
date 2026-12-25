@@ -15,6 +15,7 @@ Here the explicit member is a person the owner put on the People list, and
 import pytest
 
 from src.app import db
+from src.models import ProcessingJob
 from src.studio import access
 from src.studio.models import (StudioChat, StudioDocument, StudioMaterial, StudioMessage, StudioProject,
                                StudioVoiceReference)
@@ -52,10 +53,12 @@ def matrix(world, sharing_on):
     document = StudioDocument(project_id=project_id, created_by=owner, updated_by=owner, title='Matrix document',
                               kind='other', body='The tagline.')
     db.session.add(document)
+    job = ProcessingJob(user_id=owner, recording_id=recording_id, job_type='summarize', status='queued')
+    db.session.add(job)
     db.session.commit()
     return dict(world=world, owner=owner, member=member, admin=admin, outsider=outsider, project=project_id,
                 folder=folder_id, recording=recording_id, material=material_id, voice=voice.get_json()['id'],
-                chat=chat.id, message=message.id, document=document.id)
+                chat=chat.id, message=message.id, document=document.id, job=job.id)
 
 
 def _user(user_id):
@@ -117,12 +120,23 @@ ROUTES = [
     ('delete', '/api/studio/documents/{d}', None),
     ('get', '/api/studio/documents/{d}/download', None),
     ('post', '/api/studio/projects/{p}/images', {'prompt': 'x'}),
+    ('put', '/api/studio/voice/{v}', {'title': 'x'}),
+    ('post', '/api/studio/chats/{c}/stop', None),
+    ('put', '/api/studio/recordings/{r}/transcript', {'segments': [
+        {'speaker': 'x', 'sentence': 'x', 'start_time': 0, 'end_time': 1}]}),
+    ('put', '/api/studio/recordings/{r}/project', {'project_id': None}),
+    ('put', '/api/studio/recordings/{r}/tags', {'tags': ['x']}),
+    ('put', '/api/studio/recordings/{r}/keep', {'keep': True}),
+    ('post', '/api/studio/recordings/{r}/translate', {'target_language': 'German'}),
+    ('get', '/api/studio/recordings/{r}/speaker-suggestions', None),
+    ('get', '/api/studio/recordings/{r}/progress', None),
+    ('delete', '/api/studio/jobs/{j}', None),
 ]
 
 
 def _routes(m):
     return [(method, path.format(p=m['project'], m=m['material'], v=m['voice'], c=m['chat'], g=m['message'],
-                                 d=m['document']), body)
+                                 d=m['document'], r=m['recording'], j=m['job']), body)
             for method, path, body in ROUTES]
 
 
@@ -134,7 +148,8 @@ def test_every_studio_route_with_an_id_is_covered_here():
         if rule.endpoint.startswith('studio.') and rule.arguments:
             path = (rule.rule.replace('<int:project_id>', '{p}').replace('<int:material_id>', '{m}')
                     .replace('<int:reference_id>', '{v}').replace('<int:chat_id>', '{c}')
-                    .replace('<int:message_id>', '{g}').replace('<int:document_id>', '{d}'))
+                    .replace('<int:message_id>', '{g}').replace('<int:document_id>', '{d}')
+                    .replace('<int:recording_id>', '{r}').replace('<int:job_id>', '{j}'))
             for method in rule.methods - {'HEAD', 'OPTIONS'}:
                 with_ids.add((method, path))
     assert with_ids == covered

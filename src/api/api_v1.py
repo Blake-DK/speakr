@@ -4359,7 +4359,8 @@ def inquire_v1():
     except FilterError as e:
         return jsonify(api_error(e.code)), 400
 
-    allowed = [rid for (rid,) in db.session.query(Recording.id).filter(scope_condition(current_user.id, scope))]
+    from src.studio.admin_owner import from_others as _studio_everybodys  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
+    allowed = [rid for (rid,) in db.session.query(Recording.id).filter(_studio_everybodys(current_user, scope == 'all', scope_condition(current_user.id, scope)))]  # studio add-on: scope=all is every recording for an administrator
     if wanted_ids:
         wanted = {int(r) for r in wanted_ids if str(r).isdigit()}
         allowed = [rid for rid in allowed if rid in wanted]

@@ -18,7 +18,8 @@ Carried over from the standalone app the studio replaces, behaviour kept:
   references go with every answer, except those the person switched off in
   the context bar (``excluded_doc_ids``, ``excluded_voice_ids``);
 - Stop, or a lost connection, keeps what was written so far, marked
-  "(stopped)".
+  "(stopped)". The page stops by closing its request; another site, which may
+  sit behind a proxy that keeps reading, asks with ``request_stop``.
 
 Streaming (``stream_response``): one Server-Sent Events response per answer,
 from a generator that holds its own app context, as Speakr's own chat route
@@ -44,7 +45,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import exists, or_
 
 from src.database import db
-from src.studio import access, attachments, providers, workflows
+from src.studio import access, attachments, authors, providers, workflows
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ TITLE_MAX = 60
 MESSAGE_MAX = 100_000
 LOCK_SECONDS = 120
 HEARTBEAT_SECONDS = 20
+STOP_CHECK_SECONDS = 1
 SNIPPET_LENGTH = 80
 STOPPED_SUFFIX = "\n\n*(stopped)*"
 SEARCH_MAX = 200
@@ -104,16 +106,8 @@ def is_busy(chat, now=None):
     return chat.busy_until is not None and chat.busy_until > now
 
 
-def _usernames(ids):
-    from src.models import User
-    ids = {i for i in ids if i}
-    if not ids:
-        return {}
-    return {u.id: u.username for u in User.query.filter(User.id.in_(ids)).all()}
-
-
 def to_dict(chat, role, user, names=None, snippet=None):
-    names = names if names is not None else _usernames([chat.created_by])
+    names = names if names is not None else authors.usernames([chat.created_by])
     workflow = workflows.WORKFLOWS.get(chat.kind)
     return {
         'id': chat.id,
@@ -123,7 +117,7 @@ def to_dict(chat, role, user, names=None, snippet=None):
         'workflow_title': workflow['title'] if workflow else None,
         'provider': chat.provider,
         'created_by': chat.created_by,
-        'created_by_name': names.get(chat.created_by),
+        'created_by_name': chat.by_name or names.get(chat.created_by),
         'created_at': _iso(chat.created_at),
         'updated_at': _iso(chat.updated_at),
         'busy': is_busy(chat),
@@ -159,7 +153,7 @@ def list_chats(project, role, user, q=''):
             exists().where(StudioMessage.chat_id == StudioChat.id).where(StudioMessage.content.ilike(like, escape='\\')),
         ))
     chats = query.order_by(StudioChat.created_at.desc(), StudioChat.id.desc()).all()
-    names = _usernames([c.created_by for c in chats])
+    names = authors.usernames([c.created_by for c in chats])
     result = []
     for chat in chats:
         snippet = None
@@ -184,7 +178,7 @@ def message_dicts(chat, user):
     """The chat's messages for the page, oldest first, with who sent them."""
     from src.studio.models import StudioMessage
     rows = StudioMessage.query.filter_by(chat_id=chat.id).order_by(StudioMessage.id).all()
-    names = _usernames([m.sender_id for m in rows])
+    names = authors.usernames([m.sender_id for m in rows])
     last_user = next((m for m in reversed(rows) if m.role == 'user'), None)
     editable = last_user is not None and last_user.sender_id == user.id and not is_busy(chat)
     return [{
@@ -193,7 +187,7 @@ def message_dicts(chat, user):
         'content': m.content,
         'attachments': [{'type': r.get('type'), 'id': r.get('id'), 'name': r.get('name')} for r in _refs(m)],
         'sender_id': m.sender_id,
-        'sender_name': names.get(m.sender_id),
+        'sender_name': m.by_name or names.get(m.sender_id),
         'is_mine': m.sender_id is not None and m.sender_id == user.id,
         'provider': m.provider,
         'model': m.model,
@@ -221,8 +215,8 @@ def create(project, user, data):
         web_search = workflow['web_search']
         title = workflow['title']
     now = datetime.utcnow()
-    chat = StudioChat(project_id=project.id, created_by=user.id, title=title, kind=kind, provider=provider,
-                      created_at=now, updated_at=now)
+    chat = StudioChat(project_id=project.id, created_by=user.id, by_name=authors.by_name(), title=title, kind=kind,
+                      provider=provider, created_at=now, updated_at=now)
     db.session.add(chat)
     db.session.commit()
     return chat, opening, web_search
@@ -285,6 +279,29 @@ def release(chat_id, token):
         {'busy_until': None, 'busy_token': None}, synchronize_session=False)
 
 
+def request_stop(chat):
+    """Ask for the answer being written in this chat to stop. False when none is. Commits.
+
+    The answer may be written by another worker, so the request goes through
+    the database; the stream looks for it about once a second."""
+    from src.studio.models import StudioChat
+    token = chat.busy_token if is_busy(chat) else None
+    if token is None:
+        return False
+    asked = StudioChat.query.filter_by(id=chat.id, busy_token=token).update({'stop_token': token},
+                                                                            synchronize_session=False)
+    db.session.commit()
+    return asked == 1
+
+
+def stop_requested(chat_id, token):
+    from src.studio.models import StudioChat
+    try:
+        return db.session.query(StudioChat.stop_token).filter_by(id=chat_id).scalar() == token
+    finally:
+        db.session.rollback()  # no transaction stays open while the model writes
+
+
 # --- editing ----------------------------------------------------------------
 
 def edit_last(message, chat, user, content):
@@ -307,6 +324,7 @@ def edit_last(message, chat, user, content):
         raise ChatError('studio.chat.errors.busy', 409)
     try:
         message.content = content
+        message.by_name = authors.by_name() or message.by_name
         StudioMessage.query.filter(StudioMessage.chat_id == chat.id, StudioMessage.id > message.id).delete(
             synchronize_session=False)
         chat.updated_at = datetime.utcnow()
@@ -416,7 +434,7 @@ def start_send(chat, project, user, data):
     try:
         now = datetime.utcnow()
         db.session.add(StudioMessage(chat_id=chat.id, role='user', content=message, attachments=json.dumps(refs),
-                                     sender_id=user.id, created_at=now))
+                                     sender_id=user.id, by_name=authors.by_name(), created_at=now))
         if chat.title in ('', None):
             chat.title = ' '.join(message.split())[:TITLE_MAX]
         chat.provider = provider
@@ -549,7 +567,7 @@ def stream_response(chat_id, token, provider, model, system, history, web_search
             error_text = None
             stopped = False
             failed = False
-            beat = time.monotonic()
+            beat = looked = time.monotonic()
             events = stream_chat(system, history, use_web_search=web_search, model=model)
             try:
                 yield ": start\n\n"
@@ -561,6 +579,11 @@ def stream_response(chat_id, token, provider, model, system, history, web_search
                         except Exception:
                             db.session.rollback()
                             logger.warning("Studio chat %s: the hold could not be extended", chat_id)
+                    if time.monotonic() - looked >= STOP_CHECK_SECONDS:
+                        looked = time.monotonic()
+                        if stop_requested(chat_id, token):
+                            stopped = True
+                            break
                     kind = event.get('type')
                     if kind == 'text':
                         parts.append(event['text'])
@@ -599,7 +622,7 @@ def stream_response(chat_id, token, provider, model, system, history, web_search
                             sources_kind)
             if failed:
                 yield _sse({'type': 'error', 'message': error_text})
-            yield _sse({'type': 'done'})
+            yield _sse({'type': 'done', 'stopped': True} if stopped else {'type': 'done'})
 
     response = Response(generate(), mimetype='text/event-stream')
     response.headers['Cache-Control'] = 'no-cache'

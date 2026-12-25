@@ -41,6 +41,7 @@ ENDPOINTS = {
     'studio.update_document': ('studio.item.changed', 'document', 'document_id'),
     'studio.rename_chat': ('studio.item.changed', 'chat', 'chat_id'),
     'studio.edit_chat_message': ('studio.item.changed', 'message', 'message_id'),
+    'studio.update_voice': ('studio.item.changed', 'voice', 'reference_id'),
     'studio.delete_material': ('studio.item.deleted', 'material', 'material_id'),
     'studio.delete_voice': ('studio.item.deleted', 'voice', 'reference_id'),
     'studio.delete_document': ('studio.item.deleted', 'document', 'document_id'),

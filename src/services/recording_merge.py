@@ -191,7 +191,8 @@ def _validate_sources(user, recording_ids, storage, require_settled=True, settle
     for rid in ordered_ids:
         rec = db.session.get(Recording, rid)
         # Only the owner of each source may merge it.
-        if not rec or not can(user, rec, MERGE):
+        from src.studio.engine import merges as _studio_merges  # studio add-on: a project's recordings of several people (src/studio/engine.py)
+        if not rec or not (can(user, rec, MERGE) or _studio_merges(user.id, rec)):  # studio add-on: a merge through the studio's route
             raise MergeError("One or more recordings were not found.")
         if require_settled and rec.id not in exempt_ids and rec.status not in _STABLE_STATUSES:
             raise MergeError(
@@ -355,7 +356,8 @@ def create_merge_recording(user, recording_ids, title=None, delete_originals=Fal
     from src.services.auto_shares import share_level_on, strictest_limits
     from src.services.folder_assign import assign_folder, effective_folder, folder_assign_error
     first_folder = effective_folder(first)
-    if first_folder is not None and folder_assign_error(first, first_folder, user, 'folder_access_denied'):
+    from src.studio.engine import decides_place as _studio_decides_place  # studio add-on: a project's folder (src/studio/engine.py)
+    if first_folder is not None and not _studio_decides_place(first_folder) and folder_assign_error(first, first_folder, user, 'folder_access_denied'):  # studio add-on: the merged recording stays in the project
         first_folder = None
     first_level = share_level_on(first, first_folder) if first_folder is not None else None
     # A person whose access the owner revoked or lowered on one of the sources
@@ -481,7 +483,8 @@ def run_merge_job(recording, params):
     else:
         for rid in source_ids:
             rec = db.session.get(Recording, rid)
-            if not rec or not can(recording.user_id, rec, MERGE):
+            from src.studio.engine import merges as _studio_merges  # studio add-on: a project's recordings of several people (src/studio/engine.py)
+            if not rec or not (can(recording.user_id, rec, MERGE) or _studio_merges(recording.user_id, rec, queued=True)):  # studio add-on: a merge through the studio's route
                 raise MergeError("A source recording is no longer available.")
             if not rec.audio_path or not storage.exists(rec.audio_path):
                 raise MergeError("Audio for a source recording is unavailable.")

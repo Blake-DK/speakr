@@ -82,6 +82,8 @@ class StudioMaterial(db.Model):
     size = db.Column(db.Integer, nullable=False)
     storage_locator = db.Column(db.String(500), nullable=False)
     text = db.Column(db.Text, nullable=True)
+    # The person another site named for it (src/studio/authors.py), else NULL.
+    by_name = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -98,6 +100,8 @@ class StudioVoiceReference(db.Model):
     recording_id = db.Column(db.Integer, db.ForeignKey('recording.id', ondelete='CASCADE'), nullable=True,
                              index=True)
     text = db.Column(db.Text, nullable=True)
+    # The person another site named for it (src/studio/authors.py), else NULL.
+    by_name = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -162,7 +166,8 @@ class StudioChat(db.Model):
     ``provider`` is the provider of the latest answer. ``busy_until`` and
     ``busy_token`` hold the chat while an answer is being written, so a second
     send to the same chat is refused instead of mixing the history; a holder
-    that died (a crashed worker) lets go when ``busy_until`` passes.
+    that died (a crashed worker) lets go when ``busy_until`` passes. ``stop_token``
+    is the ``busy_token`` of an answer that was asked to stop.
     """
 
     __tablename__ = 'studio_chat'
@@ -176,6 +181,9 @@ class StudioChat(db.Model):
     provider = db.Column(db.String(20), nullable=False, default='claude')
     busy_until = db.Column(db.DateTime, nullable=True)
     busy_token = db.Column(db.String(64), nullable=True)
+    stop_token = db.Column(db.String(64), nullable=True)
+    # The person another site named for it (src/studio/authors.py), else NULL.
+    by_name = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
@@ -205,6 +213,8 @@ class StudioMessage(db.Model):
     model = db.Column(db.String(100), nullable=True)
     # Token counts of an answer, as JSON ({"input_tokens": ..., "output_tokens": ..., ...}).
     usage = db.Column(db.Text, nullable=True)
+    # The person another site named for it (src/studio/authors.py), else NULL.
+    by_name = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -245,6 +255,9 @@ class StudioDocument(db.Model):
     title = db.Column(db.String(200), nullable=False)
     kind = db.Column(db.String(40), nullable=False, default='other')
     body = db.Column(db.Text, nullable=False, default='')
+    # The people another site named for it (src/studio/authors.py): who made it, who changed it last.
+    by_name = db.Column(db.String(100), nullable=True)
+    updated_by_name = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 

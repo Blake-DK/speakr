@@ -43,6 +43,17 @@ def _text(data, field, limit, required=False):
     return value
 
 
+def _language(value):
+    """The language of the project's recordings as Speakr's folders keep it: a code, None for "find out"."""
+    from src.utils.language import normalize_language_code
+    if value is None or (isinstance(value, str) and value.strip().lower() in ('', 'auto')):
+        return None
+    code = normalize_language_code(value) if isinstance(value, str) else None
+    if code is None:
+        raise ProjectError('studio.errors.fieldInvalid', field='language')
+    return code
+
+
 def create(owner, data):
     """A new private project with its own folder. Commits."""
     from src.studio.models import StudioProject
@@ -90,6 +101,11 @@ def update(project, caps, data):
         prompt = _text(data, 'initial_prompt', MAX_HINT_LENGTH) if 'initial_prompt' in data else (
             (folder.default_initial_prompt or '') if folder else '')
         sharing.set_hints(project, hotwords, prompt)
+    if 'language' in data:
+        if not caps['edit_hints']:
+            raise ProjectError('studio.errors.ownerOnly', 403)
+        code = _language(data['language'])
+        sharing.ensure_folder(project).default_language = code
     project.updated_at = datetime.utcnow()
     db.session.commit()
     return project
@@ -201,6 +217,7 @@ def detail(project, role, user):
         'notes': project.notes or '',
         'hotwords': (folder.default_hotwords or '') if folder else '',
         'initial_prompt': (folder.default_initial_prompt or '') if folder else '',
+        'language': (folder.default_language or '') if folder else '',
         'owner_id': project.owner_id,
         'owner_name': _owner_name(project),
         'role': role,
@@ -223,6 +240,14 @@ def detail(project, role, user):
 
 # --- recordings -------------------------------------------------------------
 
+def for_a_list():
+    """Loader options for recordings that recording_list shows: tags once for all, the long texts not at all."""
+    from sqlalchemy.orm import defer, selectinload
+    from src.models import Recording, RecordingTag
+    return (selectinload(Recording.tag_associations).joinedload(RecordingTag.tag),
+            defer(Recording.transcription), defer(Recording.summary))
+
+
 def split_recordings(project, user):
     """(the recordings in the project's folder that Speakr lets the user open, the others), newest first."""
     from src.services import recording_access
@@ -230,12 +255,20 @@ def split_recordings(project, user):
     folder = access.project_folder(project)
     if folder is None:
         return [], []
-    rows = Recording.query.filter(Recording.folder_id == folder.id).order_by(
+    rows = Recording.query.options(*for_a_list()).filter(Recording.folder_id == folder.id).order_by(
         Recording.created_at.desc(), Recording.id.desc()).all()
     visible, hidden = [], []
     for row in rows:
         (visible if recording_access.can(user, row, recording_access.VIEW) else hidden).append(row)
     return visible, hidden
+
+
+def has_recordings(project):
+    """Whether any recording is in the project's folder, whoever may open it."""
+    from src.models import Recording
+    folder = access.project_folder(project)
+    return folder is not None and db.session.query(
+        db.session.query(Recording.id).filter(Recording.folder_id == folder.id).exists()).scalar()
 
 
 def visible_recordings(project, user):
@@ -251,10 +284,58 @@ def hidden_summary(hidden):
     return {'count': len(hidden), 'owners': names}
 
 
-def recording_list(project, user, rows=None):
+def _own_states(rows, user):
+    """{recording id: (inbox, star, archive)} as this person has set them: Speakr keeps them per person,
+    and the account of another site has the recording's own (admin_owner.marks_on_recording)."""
+    from src.models import SharedRecordingState
+    from src.services import recording_access
+    own = {r.id for r in rows if recording_access.is_owner(r, user) or admin_owner.marks_on_recording(user, r)}
+    others = [r.id for r in rows if r.id not in own]
+    kept = {s.recording_id: s for s in SharedRecordingState.query.filter(
+        SharedRecordingState.user_id == user.id, SharedRecordingState.recording_id.in_(others)).all()} if others else {}
+    states = {}
+    for r in rows:
+        if r.id in own:
+            states[r.id] = (bool(r.is_inbox), bool(r.is_highlighted), bool(r.is_archived))
+        else:
+            state = kept.get(r.id)  # none yet: in the inbox, as Speakr has it
+            states[r.id] = (state.is_inbox is not False, bool(state.is_highlighted), bool(state.is_archived)) \
+                if state else (True, False, False)
+    return states
+
+
+def _same_files(rows, user):
+    """{recording id: ids of the others with the same audio file, whoever added them, that the user may open}."""
+    from sqlalchemy.orm import load_only
+    from src.models import Recording
+    from src.services import recording_access
+    hashes = {r.file_hash for r in rows if r.file_hash}
+    if not hashes:
+        return {}
+    same = Recording.query.options(load_only(Recording.id, Recording.user_id, Recording.file_hash)).filter(
+        Recording.file_hash.in_(hashes)).all()
+    may_open = recording_access.allowed_ids(same, user, recording_access.VIEW)
+    by_hash = {}
+    for r in same:
+        if r.id in may_open:
+            by_hash.setdefault(r.file_hash, []).append(r.id)
+    return {r.id: sorted(i for i in by_hash.get(r.file_hash, ()) if i != r.id) for r in rows if r.file_hash}
+
+
+def tag_list(tags):
+    """Tags as API v1 gives them."""
+    return [{'id': t.id, 'name': t.name, 'color': t.color} for t in tags]
+
+
+def recording_list(user, rows):
+    """Recordings as the project page and another site's lists show them."""
     from src.services import recording_access
     from src.models import User
-    rows = visible_recordings(project, user) if rows is None else rows
+    from src.services.recording_list import group_ids_of
+    from src.studio.engine import short_error
+    states = _own_states(rows, user)
+    duplicates = _same_files(rows, user)
+    group_ids = group_ids_of(user, rows)
     owners = {u.id: u.username for u in User.query.filter(User.id.in_({r.user_id for r in rows if r.user_id})).all()}
     return [{
         'id': r.id,
@@ -265,7 +346,14 @@ def recording_list(project, user, rows=None):
         'duration_seconds': r.audio_duration_seconds,
         'owner_name': owners.get(r.user_id),
         'is_mine': recording_access.is_owner(r, user),
-        'is_archived': bool(r.is_archived),
+        'is_inbox': states[r.id][0],
+        'is_highlighted': states[r.id][1],
+        'is_archived': states[r.id][2],
+        'deletion_exempt': bool(r.deletion_exempt),
+        'mime_type': r.mime_type,
+        'error': short_error(r),
+        'duplicates': duplicates.get(r.id, []),
+        'tags': tag_list(r.get_display_tags(user, group_ids)),
         'can_edit': recording_access.can(user, r, recording_access.EDIT),  # may replace the transcript (a Teams import)
         'url': f'/recordings/{r.id}',
     } for r in rows]

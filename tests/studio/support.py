@@ -15,7 +15,7 @@ from flask.testing import FlaskClient
 
 from src.app import app, db
 from src.models import (Folder, Group, GroupMembership, InternalShare, ProcessingJob, Recording, RecordingTag,
-                        SharedRecordingState, SystemSetting, User)
+                        SharedRecordingState, SystemSetting, Tag, User)
 from src.studio.models import (StudioAdminGrant, StudioAdminProject, StudioChat, StudioDocument, StudioMaterial,
                                StudioMessage, StudioProject, StudioProjectMember, StudioProjectVisit,
                                StudioVoiceReference)
@@ -119,6 +119,7 @@ class World:
             Folder.query.filter(Folder.group_id.in_(group_ids)).update({'group_id': None}, synchronize_session=False)
             Group.query.filter(Group.id.in_(group_ids)).delete(synchronize_session=False)
         Folder.query.filter(Folder.user_id.in_(ids)).delete(synchronize_session=False)
+        Tag.query.filter(Tag.user_id.in_(ids)).delete(synchronize_session=False)
         User.query.filter(User.id.in_(ids)).delete(synchronize_session=False)
         db.session.commit()
 

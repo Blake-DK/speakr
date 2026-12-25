@@ -35,9 +35,11 @@ site running this code can get its source.
   project's page links to the same project there (Storyboards, Tasks). Off by
   default. The site decides for itself what the person may see
   (`src/studio/site_links.py`).
-- An API token with the read scope may read projects and, in them, recordings,
-  materials, documents, chats and voice references. Files, settings and every
-  change stay closed to scoped tokens (`tests/test_studio_read_scope.py`).
+- An API token with the right scopes reads and changes projects, recordings,
+  materials, documents, chats and voice references, so that another site can be
+  the pages and this app the engine (see "What another site can do with a key"
+  below). Everything not listed there stays closed to scoped tokens
+  (`tests/test_studio_read_scope.py`).
 - "What to share": on Speakr's recorder, "System audio" and "Microphone +
   system" first show a short dialog that says what to pick in the browser's
   share dialog on this computer and browser (Entire Screen with "Share system
@@ -263,10 +265,18 @@ Upstream files the add-on touches, each in one marked block:
   `src/services/folder_assign.py` (an upload into a project's folder),
   `src/api/recordings.py` ("From others", the page flags of the list and the
   detail, the recording's own notes), `src/models/recording.py` and
-  `src/services/recording_state.py` (the recording's own notes),
+  `src/services/recording_state.py` (the recording's own notes, and the site's
+  account's marks and tags), `src/services/search_v1.py`, `src/api/api_v1.py`,
+  `src/services/embeddings.py` and `src/services/inquire_agent.py` (search and
+  questions over every recording),
   `src/services/reprocessing.py` (the owner's prompt),
   `templates/modals/unified-share-modal.html` (no public links), and
   `docs/admin-guide/audit-log.md` (the studio's events).
+- One marked line or two each, for "What another site can do with a key"
+  (below), calls into `src/studio/engine.py`: `src/services/folder_assign.py`
+  (a project's folder is the project's to decide) and
+  `src/services/recording_merge.py` (recordings of several people in one
+  project).
 - Upstream's tests that read the whole code, each with a marked line where the
   add-on is an exception they ask to be listed: `tests/test_route_rules.py`
   (the studio's routes have tests of their own), `tests/test_folder_assign_owner.py`
@@ -553,11 +563,15 @@ it.
   (`static/css/studio/main-page.css`): public share links (they put a
   recording in front of people outside the site), changing or ending a share
   somebody made, the owner's tags and folders (the owner's filing; so moving a recording between folders or
-  projects too), merging, speaker names and profiles (nothing is written into
+  projects too), merging (the routes under "What another site can do with a
+  key" move, tag and merge for an administrator), speaker names and profiles (nothing is written into
   another person's speaker library; asking for suggestions, which changes
   nothing, is allowed), and the job list.
 - Stays the viewer's: star, inbox, archive and an administrator's own marks
-  (upstream keys them by viewer). Account pages are not part of it.
+  (upstream keys them by viewer), except for the account of
+  `STUDIO_SITE_ACCOUNT` (below). Account pages are not part of it.
+- Search and questions: with scope "all", API v1 reads every recording for an
+  administrator. A search that names recordings reads the ones named.
 - The rule sits in upstream's one access table
   (`src/services/recording_access.py`), and every effect of that table is in one
   of two lists in `src/studio/admin_owner.py`: what an administrator may, and
@@ -578,6 +592,70 @@ it.
   an administrator adds is the administrator's own and its owner does not see
   it. "<owner>'s notes" is not shown over the notes of someone else's
   recording: that needs an upstream template edit.
+
+## What another site can do with a key
+
+Another site can show this app's projects and recordings as its own pages and
+leave the recording, writing-out, summaries and chats here. It signs its requests
+with an API token (`Authorization: Bearer ...`) of one account made for it, an
+administrator, with the scopes `read`, `write`, `upload`, `process` and
+`delete`. The code is `src/studio/engine_routes.py` (routes) and
+`src/studio/engine.py`; everything goes through Speakr's own services, so its
+queues, locks, limits and logs are the same. Speakr's API v1 (`/api/v1`,
+[docs](docs/)) is there beside it.
+
+Settings:
+
+- `STUDIO_SITE_ACCOUNT`: the username of that account (unset: nothing changes).
+  Star, inbox and archive then are the recording's own when this account sets
+  or reads them, so its owner sees the same; the tags it gives are seen by
+  everybody who can open the recording, and it may take off anybody's tag. The
+  account has to be an administrator.
+- `STUDIO_ADMINS_AS_OWNERS` has to be on (it is unless switched off).
+  `STUDIO_ADMINS_SEE_RECORDINGS` should stay on, so that a project's owner sees
+  what the account adds. Speakr's `ENABLE_INCOGNITO_MODE` is needed for uploads
+  that keep nothing, and `ENABLE_INQUIRE_MODE` for questions over several
+  recordings and for search by meaning.
+- The rate limits count per token and per account (`API_TOKEN_RATE_LIMIT_READ`,
+  `_WRITE`, `_PROCESS`, `API_USER_RATE_LIMIT_READ`, `_WRITE`, `_PROCESS`,
+  `API_SEARCH_RATE_LIMIT`): everybody who uses the other site shares them.
+
+`X-Studio-By`: the name of the person on whose behalf the site asks, at most 100
+characters, as Latin-1 or percent-encoded UTF-8. It is kept beside what the
+request writes (`by_name` in the studio's tables) and given back as
+`created_by_name`, `updated_by_name`, `uploaded_by_name` and `sender_name`. It is
+read from a token of an administrator only and ignored from everybody else. It
+gives no access.
+
+Routes, all under `/api/studio`. A project or recording the account may not see
+is 404. Refusals are `{"error", "code"}`.
+
+| Scope | Route | |
+|---|---|---|
+| read | `GET /projects`, `/projects/<id>`, `/projects/<id>/recordings` | the project with its hints and language; its recordings, each with its marks, status, tags and `duplicates` (ids with the same file) |
+| read | `GET /recordings/loose` | the recordings in no project the account may see |
+| read | `GET /recordings/<id>/progress` | status, error, and the waiting and running jobs |
+| read | `GET /recordings/<id>/speaker-suggestions` | `{label: [{name, similarity}]}` from the owner's saved voices |
+| read | `GET /usage?months=12` | per month, the whole site (administrators) |
+| read | `GET /projects/<id>/materials`, `/voice`, `/documents`, `/chats?q=`, `/attachables`; `GET /materials/<id>`, `/materials/<id>/file`, `/voice/<id>`, `/documents/<id>`, `/documents/<id>/download?format=`, `/chats/<id>`, `/chat-config` | |
+| write | `POST /projects`, `PUT /projects/<id>` | |
+| write | `PUT /recordings/<id>/transcript` | `{segments: [{speaker, sentence, start_time, end_time}], summarize}`; a time may be null; `summarize: true` needs `process` too |
+| write | `PUT /recordings/<id>/project` | `{project_id}`, null for none |
+| write | `PUT /recordings/<id>/tags` | `{tags: [words]}`: exactly these afterwards |
+| write | `PUT /recordings/<id>/keep` | `{keep}`; letting go needs `delete` when it brings deletion nearer |
+| write | `POST /recordings/merge` | `{recording_ids, title, delete_originals}`; `delete_originals` needs `delete` too. Recordings of several people have to be in one project, and the result is the account's own, in that project |
+| write | `POST /projects/<id>/voice`, `/documents` (typed text), `/chats`; `PUT /voice/<id>`, `/documents/<id>`, `/chats/<id>`, `/messages/<id>` | |
+| upload | `POST /projects/<id>/recordings`, `POST /recordings/loose` | Speakr's own upload, with an optional `teams_transcript`, `participants` and `idempotency_key` (the same again answers 200 with the recording that is there) |
+| upload | `POST /projects/<id>/materials` | |
+| upload + process | `POST /recordings/unkept` | Speakr's incognito upload, or a `teams_transcript` alone; nothing is stored |
+| process | `POST /recordings/<id>/translate` | `{target_language}` |
+| process | `DELETE /jobs/<id>` | cancels a waiting or running job; an ended one is left alone |
+| process | `POST /chats/<id>/stream`, `/regenerate`, `/stop`; `POST /projects/<id>/images`; `POST /projects/<id>/documents` with `message_id` | closing the stream stops the model too, and what it wrote is kept |
+| delete | `DELETE /projects/<id>` | 409 while recordings are in it |
+| delete | `DELETE /materials/<id>`, `/voice/<id>`, `/documents/<id>`, `/chats/<id>` | |
+
+Closed to a token with scopes: the People list, `/settings` (which models there
+are), the project switcher and the pages.
 
 ## Known upstream test flakes
 

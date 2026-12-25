@@ -212,6 +212,7 @@ def store_bytes(project, user, data, filename):
 def _store_staged(project, user, storage, path, size, name):
     """Check a staged file and move it into storage; returns the new StudioMaterial (added, not committed)."""
     from src.database import db
+    from src.studio import authors
     from src.studio.models import StudioMaterial
 
     try:
@@ -225,6 +226,7 @@ def _store_staged(project, user, storage, path, size, name):
     material = StudioMaterial(
         project_id=project.id,
         uploaded_by=user.id,
+        by_name=authors.by_name(),
         original_name=name,
         kind=kind,
         content_type=content_type,
@@ -298,7 +300,9 @@ def send(material, download):
     return response
 
 
-def to_dict(material, can_delete, with_text=False):
+def to_dict(material, can_delete, with_text=False, names=None):
+    from src.studio import authors
+    names = names if names is not None else authors.usernames([material.uploaded_by])
     data = {
         'id': material.id,
         'project_id': material.project_id,
@@ -308,6 +312,7 @@ def to_dict(material, can_delete, with_text=False):
         'size': material.size,
         'created_at': material.created_at.isoformat() + 'Z' if material.created_at else None,
         'uploaded_by': material.uploaded_by,
+        'uploaded_by_name': material.by_name or names.get(material.uploaded_by),
         'has_text': bool(material.text),
         'inline': material.kind in INLINE_KINDS,
         'can_delete': can_delete,

@@ -16,7 +16,9 @@ What stays the owner's alone: public share links, the owner's tags and
 folders (and so moving a recording between folders or projects), merging,
 speaker names and profiles, and the job list. Viewer-keyed state (star,
 inbox, archive, an administrator's own notes on a recording) stays the
-viewer's.
+viewer's. The one account that another site works with (STUDIO_SITE_ACCOUNT)
+is the exception for star, inbox, archive and tags, and may merge through the
+studio's route (src/studio/engine.py).
 
 For a recording the rule is one question, ``may``, asked by Speakr's own access
 module (src/services/recording_access.py) for every effect of its table: OWNERS_EFFECTS
@@ -33,9 +35,11 @@ setting on that membership is no longer needed for access.
 
 import os
 
+from src.database import db
 from src.services import recording_access as effects
 
 SETTING = 'STUDIO_ADMINS_AS_OWNERS'
+SITE_ACCOUNT = 'STUDIO_SITE_ACCOUNT'
 _OFF = ('0', 'false', 'no', 'off')
 
 
@@ -81,6 +85,50 @@ def may(user, recording, effect):
     return effect in OWNERS_EFFECTS and on_recording(user, recording)
 
 
+# --- the account of another site --------------------------------------------
+# Many people work through it, so nothing it does is one person's own view.
+
+def is_site_account(user):
+    """Whether this is the administrator account another site works with (STUDIO_SITE_ACCOUNT, its
+    username; unset: there is none, and nothing below changes anything)."""
+    name = os.environ.get(SITE_ACCOUNT, '').strip()
+    return bool(name) and enabled() and is_admin(user) and getattr(user, 'username', None) == name
+
+
+def marks_on_recording(user, recording):
+    """Star, inbox and archive of this account are the recording's own, those its owner sees and sets
+    (the marked lines in src/services/recording_state.py). Everybody else keeps marks of their own."""
+    return on_recording(user, recording) and is_site_account(user)
+
+
+def _site_account_id():
+    from flask import g, has_app_context
+    name = os.environ.get(SITE_ACCOUNT, '').strip()
+    if not name or not enabled() or not has_app_context():
+        return None
+    if '_studio_site_account' not in g or g._studio_site_account[0] != name:
+        from src.models import User
+        found = User.query.filter_by(username=name, is_admin=True).with_entities(User.id).first()
+        g._studio_site_account = (name, found[0] if found else None)
+    return g._studio_site_account[1]
+
+
+def display_tags(recording, viewer, shown):
+    """The tags to show (the marked line in Recording.get_display_tags): the account of another site
+    sees all, and everybody who can open the recording sees the ones that account put on it.
+    Only for display: prompts and defaults read Speakr's own get_visible_tags."""
+    if viewer is None:
+        return shown
+    if is_site_account(viewer):
+        return list(recording.tags or [])
+    site = _site_account_id()
+    if site is None:
+        return shown
+    ids = {tag.id for tag in shown}
+    return [tag for tag in (recording.tags or [])
+            if tag.id in ids or (tag.group_id is None and tag.user_id == site)]
+
+
 def page_flags(rec_dict, recording, user, owner=None):
     """The recording's flags for the page, so every control the server now allows shows and nothing
     it refuses does: edit, delete and sharing inside the site, the owner's name; public links,
@@ -108,6 +156,28 @@ def uploads_into(user, folder):
     from src.studio.models import StudioProject
     return (folder is not None and acts_as_owner(user, folder.user_id)
             and StudioProject.query.filter_by(folder_id=folder.id).first() is not None)
+
+
+def named_ids(user_id, filters):
+    """The recordings a search names itself (filters['recording_ids']), when an administrator acting as
+    the owner asks: they may open each of them by its id, so they may search it too. Otherwise none."""
+    named = (filters or {}).get('recording_ids')
+    if not named or not enabled():
+        return set()
+    from src.models import Recording, User
+    if not is_admin(db.session.get(User, user_id)):
+        return set()
+    return {rid for (rid,) in db.session.query(Recording.id).filter(Recording.id.in_(named),
+                                                                     Recording.user_id.isnot(None))}
+
+
+def named_recordings(user_id, filters, listed):
+    """``listed``, Speakr's own condition on Recording for what a search may read, and named_ids."""
+    ids = named_ids(user_id, filters)
+    if not ids:
+        return listed
+    from src.models import Recording
+    return db.or_(listed, Recording.id.in_(ids))
 
 
 def from_others(user, show_shared, listed):

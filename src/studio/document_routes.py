@@ -11,7 +11,7 @@ from flask_login import current_user, login_required
 
 from src.database import db
 from src.studio import access, documents, export, images, materials
-from src.utils.token_auth import require_scope
+from src.utils.token_auth import missing_scope_refusal, require_scope
 from src.studio.routes import _error, _not_found, studio_bp
 
 
@@ -33,15 +33,22 @@ def list_project_documents(project_id):
 
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/documents', methods=['POST'])
+@require_scope()
 @login_required
 def create_project_document(project_id):
+    """Typed text is writing; keeping an answer of a chat (message_id) goes with asking for one."""
+    data = request.get_json(silent=True)
+    from_answer = isinstance(data, dict) and data.get('message_id') is not None
+    refusal = missing_scope_refusal('process' if from_answer else 'write')
+    if refusal is not None:
+        return refusal
     project, role = access.project_for(project_id, current_user)
     if project is None:
         return _not_found()
     if not access.capabilities(project, role, current_user)['add_document']:
         return _error('studio.errors.ownerOnly', 403)
     try:
-        document = documents.create(project, current_user, request.get_json(silent=True))
+        document = documents.create(project, current_user, data)
     except documents.DocumentError as exc:
         return _refused(exc)
     return jsonify(documents.to_dict(document, project, role, current_user, with_body=True)), 201
@@ -58,6 +65,7 @@ def get_document(document_id):
 
 
 @studio_bp.route('/api/studio/documents/<int:document_id>', methods=['PUT'])
+@require_scope('write')
 @login_required
 def update_document(document_id):
     document, project, role = documents.document_for(document_id, current_user)
@@ -73,6 +81,7 @@ def update_document(document_id):
 
 
 @studio_bp.route('/api/studio/documents/<int:document_id>', methods=['DELETE'])
+@require_scope('delete')
 @login_required
 def delete_document(document_id):
     document, project, role = documents.document_for(document_id, current_user)
@@ -85,6 +94,7 @@ def delete_document(document_id):
 
 
 @studio_bp.route('/api/studio/documents/<int:document_id>/download', methods=['GET'])
+@require_scope('read')
 @login_required
 def download_document(document_id):
     document, project, role = documents.document_for(document_id, current_user)
@@ -105,6 +115,7 @@ def download_document(document_id):
 # --- generated images -------------------------------------------------------
 
 @studio_bp.route('/api/studio/projects/<int:project_id>/images', methods=['POST'])
+@require_scope('process')
 @login_required
 def generate_project_image(project_id):
     project, role = access.project_for(project_id, current_user)

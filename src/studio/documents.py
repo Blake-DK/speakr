@@ -26,7 +26,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import defer
 
 from src.database import db
-from src.studio import access, workflows
+from src.studio import access, authors, workflows
 
 TITLE_MAX = 200
 BODY_MAX = 300_000
@@ -65,14 +65,6 @@ def _parse_version(value):
         return None
 
 
-def _usernames(ids):
-    from src.models import User
-    ids = {i for i in ids if i}
-    if not ids:
-        return {}
-    return {u.id: u.username for u in User.query.filter(User.id.in_(ids)).all()}
-
-
 # --- finding ----------------------------------------------------------------
 
 def document_for(document_id, user):
@@ -93,7 +85,7 @@ def may_delete(document, project, role, user):
 
 
 def to_dict(document, project, role, user, names=None, length=None, with_body=False):
-    names = names if names is not None else _usernames([document.created_by, document.updated_by])
+    names = names if names is not None else authors.usernames([document.created_by, document.updated_by])
     workflow = workflows.WORKFLOWS.get(document.kind)
     data = {
         'id': document.id,
@@ -102,9 +94,9 @@ def to_dict(document, project, role, user, names=None, length=None, with_body=Fa
         'kind': document.kind,
         'kind_title': workflow['title'] if workflow else None,
         'created_by': document.created_by,
-        'created_by_name': names.get(document.created_by),
+        'created_by_name': document.by_name or names.get(document.created_by),
         'updated_by': document.updated_by,
-        'updated_by_name': names.get(document.updated_by),
+        'updated_by_name': document.updated_by_name or names.get(document.updated_by),
         'created_at': _iso(document.created_at),
         'updated_at': _iso(document.updated_at),
         'version': version_of(document),
@@ -122,7 +114,7 @@ def list_documents(project, role, user):
     rows = db.session.query(StudioDocument, func.length(StudioDocument.body)).options(
         defer(StudioDocument.body)).filter(StudioDocument.project_id == project.id).order_by(
         StudioDocument.updated_at.desc(), StudioDocument.id.desc()).all()
-    names = _usernames([d.created_by for d, _ in rows] + [d.updated_by for d, _ in rows])
+    names = authors.usernames([d.created_by for d, _ in rows] + [d.updated_by for d, _ in rows])
     return [to_dict(d, project, role, user, names, length=length or 0) for d, length in rows]
 
 
@@ -189,9 +181,10 @@ def create(project, user, data):
         kind = data.get('kind') or OTHER
     if kind not in kinds():
         raise DocumentError('studio.documents.errors.kind')
-    now = datetime.utcnow()
-    document = StudioDocument(project_id=project.id, created_by=user.id, updated_by=user.id, title=title,
-                              kind=kind, body=body, created_at=now, updated_at=now)
+    now, name = datetime.utcnow(), authors.by_name()
+    document = StudioDocument(project_id=project.id, created_by=user.id, updated_by=user.id, by_name=name,
+                              updated_by_name=name, title=title, kind=kind, body=body, created_at=now,
+                              updated_at=now)
     db.session.add(document)
     db.session.commit()
     return document
@@ -216,14 +209,14 @@ def update(document, user, data):
         raise DocumentError('studio.documents.errors.nothing')
     # Each save is a new version, even when the clock has not moved on.
     now = max(datetime.utcnow(), opened + timedelta(microseconds=1))
-    values.update({'updated_by': user.id, 'updated_at': now})
+    values.update({'updated_by': user.id, 'updated_by_name': authors.by_name(), 'updated_at': now})
     written = StudioDocument.query.filter(StudioDocument.id == document.id,
                                           StudioDocument.updated_at == opened).update(
         values, synchronize_session=False)
     if written != 1:
         db.session.rollback()
         db.session.refresh(document)
-        name = _usernames([document.updated_by]).get(document.updated_by)
+        name = document.updated_by_name or authors.usernames([document.updated_by]).get(document.updated_by)
         if name:
             raise DocumentError('studio.documents.errors.changedBy', 409, name=name)
         raise DocumentError('studio.documents.errors.changed', 409)

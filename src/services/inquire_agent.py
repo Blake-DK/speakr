@@ -168,7 +168,8 @@ def resolve_allowed_recording_ids(user_id, filters):
     someone else shared. The rule is src/services/library_labels.py
     (visible_tag_ids, visible_folder_condition), as in the chunk search.
     """
-    accessible = set(get_accessible_recording_ids(user_id))
+    from src.studio.admin_owner import named_ids as _studio_named_ids  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
+    accessible = set(get_accessible_recording_ids(user_id)) | _studio_named_ids(user_id, filters)  # studio add-on: and the ones an administrator names
     if not accessible:
         return set()
 
