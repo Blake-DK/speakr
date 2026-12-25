@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
                                 reason="browser test; set SPEAKR_BROWSER_SMOKE=1 with Speakr running")
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
-from browser_checks import PageProblems, login, open_page  # noqa: E402
+from browser_checks import PageProblems, login, open_page, precondition_unmet  # noqa: E402
 from seed_recordings import TITLES  # noqa: E402
 from smoke_env import read_example  # noqa: E402
 
@@ -89,7 +89,7 @@ def made():
         try:
             ids = {r["title"]: r for r in admin.api("GET", "/api/recordings?per_page=50").json().get("recordings", [])}
             if TITLES[1] not in ids:
-                pytest.skip("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+                precondition_unmet("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
             recording = ids[TITLES[1]]
             state.update(recording_id=recording["id"], old_title=recording["title"], old_folder=recording.get("folder_id"))
             assert admin.api("POST", "/admin/settings", {"key": "enable_folders", "value": "true", "setting_type": "boolean"}).ok

@@ -270,9 +270,12 @@ Upstream files the add-on touches, each in one marked block:
 - Upstream's tests that read the whole code, each with a marked line where the
   add-on is an exception they ask to be listed: `tests/test_route_rules.py`
   (the studio's routes have tests of their own), `tests/test_folder_assign_owner.py`
-  (a project's folder is not a recording's) and
-  `tests/test_rendered_field_server_html.py` (where a chat's answer is made
-  safe). `tests/conftest.py` switches "An administrator acts as the owner" off
+  (a project's folder is not a recording's), `tests/test_reused_handlers.py`
+  (the upload route uses Speakr's own upload), and
+  `tests/test_rendered_field_server_html.py` and
+  `tests/test_innerhtml_template_sinks.py` (where a chat's answer is made
+  safe). `tests/e2e/test_silence_warning_ui.py` has one marked line that skips
+  the "What to share" dialog. `tests/conftest.py` switches "An administrator acts as the owner" off
   for upstream's tests; the add-on's own switch it on.
 
 Rules:

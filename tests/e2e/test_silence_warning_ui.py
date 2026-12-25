@@ -167,6 +167,7 @@ def make_page(browser, admin_cookies):
         ctx.add_cookies(admin_cookies)
         config = json.dumps({"mic": mic, "system": system, "delayMs": delay_ms})
         ctx.add_init_script(f"({SOURCES})({config});")
+        ctx.add_init_script("localStorage.setItem('studio.shareHelp.hidden', '1');")  # studio add-on: its "what to share" dialog
         page = ctx.new_page()
         # The mode saved with the account replaces the browser's on every
         # signed-in page, and other files leave it set: save the one wanted.

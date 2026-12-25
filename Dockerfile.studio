@@ -45,6 +45,17 @@ RUN dpkg-query -W -f='${binary:Package}\n' | sort > /tmp/before \
     && tar -c -T /tmp/files | tar -x -C /out \
     && cp -a --parents /etc/fonts /var/lib/dpkg /out
 
+# The font cache is made here too: the app runs as a user without a writable
+# home, so fontconfig cannot write a cache of its own and would log an error on
+# every PDF. A cache is valid only while each font folder keeps the time it was
+# made with, to the nanosecond. An image keeps times in whole seconds, so the
+# folders' times are rounded first; and a later step of the image cannot set
+# them, because a folder of an earlier layer of which only the time changes is
+# not written again. studio-publish.yml checks the cache on the built image.
+RUN find /usr/share/fonts /out/usr/share/fonts -type d -exec touch -m -d "@$(date +%s)" {} + \
+    && fc-cache -f \
+    && cp -a --parents /var/cache/fontconfig /out
+
 # The add-on's own Python packages (requirements-studio.txt: python-pptx, anthropic,
 # weasyprint and what they need beyond upstream's lock), pinned and hash-checked like
 # upstream's.
@@ -60,18 +71,9 @@ FROM ${BASE_IMAGE}
 COPY --from=packages /out/ /
 COPY --from=packages /install /usr/local
 
-# The font cache is built here: the app runs as a user without a writable home,
-# so fontconfig cannot write a cache of its own and would log an error on every
-# PDF. A cache is valid only while each font folder keeps the time it was made
-# with, to the nanosecond, and an image keeps times in whole seconds; the
-# folders' times are rounded first, so the cache is still valid in the shipped
-# image (studio-publish.yml checks that).
-#
 # whisper/ is a separate service with its own image (whisper/Dockerfile.arc);
 # upstream's "COPY . ." picks it up, but the app does not use it.
 RUN ldconfig \
-    && find /usr/share/fonts -type d -exec touch -m -d "@$(date +%s)" {} + \
-    && fc-cache -f \
     && PYTHONDONTWRITEBYTECODE=1 python -c "import pptx, anthropic, weasyprint; weasyprint.HTML(string='<p>ok</p>').write_pdf()" \
     && rm -rf /app/whisper
 

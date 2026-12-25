@@ -73,7 +73,7 @@ def world(tmp_path_factory):
             assert r.ok, r.text()
             for who in ("owner", "third"):
                 username = f"ao{RUN}{who}"
-                user = {"username": username, "email": f"{username}@example.com", "password": secrets.token_urlsafe(16)}
+                user = {"username": username, "email": f"{username}@example.com", "password": f"Aa1!{secrets.token_urlsafe(16)}"}
                 r = admin.api("POST", "/admin/users", user)
                 assert r.status == 201, f"{who}: {r.status} {r.text()}"
                 user["id"] = r.json()["id"]

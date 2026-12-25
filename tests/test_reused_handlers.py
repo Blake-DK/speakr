@@ -281,6 +281,11 @@ REUSED = {
         **through("src.file_monitor:FileMonitor._process_file",
                   (NO_REQUEST + "the owner and the tag are those of the watch folder",
                    "test_ingestion_characterization_entrypoints.py::test_file_monitor")),
+        **through("src.studio.routes:upload_recording_with_transcript",  # studio add-on
+                  ("does not ask for the share scope; no token with scopes reaches this route",
+                   "test_studio_read_scope.py::test_every_other_studio_api_route_refuses_scoped_tokens"),
+                  ("stores in the folder it is given; the caller finds the project for current_user",
+                   "studio/test_teams_upload.py::test_someone_without_the_project_gets_404")),
         **through("src.services.meeting_bots.service:run_fetch",
                   (NO_REQUEST + "the owner is that of the bot, whose recording is filled",
                    "test_meeting_bot_service.py::test_ready_audio_creates_one_recording_and_the_fetch_fills_it"))},

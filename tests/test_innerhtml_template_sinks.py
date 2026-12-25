@@ -29,6 +29,7 @@ REVIEWED_SINKS = {
     ('static/js/modules/composables/chat.js', 'originalContent'): 'the button markup read from innerHTML before a copy',
     ('static/js/global-header.js', 'serverRendered'): 'the header markup read from innerHTML before the Vue mount',
     ('static/js/modules/assistant/render.js', 'html'): 'DOMPurify output (renderMarkdownSafe) into a <template>',
+    ('static/js/studio/chat.js', 'html'): 'the same, for the studio add-on\'s chats',  # studio add-on
 }
 
 
