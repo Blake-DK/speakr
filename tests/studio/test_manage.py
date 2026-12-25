@@ -222,6 +222,8 @@ def test_the_deletion_rule_is_read_and_set_and_never_runs_here(site, manager):  
 
 def test_the_log_says_who_did_what_and_has_no_address(site, manager):  # noqa: F811
     from src.services import audit
+    from tests.audit_log_support import reset_audit_settings
+    reset_audit_settings()  # another file's test may have left the log switched off
     with app.test_request_context(environ_base={'REMOTE_ADDR': '203.0.113.9'}):
         audit.record('recording.deleted', recording_id=site.recording, recording_owner_id=site.owner)
     audit.flush()
