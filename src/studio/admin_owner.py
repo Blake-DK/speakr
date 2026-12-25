@@ -68,7 +68,11 @@ def is_admin(user):
 
 def acts_as_owner(user, owner_id):
     """True when this administrator acts as the owner of something owned by owner_id, not their own.
-    Something with no owner (owner_id None, upstream's #581) is nobody's, for an administrator too."""
+    Something with no owner (owner_id None, upstream's #581) is nobody's, for an administrator too.
+    user may be an id: a background job knows no more of who asked for it (job_actions.may_run)."""
+    if isinstance(user, int):
+        from src.models import User
+        user = db.session.get(User, user)
     if not enabled() or not is_admin(user) or owner_id is None:
         return False
     return getattr(user, 'id', None) != owner_id
