@@ -207,6 +207,10 @@ def test_every_reason_is_stated():
 # to an administrator has no place in ADMIN_NOT_AUDITED.
 
 ADMIN_AUDITED = {
+    # studio add-on: running the site with a key (STUDIO.md)
+    'studio.manage_retry_job': {'admin.job.retried'},
+    'studio.manage_cancel_job': {'recording.job.canceled', 'admin.job.canceled'},
+    'studio.manage_clear_jobs': {'admin.jobs.cleared'},
     'admin.run_auto_deletion': {'admin.retention.run'},
     'admin.admin_process_recordings_for_inquire': {'admin.inquire.processed'},
     'admin.migrate_existing_recordings_api': {'admin.inquire.processed'},

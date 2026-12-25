@@ -145,6 +145,8 @@ def test_every_studio_route_with_an_id_is_covered_here():
     covered = {(method.upper(), path) for method, path, _ in ROUTES}
     with_ids = set()
     for rule in app.url_map.iter_rules():
+        if rule.rule.startswith('/api/studio/manage/'):
+            continue  # nobody's project: for an administrator's key only (tests/studio/test_manage.py)
         if rule.endpoint.startswith('studio.') and rule.arguments:
             path = (rule.rule.replace('<int:project_id>', '{p}').replace('<int:material_id>', '{m}')
                     .replace('<int:reference_id>', '{v}').replace('<int:chat_id>', '{c}')

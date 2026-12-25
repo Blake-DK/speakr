@@ -477,3 +477,4 @@ def delete_voice(reference_id):
 from src.studio import chat_routes as _chat_routes  # noqa: E402,F401
 from src.studio import document_routes as _document_routes  # noqa: E402,F401
 from src.studio import engine_routes as _engine_routes  # noqa: E402,F401
+from src.studio import manage_routes as _manage_routes  # noqa: E402,F401

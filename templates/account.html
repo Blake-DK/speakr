@@ -2543,6 +2543,9 @@ curl -H "API-Token: YOUR_TOKEN_HERE" ...</code></pre>
                             {% if voice_identify_available %}
                             <label class="flex items-start gap-2 text-xs text-[var(--text-secondary)]"><input type="checkbox" class="token-scope-box mt-0.5" value="voice"> <span><span class="font-medium text-[var(--text-primary)]">voice</span>: <span data-i18n="account.tokensTab.scopeVoice">Send voice embeddings and get the name of the matching speaker. Not part of full access.</span></span></label>
                             {% endif %}
+                            {% if current_user.is_admin %}{# studio add-on: src/studio/manage.py #}
+                            <label class="flex items-start gap-2 text-xs text-[var(--text-secondary)]"><input type="checkbox" class="token-scope-box mt-0.5" value="manage"> <span><span class="font-medium text-[var(--text-primary)]">manage</span>: {{ studio_t('studio.settings.scopeManage') }}</span></label>
+                            {% endif %}
                         </div>
                         <p class="text-xs text-[var(--text-light)] mt-1" data-i18n="account.tokensTab.scopeHelp">Give an integration only the access it needs, and an expiry date. Scoped tokens work only in the Authorization header, and only on the API.</p>
                     </div>

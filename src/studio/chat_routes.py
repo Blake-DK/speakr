@@ -12,6 +12,8 @@ from flask import abort, jsonify, request
 from flask_login import current_user, login_required
 
 from src.database import db
+from src.services import audit
+from src.utils.error_body import redact_secrets
 from src.utils.token_auth import require_scope
 from src.studio import access, attachments, chats, images, providers, workflows
 from src.studio.i18n import studio_message, studio_t
@@ -220,7 +222,11 @@ def _settings_view():
 def put_chat_settings():
     _admin_only()
     data = request.get_json(silent=True)
-    data = data if isinstance(data, dict) else {}
+    return save_settings(data if isinstance(data, dict) else {}) or jsonify(_settings_view())
+
+
+def save_settings(data):
+    """Stores the choices in ``data``, all or none; the refusal, or None (also for manage_routes.py)."""
     for name in providers.PROVIDERS:
         model_key = f'{name}_model'
         if model_key in data:
@@ -246,8 +252,11 @@ def put_chat_settings():
             return _error('studio.settings.errors.imageModel', 400)
         else:
             providers.set_setting(images.MODEL_SETTING, value)
+    fields = sorted({f'{name}_{what}' for name in providers.PROVIDERS for what in ('model', 'enabled')}
+                    .union({images.MODEL_SETTING}).intersection(data))
+    audit.record_in_tx('studio.models.changed', details={'fields': fields})
     db.session.commit()
-    return jsonify(_settings_view())
+    return None
 
 
 @studio_bp.route('/api/studio/settings/models', methods=['GET'])
@@ -281,17 +290,21 @@ def test_provider():
     _admin_only()
     data = request.get_json(silent=True)
     data = data if isinstance(data, dict) else {}
-    name = data.get('provider')
+    return tried(data.get('provider'), data.get('model'))
+
+
+def tried(name, model):
+    """The answer to one small real question to a model: {ok, message} (also for manage_routes.py)."""
     if name not in providers.PROVIDERS:
         return _error('studio.chat.errors.unknownProvider', 400)
     if not providers.api_key(name):
         return jsonify({'ok': False, 'message': studio_message('studio.settings.noKey', env=providers.KEY_ENV[name])})
-    model = data.get('model')
     model = model.strip() if isinstance(model, str) and model.strip() else providers.model(name)
     if not MODEL_ID_RE.match(model):
         return _error('studio.settings.errors.model', 400, provider=providers.LABELS[name])
     try:
         return jsonify({'ok': True, 'message': providers.module(name).test(model)})
     except Exception as e:
-        message = getattr(e, 'message', None) or str(e)
-        return jsonify({'ok': False, 'message': f'{type(e).__name__}: {str(message)[:300]}'})
+        # A provider that refuses the key may repeat part of it.
+        message = redact_secrets(str(getattr(e, 'message', None) or e).replace(providers.api_key(name), ''))
+        return jsonify({'ok': False, 'message': f'{type(e).__name__}: {message[:300]}'})

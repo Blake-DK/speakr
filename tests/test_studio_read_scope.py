@@ -25,6 +25,10 @@ SCOPES = {
     ('process',): {'stream_chat_message', 'regenerate_chat_answer', 'stop_chat_answer', 'generate_project_image',
                    'translate_recording', 'cancel_job'},
     ('upload', 'process'): {'upload_unkept'},
+    # Running the site (src/studio/manage.py): a scope no key has unless its list names it.
+    ('manage',): {'manage_models', 'manage_set_models', 'manage_test_model', 'manage_usage', 'manage_set_limits',
+                  'manage_jobs', 'manage_retry_job', 'manage_cancel_job', 'manage_clear_jobs', 'manage_deletion',
+                  'manage_set_deletion', 'manage_log'},
     ('delete',): {'delete_project', 'delete_material', 'delete_voice', 'delete_document', 'delete_chat'},
     # Typed text needs write, an answer of a chat process: the view asks (tests/studio/test_engine_papers.py).
     (): {'create_project_document'},

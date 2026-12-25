@@ -139,7 +139,9 @@ def create_token():
         if error:
             return jsonify({'error': error, 'code': 'invalid_parameter'}), 400
 
-    refusal = _calling_token_refusal(scopes_value, expires_in_days) or _explicit_scope_refusal(scopes_value)
+    from src.studio.manage import key_refusal as _studio_key_refusal  # studio add-on
+    refusal = (_calling_token_refusal(scopes_value, expires_in_days) or _explicit_scope_refusal(scopes_value)
+               or _studio_key_refusal(scopes_value))  # studio add-on
     if refusal:
         return refusal
 

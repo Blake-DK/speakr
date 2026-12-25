@@ -83,9 +83,11 @@ def setting(key):
 
 def model(name):
     """The model the provider uses: the administrator's choice, else the environment, else the default."""
-    chosen = _setting(f'{name}_model')
-    if chosen:
-        return chosen
+    return _setting(f'{name}_model') or usual_model(name)
+
+
+def usual_model(name):
+    """The model of a provider for which an administrator chose none."""
     return (os.environ.get(MODEL_ENV[name], '') or '').strip() or DEFAULT_MODELS[name]
 
 

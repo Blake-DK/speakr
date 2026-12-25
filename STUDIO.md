@@ -277,6 +277,10 @@ Upstream files the add-on touches, each in one marked block:
   (a project's folder is the project's to decide) and
   `src/services/recording_merge.py` (recordings of several people in one
   project).
+- One marked line or two each, for the scope `manage` ("Running the site with a
+  key", below): `src/models/api_token.py` (its name), `src/api/tokens.py` (who
+  can make such a token) and `templates/account.html` (its box, for
+  administrators).
 - Upstream's tests that read the whole code, each with a marked line where the
   add-on is an exception they ask to be listed: `tests/test_route_rules.py`
   (the studio's routes have tests of their own), `tests/test_folder_assign_owner.py`
@@ -656,6 +660,26 @@ is 404. Refusals are `{"error", "code"}`.
 
 Closed to a token with scopes: the People list, `/settings` (which models there
 are), the project switcher and the pages.
+
+### Running the site with a key
+
+The scope `manage` opens these routes and nothing else. It is explicit, like
+Speakr's `voice`: a full-access token does not have it, an SSO token never has
+it, and only an administrator signed in to the browser can make a token with it
+(Account settings, API tokens, Custom). The token has to belong to an
+administrator. It opens nothing about accounts, sign-in, tokens, webhooks or
+sharing. The code is `src/studio/manage.py` and `src/studio/manage_routes.py`.
+
+| Route, under `/api/studio/manage` | |
+|---|---|
+| `GET /models`, `PUT /models` | the models of the chats and of the images, on or off, and what each maker offers now; `fixed` names the models Speakr itself uses, which are set where the app runs or on the Admin page. Never a key or an address |
+| `POST /models/test` | `{maker, model}`: one very small real question, which costs a little |
+| `GET /usage?months=12` | per month and account: tokens, minutes and their cost by Speakr's own count (the studio's chats are counted in `/api/studio/usage`), and everybody's monthly limits |
+| `PUT /limits/<account id>` | `{monthly_tokens, monthly_minutes}`, null for none |
+| `GET /jobs`, `POST /jobs/<id>/retry`, `/jobs/<id>/cancel` | the queue of the whole site, at most 100 lines |
+| `POST /jobs/clear` | `{which: "done" or "failed"}`: takes the lines off the list; no recording is deleted |
+| `GET /deletion`, `PUT /deletion` | `{enabled, days, mode: "sound" or "all"}`; at least 14 days when on. `due` is how many recordings the rule would take now. The rule runs once a day; there is no way to run it with a key. A tag with fewer days of its own is followed once the rule is on |
+| `GET /log?limit=100&before=<id>` | the audit log, newest first, without addresses. It names the token's account, not the person in `X-Studio-By` |
 
 ## Known upstream test flakes
 

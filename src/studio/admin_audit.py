@@ -23,6 +23,7 @@ EVENTS = {
     'studio.project.changed': ('change', frozenset({'project_id', 'fields'})),
     'studio.project.deleted': ('change', frozenset({'project_id'})),
     'studio.project.people_changed': ('change', frozenset({'project_id'})),
+    'studio.models.changed': ('admin', frozenset({'fields'})),
     'studio.item.added': ('change', frozenset({'project_id', 'kind'})),
     'studio.item.changed': ('change', frozenset({'project_id', 'kind', 'item_id'})),
     'studio.item.deleted': ('change', frozenset({'project_id', 'kind', 'item_id'})),

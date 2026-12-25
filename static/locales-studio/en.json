@@ -260,6 +260,10 @@
       "tags": "Tags are a list of at most {{max}} words, each of at most {{length}} characters.",
       "transcript": "The transcript could not be read: it needs at least one line, each with a speaker, its text, and a start and end in seconds or none.",
       "adminOnly": "Only an administrator can do that.",
+      "manageKey": "Only an administrator who is signed in here can make a key that may run the site.",
+      "limit": "A limit is a whole number above 0, or empty for none.",
+      "deletionMode": "Choose what is deleted: the sound only, or the whole recording.",
+      "deletionDays": "Give a number of days from {{min}} to {{max}}.",
       "hasRecordings": "The project still has recordings. Move them out or delete them first.",
       "nameRequired": "Give the project a name.",
       "fieldInvalid": "The {{field}} is not text.",
@@ -465,6 +469,7 @@
       "chooseModel": "Pick from the list",
       "test": "Test the connection",
       "testing": "Testing…",
+      "scopeManage": "Run the site: its models, limits, queue, automatic deletion and log. Not part of full access.",
       "saved": "Saved.",
       "errors": {
         "model": "That is not a model name for {{provider}}.",
