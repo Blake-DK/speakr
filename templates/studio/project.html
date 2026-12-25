@@ -317,7 +317,7 @@
                                    v-text="rec.title || ('#' + rec.id)"></a>
                                 <span :class="statusClass(rec.status)" v-text="statusLabel(rec.status)"></span>
                                 <span v-if="rec.is_archived" class="chip" v-text="st('studio.project.recordings.archived')"></span>
-                                <button v-if="rec.status === 'COMPLETED'" type="button" class="btn btn--sm" data-studio-discuss
+                                <button v-if="isFinished(rec)" type="button" class="btn btn--sm" data-studio-discuss
                                         :disabled="chat.streaming || !chat.anyProvider()" @click="chat.discussRecording(rec)">
                                     <i class="fas fa-comments" aria-hidden="true"></i>
                                     <span v-text="st('studio.project.recordings.discuss')"></span>
@@ -798,7 +798,7 @@
                                 </div>
                                 <div class="modal-footer">
                                     <button type="button" class="btn btn--ghost" @click="chat.editing = null" v-text="st('studio.common.cancel')"></button>
-                                    <button type="button" class="btn btn--primary" :disabled="!chat.editing.text.trim()" @click="chat.saveEdit"
+                                    <button type="button" class="btn btn--primary" :disabled="!chat.editing.text.trim()" @click="chat.saveMessageEdit"
                                             v-text="st('studio.chat.saveAndRegenerate')"></button>
                                 </div>
                             </div>

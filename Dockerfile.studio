@@ -70,7 +70,7 @@ COPY --from=packages /install /usr/local
 # whisper/ is a separate service with its own image (whisper/Dockerfile.arc);
 # upstream's "COPY . ." picks it up, but the app does not use it.
 RUN ldconfig \
-    && find /usr/share/fonts /usr/local/share/fonts -type d -exec touch -m -d "@$(date +%s)" {} + \
+    && find /usr/share/fonts -type d -exec touch -m -d "@$(date +%s)" {} + \
     && fc-cache -f \
     && PYTHONDONTWRITEBYTECODE=1 python -c "import pptx, anthropic, weasyprint; weasyprint.HTML(string='<p>ok</p>').write_pdf()" \
     && rm -rf /app/whisper

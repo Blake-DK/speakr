@@ -417,7 +417,7 @@
             state.editing = { id: message.id, text: message.content };
         }
 
-        async function saveEdit() {
+        async function saveMessageEdit() {
             const editing = state.editing;
             if (!editing || !editing.text.trim()) return;
             const res = await api.request('PUT', `/api/studio/messages/${editing.id}`, { content: editing.text });
@@ -686,7 +686,7 @@
 
         return Object.assign(state, {
             init, loadList, onSearch, openChat, newChat, backToList, sendComposer, onComposerKeydown, stop,
-            regenerate, canRegenerate, startEdit, saveEdit, rename, remove, copyText, copyChat,
+            regenerate, canRegenerate, startEdit, saveMessageEdit, rename, remove, copyText, copyChat,
             providerOptions, anyProvider, setProvider, setScrollBox, titleOf, senderLabel, attachedLine,
             isSelected, toggleAttach, overLimit, sizeLine, openPicker, onDrop, loadAttachables,
             contextItems, toggleContext, contextLabel, openContext, canSaveAsDocument, saveAsDocument,

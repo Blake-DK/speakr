@@ -18,6 +18,7 @@
     // Finished, well or not (SETTLED_STATUSES of src/models/recording_status.py).
     const SETTLED = page.settledStatuses || [];
     const isSettled = (rec) => SETTLED.includes(rec.status);
+    const isFinished = (rec) => rec.status === 'COMPLETED';
     const POLL_MS = 10000;
 
     async function start() {
@@ -467,7 +468,7 @@
                 const voiceError = ref('');
                 const voiceFileInput = ref(null);
 
-                const finishedRecordings = computed(() => recordings.value.filter(r => r.status === 'COMPLETED'));
+                const finishedRecordings = computed(() => recordings.value.filter(isFinished));
 
                 async function loadVoice() {
                     const res = await api.request('GET', `/api/studio/projects/${projectId}/voice`);
@@ -702,7 +703,7 @@
                     st, api, language, tab, tabs, selectTab, loading, loadError, loadAll, project, can, flash, flashError,
                     switcher, chat, docs,
                     editing, saving, draft, startEdit, saveDetails, deleteProject,
-                    recordings, hiddenRecordings, hiddenRecordingsLine,
+                    recordings, isSettled, isFinished, hiddenRecordings, hiddenRecordingsLine,
                     uploads, recordingInput, recordingDrag, statusLabel, statusClass, uploadLine,
                     pickRecordings, pickTranscript, transcriptInput, transcriptDrag, chosen, canUpload,
                     onChosenFiles, onChosenDrop, clearRecording, clearTranscript, submitUpload,
