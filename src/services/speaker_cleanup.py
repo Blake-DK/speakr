@@ -13,7 +13,6 @@ to enable automatic cleanup of speakers with no remaining recordings.
 import os
 import logging
 import json
-from datetime import datetime
 from sqlalchemy import exists
 from src.database import db
 from src.models import Speaker, SpeakerSnippet, Recording
@@ -80,29 +79,28 @@ def cleanup_orphaned_speakers(dry_run=False):
 
         logger.info("Found %d orphaned speaker(s)", len(orphaned_speaker_ids))
 
+        orphaned_speakers = Speaker.query.filter(
+            Speaker.id.in_(orphaned_speaker_ids)
+        ).all()
         if dry_run:
             # Report what would be deleted
-            for speaker_id in orphaned_speaker_ids:
-                speaker = db.session.get(Speaker, speaker_id)
-                if speaker:
-                    stats['orphaned_speakers'].append({
-                        'id': speaker.id,
-                        'name': speaker.name,
-                        'user_id': speaker.user_id,
-                        'embedding_count': speaker.embedding_count
-                    })
+            for speaker in orphaned_speakers:
+                stats['orphaned_speakers'].append({
+                    'id': speaker.id,
+                    'name': speaker.name,
+                    'user_id': speaker.user_id,
+                    'embedding_count': speaker.embedding_count
+                })
             logger.info("Dry run: Would delete %d speakers", len(orphaned_speaker_ids))
         else:
             # Actually delete orphaned speakers
-            for speaker_id in orphaned_speaker_ids:
-                speaker = db.session.get(Speaker, speaker_id)
-                if speaker:
-                    logger.debug(
-                        "Deleting orphaned speaker: id=%d, name='%s', user_id=%d, embedding_count=%d",
-                        speaker.id, speaker.name, speaker.user_id, speaker.embedding_count or 0
-                    )
-                    db.session.delete(speaker)
-                    stats['speakers_deleted'] += 1
+            for speaker in orphaned_speakers:
+                logger.debug(
+                    "Deleting orphaned speaker: id=%d, name='%s', user_id=%d, embedding_count=%d",
+                    speaker.id, speaker.name, speaker.user_id, speaker.embedding_count or 0
+                )
+                db.session.delete(speaker)
+                stats['speakers_deleted'] += 1
 
             # Commit all deletions
             db.session.commit()
@@ -266,30 +264,3 @@ def get_orphaned_speakers(user_id=None):
             )
 
     return orphaned_ids
-
-
-def get_speaker_cleanup_statistics():
-    """
-    Get statistics about speaker data for monitoring.
-
-    Returns:
-        dict: Statistics about speakers
-            {
-                'total_speakers': int,
-                'speakers_with_snippets': int,
-                'speakers_with_embeddings': int,
-                'potential_orphans': int
-            }
-    """
-    stats = {
-        'total_speakers': Speaker.query.count(),
-        'speakers_with_snippets': db.session.query(Speaker.id).join(
-            SpeakerSnippet, Speaker.id == SpeakerSnippet.speaker_id
-        ).distinct().count(),
-        'speakers_with_embeddings': Speaker.query.filter(
-            Speaker.average_embedding.isnot(None)
-        ).count(),
-        'potential_orphans': len(get_orphaned_speakers())
-    }
-
-    return stats

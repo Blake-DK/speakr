@@ -5,12 +5,9 @@ This blueprint was auto-generated from app.py route extraction.
 """
 
 import os
-import json
-import time
-from datetime import datetime, timedelta
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, Response, current_app
+from datetime import datetime
+from flask import Blueprint, jsonify, current_app
 from flask_login import login_required, current_user
-from werkzeug.utils import secure_filename
 
 import re
 from pathlib import Path
@@ -18,16 +15,14 @@ from pathlib import Path
 from sqlalchemy.exc import IntegrityError
 
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import Group, GroupMembership, Tag, User
 from src.utils.localization import api_error
+from src.utils.request_body import PROCESSING_FIELDS, clean_fields, id_fields_error, json_object_body
 
 # Create blueprint
 tags_bp = Blueprint('tags', __name__)
 
 # Configuration from environment
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
-USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
 ENABLE_AUTO_PROCESSING = os.environ.get('ENABLE_AUTO_PROCESSING', 'false').lower() == 'true'
 
 # Tag colors are stored verbatim and interpolated into HTML style attributes on
@@ -37,6 +32,23 @@ ENABLE_AUTO_PROCESSING = os.environ.get('ENABLE_AUTO_PROCESSING', 'false').lower
 # supply arbitrary text.
 _HEX_COLOR_RE = re.compile(r'^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$')
 _DEFAULT_TAG_COLOR = '#3B82F6'
+
+# Tag.name is String(50). SQLite does not enforce VARCHAR lengths and
+# PostgreSQL refuses an over-long value with a DataError at commit, so the
+# length is checked here, as for folders (#512, #682).
+TAG_NAME_MAX_LENGTH = 50
+
+
+def clean_tag_name(value):
+    """(name, None) for a tag name: a string, stripped, not blank and at
+    most TAG_NAME_MAX_LENGTH characters; else (None, error_response). The
+    one check of every route that names a tag, on the web and API v1."""
+    if not isinstance(value, str) or not value.strip():
+        return None, (jsonify(api_error('tag_name_required')), 400)
+    name = value.strip()
+    if len(name) > TAG_NAME_MAX_LENGTH:
+        return None, (jsonify(api_error('tag_name_too_long', max=TAG_NAME_MAX_LENGTH)), 400)
+    return name, None
 
 
 def _validate_tag_color(color):
@@ -116,15 +128,13 @@ def _remove_auto_process_folder(tag, user):
         return False, str(e)
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_tags_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -178,10 +188,22 @@ def get_tags():
 @login_required
 def create_tag():
     """Create a new tag (personal or group tag)."""
-    data = request.get_json()
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
 
-    if not data or not data.get('name'):
-        return jsonify(api_error('tag_name_required')), 400
+    name, name_error = clean_tag_name(data.get('name'))
+    if name_error:
+        return name_error
+    data['name'] = name
+    # Every id is a whole number in the column range, or none (#664, #687)
+    ids_error = id_fields_error(data, ('group_id', 'naming_template_id', 'export_template_id'))
+    if ids_error:
+        return ids_error
+    # Prompts and defaults of the right type and length, flags parsed (#687)
+    fields_error = clean_fields(data, PROCESSING_FIELDS)
+    if fields_error:
+        return fields_error
 
     color_ok, color_val = _validate_tag_color(data.get('color'))
     if not color_ok:
@@ -316,9 +338,25 @@ def update_tag(tag_id):
         if tag.user_id != current_user.id:
             return jsonify(api_error('tag_edit_denied')), 403
 
-    data = request.get_json()
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     from src.services.auto_shares import regroup_error, regroup_name_error, sharing_state, sync_source_shares
+    if 'name' in data:
+        name, name_error = clean_tag_name(data['name'])
+        if name_error:
+            return name_error
+        data['name'] = name
+    ids_error = id_fields_error(data, ('group_id', 'naming_template_id', 'export_template_id'))
+    if ids_error:
+        return ids_error
+    # Prompts and defaults of the right type and length, flags parsed (#687)
+    fields_error = clean_fields(data, PROCESSING_FIELDS)
+    if fields_error:
+        return fields_error
     before = sharing_state(tag)
+    from src.services.retention import keep_as_before, states_of_others
+    kept_before = states_of_others(tag, current_user)
 
     if 'name' in data:
         # Check if new name conflicts with another tag
@@ -340,7 +378,7 @@ def update_tag(tag_id):
             name_error = regroup_name_error(tag, new_group_id, tag.name)
             if name_error:
                 return jsonify(api_error(name_error)), 400
-            error_key = regroup_error(tag, new_group_id, current_user, has_recording_access)
+            error_key = regroup_error(tag, new_group_id, current_user)
             if error_key:
                 return jsonify(api_error(error_key)), 403
             tag.group_id = new_group_id
@@ -427,7 +465,9 @@ def update_tag(tag_id):
         # A name clash surfaces here; the settings lookup below would hide it
         db.session.flush()
         # A new group or new share settings: the shares follow (#570, #586)
-        sync_source_shares(tag, before, sharing_enabled=_self.ENABLE_INTERNAL_SHARING)
+        sync_source_shares(tag, before, sharing_enabled=_self.ENABLE_INTERNAL_SHARING, user=current_user)
+        # The recordings of others are kept as long as before
+        keep_as_before(kept_before)
         db.session.commit()
     except IntegrityError as e:
         db.session.rollback()
@@ -480,11 +520,15 @@ def delete_tag(tag_id):
         if user:
             _remove_auto_process_folder(tag, user)
 
+    from src.services.auto_shares import drop_stale_auto_shares
+    from src.services.retention import keep_as_before, states_of_others
     recording_ids = [rt.recording_id for rt in tag.recording_associations]
+    kept_before = states_of_others(tag, current_user)
     db.session.delete(tag)
     # Shares the tag made end with it (#570, #582)
-    from src.services.auto_shares import drop_stale_auto_shares
     drop_stale_auto_shares(recording_ids=recording_ids)
+    # The recordings of others are kept as long as before
+    keep_as_before(kept_before)
     db.session.commit()
     return jsonify({'success': True})
 
@@ -511,11 +555,16 @@ def create_group_tag(group_id):
     if not membership or membership.role != 'admin':
         return jsonify(api_error('group_tag_create_admin_only')), 403
 
-    data = request.get_json()
-    name = data.get('name', '').strip()
-
-    if not name:
-        return jsonify(api_error('tag_name_required')), 400
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
+    name, name_error = clean_tag_name(data.get('name'))
+    if name_error:
+        return name_error
+    fields_error = (id_fields_error(data, ('naming_template_id', 'export_template_id'))
+                    or clean_fields(data, PROCESSING_FIELDS))
+    if fields_error:
+        return fields_error
 
     color_ok, color_val = _validate_tag_color(data.get('color'))
     if not color_ok:
@@ -607,10 +656,5 @@ def get_group_tags(group_id):
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_INTERNAL_SHARING', 'ENABLE_AUTO_DELETION')

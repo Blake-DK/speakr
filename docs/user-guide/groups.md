@@ -31,13 +31,13 @@ In your tag management interface, group tags show the group name and cannot be d
 
 Applying a group tag works exactly like applying a personal tag - open a recording, click the tags button, and select from your available tags. The difference happens behind the scenes: the moment you apply a group tag, Speakr automatically creates internal shares for every group member.
 
-This automatic sharing grants group members both view and edit access. They can read transcriptions and summaries, listen to audio, modify notes and metadata, and add their own tags. However, even with edit access, only the recording's original owner can delete it. This balance enables collaboration while protecting content ownership.
+This automatic sharing grants group members access according to their role: group admins get view and edit access, other members get view (read) access. A group admin with whom the owner had already shared the recording by hand keeps the permissions of that share. Admins can read transcriptions and summaries, listen to audio, modify notes and metadata, and add their own tags. However, even with edit access, only the recording's original owner can delete it. This balance enables collaboration while protecting content ownership.
 
 The automatic sharing is intelligent. If a group member already has access through a previous share, Speakr doesn't create duplicates. If someone is added to the group later, they don't automatically gain access to old recordings - only recordings tagged after they join. This prevents retroactive access leakage while maintaining security.
 
-A group admin can also change the group of a tag that is already on recordings: turn a personal tag into a group tag, move a group tag to another group, or turn it back into a personal tag. The members of the previous group lose the access they had through the tag, and the completed recordings that carry the tag are shared with the new group's members as the tag's sharing settings say. A share made by hand stays, and so does access a member still has through another group tag or a group folder. Making a tag a group tag requires admin rights in the new group, and each recording that carries it must allow the group tag: on another user's recording, you need edit access to it.
+A group admin can also change the group of a tag that is already on recordings: turn a personal tag into a group tag, move a group tag to another group, or turn it back into a personal tag. The members of the previous group lose the access they had through the tag, and the completed recordings that carry the tag are shared with the new group's members as the tag's sharing settings say. A share made by hand stays, and so does access a member still has through another group tag or a group folder. Making a tag a group tag requires admin rights in the new group, and each recording that carries it must allow the group tag: on another user's recording, you need edit access and re-share permission.
 
-The same applies when a group admin changes a tag's sharing settings and the group stays the same. Turning on **Share tagged recordings with all group members** shares the completed recordings that carry the tag with every member. Turning it off, or keeping only **Share tagged recordings with group admins**, ends the access the tag gave to the members it no longer includes, and turning off both settings ends all access the tag gave. Widening the setting from group admins to all members adds the members who had no access. Recordings that are still processing are shared when processing completes. A share made by hand and access through another group tag or group folder stay. With **Share tagged recordings with group admins** only, an admin who becomes a regular member loses the access the tag gave. The same rules hold for group folders, except that the recordings in a folder are shared whatever their processing status, and only the folder's own recordings count: a subfolder has its own group and settings.
+A group admin can also change a tag's sharing settings while the group stays the same. A setting that is turned on applies to the group admin's own recordings at once, and to recordings tagged from then on. A recording of another user that already has the tag is shared as the settings were when the tag was added. For the current settings to apply, the owner of the recording removes the tag and adds the tag again. Turning on **Share tagged recordings with all group members** shares the group admin's own completed recordings that carry the tag with every member. Turning it off, or keeping only **Share tagged recordings with group admins**, ends the access the tag gave to the members it no longer includes, and turning off both settings ends all access the tag gave, for the recordings of every owner. When the setting is turned on again, those recordings are shared as they were before. Widening the setting from group admins to all members adds the members who had no access. Recordings that are still processing are shared when processing completes. A share made by hand and access through another group tag or group folder stay. With **Share tagged recordings with group admins** only, an admin who becomes a regular member loses the access the tag gave. The same rules hold for group folders, except that the recordings in a folder are shared whatever their processing status, and only the folder's own recordings count: a subfolder has its own group and settings. For a folder, the settings count as they were when the recording was put in the folder.
 
 API v1 accepts the same changes on `PUT /api/v1/tags/{id}` and `PATCH /api/v1/folders/{id}`, with the same rules. A change that shares recordings requires a token with the `share` scope.
 
@@ -49,11 +49,15 @@ Combine group tags with personal tags for powerful organization. Use group tags 
 
 When recordings touch multiple groups, you can apply multiple group tags. Each group tag grants access to its respective group members, creating overlapping access that matches cross-functional work. Be thoughtful with multi-group tagging - ensure all tagged groups actually need access to avoid overcommunicating.
 
+On a recording of another user, a group admin needs edit access and re-share permission to apply a group tag, since a recording with a group tag is shared with the group. Without re-share permission, a tag of the group can be applied only when the group already has the recording as widely through another tag or folder of the group.
+
 ### Group Tag Features
 
 Some group tags carry special capabilities beyond basic sharing. Your administrator might configure group tags with custom retention policies that override global deletion rules. A "Legal Records" group tag might preserve recordings for seven years, while a "Daily Stand-ups" tag might auto-delete after two weeks. These tag-specific retention policies happen automatically - you just apply the tag and the system enforces the appropriate lifecycle.
 
-Protected group tags prevent automatic deletion entirely, regardless of age. Recordings with protected tags are never auto-deleted, making them perfect for compliance requirements, important decisions, or reference material. The protection is permanent until someone removes the tag, ensuring critical content remains accessible.
+Protected group tags prevent automatic deletion entirely, regardless of age. Recordings with protected tags are never auto-deleted, making them perfect for compliance requirements, important decisions, or reference material. The protection lasts until the tag is removed, ensuring critical content remains accessible.
+
+Only a tag that the recording's owner applied sets a retention period or protection. When another person applies a group tag, the recording is shared but its retention is unchanged. Only the owner can remove a tag that sets a retention period or protects the recording. For a group tag applied before version 0.12.12, there is no record of who applied the tag. With version 0.12.13, such a tag is treated as applied by the owner, unless another person may have had edit access to the recording at that time. In that case the retention period of the tag can only lengthen how long the recording is kept, and its deletion protection still applies. For the full effect of the tag, the owner can remove the tag and add it again.
 
 Group tags can also include custom AI prompts that generate specialized summaries. When you apply a tag with a custom prompt, reprocessing the summary uses that prompt instead of your default. This lets different types of group content receive appropriate AI treatment - technical reviews get detailed technical summaries, while executive briefings get high-level overviews.
 
@@ -63,7 +67,7 @@ Recordings shared via group tags appear in your main interface alongside your ow
 
 ### Identifying Group Content
 
-The recording cards show multiple badges that communicate status at a glance. A blue "Group" badge indicates the recording has group tags applied, signaling it's group content. If you don't own the recording, a purple "Shared" badge appears, showing you've received access through sharing. Hovering over shared recordings reveals the owner's username, maintaining clarity about content source.
+The recording cards show one combined sharing badge whose icons communicate status at a glance: a down arrow when someone shared the recording with you, a users icon when it has group tags, an up arrow when you shared it out, and a globe when it has public links. Hovering the badge names the owner in its tooltip while usernames are visible; with usernames hidden the tooltip falls back to "Unknown".
 
 Group tags themselves appear on recording cards, each marked with the users icon. When you see multiple tags on a recording, the icon helps identify which are group-wide (accessible to all group members) versus personal tags (visible only to the owner).
 
@@ -71,7 +75,7 @@ The **From others** filter in the sidebar isolates recordings others have shared
 
 ### Your Permissions on Group Recordings
 
-As a group member, you receive edit permissions on recordings with group tags. This means you can modify the title to add clarity, update the participant list with correct names, adjust the meeting date if needed, edit notes to add context or corrections, and add tags for better organization.
+As a group member, you receive read access to recordings with group tags; group admins also receive edit permissions on them. With edit access, you can modify the title to add clarity, update the participant list with correct names, adjust the meeting date if needed, add your own personal notes, and add tags for better organization.
 
 Your edit capabilities come with important limitations. You cannot delete group recordings even with edit access - only the original owner can delete content. This prevents accidental data loss while enabling collaborative enhancement. You also cannot share group recordings with users outside the group without re-share permissions, which are typically reserved for group administrators.
 
@@ -81,7 +85,7 @@ When you access a group recording, you can add personal notes that remain comple
 
 Personal notes are kept when your access to the recording ends, for example when you leave the group. They cannot be seen while you have no access, and they are shown again if you get access to the recording again.
 
-Use personal notes to track what matters to you without cluttering shared notes. The recording owner's notes should contain universal context, while your personal notes capture your specific perspective, tasks, or concerns. This separation keeps shared notes focused while giving everyone space for individual tracking.
+Use personal notes to track what matters to you. There are no shared notes for recipients: the recording's own notes belong to its owner, while your personal notes capture your specific perspective, tasks, or concerns and stay invisible to the owner and other recipients.
 
 ## Group Membership
 
@@ -107,7 +111,7 @@ Group admins have additional responsibilities. They can add or remove group memb
 
 ### Leaving Groups
 
-When you leave a group (either voluntarily or through admin action), several things happen automatically. You lose access to group tags, so they disappear from your tag selectors. Your access to group-shared recordings continues if you received them before leaving, but you won't receive new group recordings going forward. Any personal notes you created on group recordings are preserved if you retain access through other sharing mechanisms.
+When you leave a group (either voluntarily or through admin action), several things happen automatically. You lose access to group tags, so they disappear from your tag selectors. Your access through the group ends: recordings shared with you through the group's tags and folders stop being accessible, and you won't receive new group recordings going forward. Access you have through a share made by hand, or through another group, stays. Any personal notes you created on group recordings are preserved if you retain access through other sharing mechanisms.
 
 ## Group Administration for Group Admins
 
@@ -125,7 +129,7 @@ Adding members to your group makes them immediately eligible to receive group-ta
 
 Changing roles between member and admin adjusts capabilities. Promoting a member to admin grants them group management abilities, useful for distributing administrative workload. Demoting an admin to member removes management capabilities while preserving their group access.
 
-Removing members cuts off their access to future group recordings. They keep access to recordings they've already received, but new group tags won't share with them anymore. If you need to fully revoke access to existing content, you'll need to manually revoke those internal shares.
+Removing members ends the access the group's tags and folders gave them, including recordings they already received through the group, and new group tags will not share with them anymore. A share the owner made by hand stays, as does access through another group.
 
 ### Creating and Managing Group Tags
 
@@ -139,7 +143,7 @@ Protection flags prevent automatic deletion entirely. Use protection for recordi
 
 If your group started using group tags before automatic sharing was fully implemented, you might have tagged recordings that didn't automatically share with current group members. The "Sync group shares" feature retroactively applies automatic sharing to existing group-tagged recordings.
 
-This sync operation runs through all recordings with your group's tags and creates internal shares for current group members who don't already have access. It's a one-time operation that brings historical content into alignment with current group membership, useful after enabling new group features or fixing configuration issues.
+This sync operation runs through all recordings with your group's tags and creates internal shares for current group members who don't already have access. A recording is shared as the tag's settings were when the tag was added, so a setting turned on later does not share earlier recordings of other users. It's a one-time operation that brings historical content into alignment with current group membership, useful after enabling new group features or fixing configuration issues.
 
 ## Best Practices for Group Collaboration
 
@@ -151,9 +155,9 @@ Use descriptive group tag names that clearly communicate content type or purpose
 
 Review group tags periodically with your group admin to ensure they remain relevant. Projects end, organizational structures change, and tag systems that once made sense can become outdated. Regular maintenance keeps group organization clean and useful.
 
-Contribute to shared notes when you add valuable context, but avoid duplicating information. Read existing notes before adding your own to prevent redundant content. Well-maintained shared notes become valuable group resources, while cluttered notes lose utility.
+Add context and corrections to your personal notes; the recording's own notes are the owner's alone, so nothing you write there reaches other members. If the context matters to the group, raise it with the owner so it lands in the recording itself.
 
-Use personal notes liberally for your individual tracking needs. Don't worry about perfect notes since only you see them. Personal notes are your space for rough thoughts, action items, questions, and observations that might not be polished enough for shared notes.
+Use personal notes liberally for your individual tracking needs. Don't worry about perfect notes since only you see them. Personal notes are your space for rough thoughts, action items, questions, and observations.
 
 ## Groups on the Ask Ambrose page
 
@@ -161,7 +165,7 @@ When your instance has library search enabled, group tags appear in the filters 
 
 Recordings shared through group tags are included when you ask Ambrose about your library. This means semantic search spans both your personal recordings and group content, creating a comprehensive knowledge base. The AI understands context across all accessible recordings, providing better answers by drawing on collective group knowledge.
 
-Your personal notes on group recordings remain private on the Ask Ambrose page as well. When semantic search uses a group recording to answer questions, it draws on the transcription and shared notes, but never exposes your personal annotations. This maintains the privacy boundary while enabling powerful group-wide search.
+Your personal notes on group recordings remain private on the Ask Ambrose page as well. When semantic search uses a group recording to answer questions, it draws on the transcription and, for recordings you own, their notes, but never exposes your personal annotations. This maintains the privacy boundary while enabling powerful group-wide search.
 
 ---
 

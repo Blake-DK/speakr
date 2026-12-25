@@ -7,7 +7,7 @@ import httpx
 from flask import Flask
 from openai import OpenAI
 
-from tests.test_embedding_api_mode import reload_with_env
+from tests.embeddings_support import reload_with_env
 
 
 class VoyageEmbeddingsTests(unittest.TestCase):
@@ -87,7 +87,3 @@ class VoyageEmbeddingsTests(unittest.TestCase):
         with self.client(base, fail=True) as client, patch.object(emb, 'get_embedding_api_client', return_value=client):
             self.assertEqual(emb.generate_embeddings(['text']), [])
         self.assertEqual(len(self.requests), 1)
-
-
-if __name__ == '__main__':
-    unittest.main()

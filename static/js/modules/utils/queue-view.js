@@ -65,6 +65,7 @@ export function summaryParts(summary) {
 const STAGE_KEYS = {
     converting: 'progressQueue.converting',
     assembling: 'progressQueue.stage.assembling',
+    downloading: 'progressQueue.stage.downloading',
     joining: 'progressQueue.joining',
     transcribing: 'status.transcribing',
     titling: 'progressQueue.stage.titling',
@@ -86,6 +87,7 @@ const DETAIL_KEYS = {
     preparing: 'progressQueue.detail.preparing',
     aligning: 'progressQueue.detail.aligning',
     diarizing: 'progressQueue.detail.diarizing',
+    voices: 'progressQueue.detail.voices',
 };
 
 /**

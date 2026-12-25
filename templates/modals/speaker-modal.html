@@ -21,7 +21,7 @@
      Template rules: no object literals inside ${ } (use v-text), no window.*
      in expressions. -->
 
-<div v-if="showSpeakerModal" @click.self="closeSpeakerModal" class="modal-overlay" :data-shortcut-dirty="editedTranscriptData !== null ? 'true' : null">
+<div v-if="showSpeakerModal && selectedRecording" @click.self="closeSpeakerModal" class="modal-overlay" :data-shortcut-dirty="editedTranscriptData !== null ? 'true' : null">
     <div class="modal-panel modal-panel--xl spk-modal" style="height: 90vh; max-height: 90vh;">
 
         <div class="modal-header">
@@ -129,6 +129,7 @@
                                 <div class="relative">
                                     <input type="text"
                                            v-model="speakerMap[entry.id].name"
+                                           maxlength="100"
                                            @focus="onNameFocus(entry.id)"
                                            @input="onNameInput(entry.id)"
                                            @blur="onNameBlur()"
@@ -146,7 +147,7 @@
                                             @click="chooseName(entry.id, topVoiceMatch(entry.id).name)"
                                             class="spk-voice-pill"
                                             :title="t('speakerModal.voiceMatchTitle', { name: topVoiceMatch(entry.id).name, similarity: formatNumber(topVoiceMatch(entry.id).similarity) })">
-                                        <i class="fas fa-waveform-lines text-[9px]"></i>
+                                        <i class="fas fa-wave-square text-[9px]"></i>
                                         <span class="truncate max-w-[80px]">${ topVoiceMatch(entry.id).name }</span>
                                         <span class="opacity-75">${ formatPercent(topVoiceMatch(entry.id).similarity) }</span>
                                     </button>
@@ -162,7 +163,7 @@
                                         class="spk-option" :class="{ 'is-active': nameOptionIndex === i, 'is-taken': option.taken }"
                                         @mousedown.prevent
                                         @click="chooseName(entry.id, option.name)">
-                                        <i class="fas" :class="option.source === 'voice' ? 'fa-waveform-lines' : 'fa-user'"></i>
+                                        <i class="fas" :class="option.source === 'voice' ? 'fa-wave-square' : 'fa-user'"></i>
                                         <span class="spk-option-name">${ option.name }</span>
                                         <span v-if="option.source === 'voice'" class="t-meta" v-text="t('speakerModal.voiceMatch') + ' ' + formatPercent(option.similarity)"></span>
                                         <span v-else-if="option.taken" class="t-meta" v-text="t('speakerModal.alreadyAssigned')"></span>
@@ -173,6 +174,15 @@
                                 <div v-if="savedSpellingFor(entry.id) && !speakerMap[entry.id].isMe" class="spk-spelling">
                                     <span class="t-meta" v-text="t('speakerModal.savedSpelling', { name: savedSpellingFor(entry.id) })"></span>
                                     <button class="btn btn--quiet btn--sm" @click="chooseName(entry.id, savedSpellingFor(entry.id))"
+                                            v-text="t('speakerModal.useSavedSpelling')"></button>
+                                </div>
+
+                                <div v-if="otherVoiceMatch(entry.id)" class="spk-spelling spk-voice-differs"
+                                     :title="t('speakerModal.voiceMatchDiffers', { name: otherVoiceMatch(entry.id).name })">
+                                    <i class="fas fa-wave-square" aria-hidden="true"></i>
+                                    <span class="t-meta truncate"
+                                          v-text="t('speakerModal.voiceMatchTitle', { name: otherVoiceMatch(entry.id).name, similarity: formatNumber(otherVoiceMatch(entry.id).similarity) })"></span>
+                                    <button class="btn btn--quiet btn--sm" @click="chooseName(entry.id, otherVoiceMatch(entry.id).name)"
                                             v-text="t('speakerModal.useSavedSpelling')"></button>
                                 </div>
 
@@ -198,20 +208,20 @@
                  :class="{ 'hidden lg:flex': speakerModalTab !== 'transcript', 'flex-1': speakerModalTab === 'transcript' }">
 
                 <div class="flex-shrink-0">
-                    <div v-if="selectedRecording.audio_deleted_at" class="t-meta flex items-center gap-2">
+                    <div v-if="selectedRecording?.audio_deleted_at" class="t-meta flex items-center gap-2">
                         <i class="fas fa-info-circle"></i>
                         <span v-text="t('help.audioDeletedMessage')"></span>
                     </div>
-                    <div v-else-if="selectedRecording.incognito" class="t-meta flex items-center gap-2">
+                    <div v-else-if="selectedRecording?.incognito" class="t-meta flex items-center gap-2">
                         <i class="fas fa-user-secret"></i>
                         <span v-text="t('speakerModal.incognitoAudio')"></span>
                     </div>
                     <div v-else>
-                        <component :is="selectedRecording.mime_type && selectedRecording.mime_type.startsWith('video/') ? 'video' : 'audio'"
+                        <component :is="isVideoRecording(selectedRecording) ? 'video' : 'audio'"
                                    ref="speakerModalPlayer"
-                                   :class="(selectedRecording.mime_type && selectedRecording.mime_type.startsWith('video/') && !speakerModalVideoCollapsed) ? 'w-full rounded-lg mb-2 spk-video' : 'hidden'"
+                                   :class="(isVideoRecording(selectedRecording) && !speakerModalVideoCollapsed) ? 'w-full rounded-lg mb-2 spk-video' : 'hidden'"
                                    :key="'speaker-modal-' + selectedRecording.id"
-                                   :src="'/audio/' + selectedRecording.id"
+                                   :src="selectedAudioSrc"
                                    :volume="playerVolume"
                                    preload="metadata"
                                    @play="handleModalAudioPlayPause"
@@ -246,7 +256,7 @@
                                     :title="t('speakerModal.playbackSpeed')" :aria-label="t('speakerModal.playbackSpeed')">
                                 <span class="text-[10px] font-semibold font-mono">${ formatPlaybackRate(modalPlaybackRate) }</span>
                             </button>
-                            <button v-if="selectedRecording.mime_type && selectedRecording.mime_type.startsWith('video/')"
+                            <button v-if="isVideoRecording(selectedRecording)"
                                     @click="toggleSpeakerModalVideo" class="btn btn--icon btn--sm"
                                     :title="speakerModalVideoCollapsed ? t('speakerModal.showVideo') : t('speakerModal.hideVideo')"
                                     :aria-label="speakerModalVideoCollapsed ? t('speakerModal.showVideo') : t('speakerModal.hideVideo')">

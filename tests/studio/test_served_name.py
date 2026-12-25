@@ -48,7 +48,7 @@ def test_the_app_uses_the_recordings_pages_own_address():
 WORD = re.compile(r'Speakr')
 # What may follow a "Speakr" that is part of a name in code: the rest of a CamelCase name
 # (SpeakrOrganizer, SpeakrRecordings), a webhook header name, the worker's cache prefix.
-ALLOWED_AFTER = re.compile(r'[A-Z][A-Za-z]|-(Signature|Attempt|Delivery|Event|Timestamp)\b|-cache-')
+ALLOWED_AFTER = re.compile(r'[A-Z][A-Za-z]|-(Signature|Attempt|Delivery|Event|Timestamp|Version)\b|-cache-')
 LINK = re.compile(r'github\.(com|io)|hub\.docker\.com')
 
 
@@ -137,7 +137,8 @@ def test_the_about_tab_holds_the_name_the_release_and_one_licence_line(world, mo
     line = html[licence[0][0]:licence[0][1]]
     assert line.count('Speakr') == 1
     assert re.findall(r'href="([^"]+)"', line) == ['https://github.com/Blake-DK/speakr/tree/v0.11.0-studio.16']
-    assert '"0.11.0-studio.16" || data.version' in html
+    assert 'data-studio-release="0.11.0-studio.16"' in html
+    assert '/third-party-notices"' in html
     assert '>ScriptBot</h2>' in html
 
 
@@ -154,7 +155,7 @@ def test_the_share_page_keeps_one_source_link(world):
 def test_the_static_files_as_served(world):
     client = world.client()
     paths = ['/static/manifest.json', '/static/sw.js']
-    for top in ('locales', 'js', 'css'):
+    for top in ('locales', 'js', 'css', 'dist'):  # dist: the page scripts as the image bundles them
         for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'static', top)):
             for name in files:
                 if name.endswith(('.json', '.js', '.css')) and not name.endswith('.test.js'):

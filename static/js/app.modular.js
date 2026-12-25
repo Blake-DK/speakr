@@ -2,35 +2,44 @@ const { createApp, ref, reactive, computed, onMounted, onUnmounted, watch, nextT
 
 // Import composables
 import { useRecordings } from './modules/composables/recordings.js';
+import { isValidDateInput } from './modules/utils/date-filter.js';
 import { resolveInitialSort } from './modules/utils/sort-preference.js';
+import { keepSelectionAfterReconcile } from './modules/utils/reconcile-selection.js';
 import { releasesToShow, releaseVersion } from './modules/utils/whats-new.js';
+import { copySpanLabel } from './modules/utils/copy-span.js';
+import { isPipelineStatus, isSettledStatus } from './modules/utils/recording-status.js';
 import { displayedTranscript as studioDisplayedTranscript } from './studio/speaker-view.js';  // studio add-on: no placeholder speaker (src/studio/speaker_view.py)
+import './studio/main-page.js';  // studio add-on: "what to share" before the browser's screen-share picker
 import { useUpload } from './modules/composables/upload.js';
+import { useMeetingBot } from './modules/composables/meeting-bot.js';
 import { useAudio } from './modules/composables/audio.js';
 import { useUI } from './modules/composables/ui.js';
 import { useUiTheme } from './modules/composables/ui-theme.js';
 import { useModals } from './modules/composables/modals.js';
+import { useAttachments } from './modules/composables/attachments.js';
 import { useSharing } from './modules/composables/sharing.js';
 import { resolveSearchScope } from './modules/utils/share-picker.js';
 import { useReprocess } from './modules/composables/reprocess.js';
 import { useTranscription } from './modules/composables/transcription.js';
 import { useFindReplace } from './modules/composables/find-replace.js';
 import { useAsrEditor } from './modules/composables/asr-editor.js';
-import { createAsrEditorPane } from './modules/asr-editor/pane.js';
-import { createAsrEditorTimeline } from './modules/asr-editor/timeline.js';
 import { useSpeakers } from './modules/composables/speakers.js';
 import { useSpeakerModal } from './modules/composables/speaker-modal.js';
 import { useChat } from './modules/composables/chat.js';
 import { createChatThreads, clearThreadsOnSignOut, threadKey } from './modules/composables/chat-threads.js';
 import { useTags } from './modules/composables/tags.js';
+import { useRecordingOptions } from './modules/composables/recording-options.js';
 import { usePWA } from './modules/composables/pwa.js';
 import { useNotifications } from './modules/composables/notifications.js';
 import { scrollSegmentIntoView, useTranscriptView } from './modules/composables/transcript-view.js';
+import { isOwnSpeaker } from './modules/utils/speaker-labels.js';
 import { segmentRuns } from './modules/utils/transcript-window.js';
 import { useBulkSelection } from './modules/composables/bulk-selection.js';
 import { useBulkOperations } from './modules/composables/bulk-operations.js';
 import { useFolders } from './modules/composables/folders.js';
 import { usePhoneLayout } from './modules/composables/phone-layout.js';
+import { useRecordingRules } from './modules/composables/recording-rules.js';
+import { useListFilters } from './modules/composables/list-filters.js';
 import { useAppShortcuts } from './modules/composables/shortcuts.js';
 
 // Import utilities
@@ -40,10 +49,11 @@ import { labelPathForFilter, parseLabelPath } from './modules/utils/label-links.
 import { buildVariableList } from './modules/utils/prompt-variables.js';
 import {
     MAX_PROMPT_LENGTH as REGEN_MAX_PROMPT_LENGTH, groupStartFrom, normalizePrompt, optionLabel,
-    promptsDiffer, runVariables, saveLabel, sourceLabel,
+    baseSourceKind, promptsDiffer, runVariables, saveLabel, sourceLabel,
 } from './modules/utils/regenerate-summary.js';
 import { errorTextMatches } from './modules/utils/error-patterns.js';
-import { cancelResult, clockOffsetMs, parseServerInstant as parseQueueInstant, queueFieldsFromJob, settledCancels } from './modules/utils/queue-data.js';
+import { cancelResult, clockOffsetMs, finishedBefore, parseServerInstant as parseQueueInstant, queueFieldsFromJob, settledCancels } from './modules/utils/queue-data.js';
+import { parseServerInstant as parseSharedServerInstant } from './modules/utils/server-instant.js';
 import {
     cancelNeedsConfirm, finishedAgo, formatElapsed, groupQueueItems, queueSummary as summarizeQueue,
     rowMark, rowProgress, stageLabel, summaryParts,
@@ -51,11 +61,14 @@ import {
 import { canCancelUpload } from './modules/utils/upload-cancel.js';
 import { installCloseOutside } from './modules/utils/close-outside.js';
 import { installTabsBarFit } from './modules/utils/tabs-bar-fit.js';
+import { installMetaRowFit, hiddenMetaFacts, FIT_EVENT as META_ROW_FIT_EVENT } from './modules/utils/meta-row-fit.js';
+import { createPopoverDismissal } from './modules/utils/popover-dismiss.js';
 import {
     detectPlatform,
     getAudioCapabilities,
     enumerateVirtualAudioDevices,
-    normalizeAudioInputDevices
+    normalizeAudioInputDevices,
+    microphoneDisabled
 } from './modules/utils/platform.js';
 
 // Number of speaker colors available in CSS (must match styles.css)
@@ -91,6 +104,19 @@ const parseTranscriptionError = (text) => {
                     level: 'info',
                     isKnown: true,
                     technical: ''
+                };
+            }
+            // The transcription service refused the key: the text for users is
+            // general, the reason is in the technical details.
+            if (data.c === 'service_key') {
+                return {
+                    title: _t('errors.serviceKeyTitle', data.t || 'Transcription not available'),
+                    message: _t('errors.serviceKeyMessage', data.m || ''),
+                    guidance: _t('errors.serviceKeyGuidance', data.g || ''),
+                    icon: data.i || 'fa-key',
+                    type: 'auth',
+                    isKnown: true,
+                    technical: stripAnsi(data.d || '')
                 };
             }
             return {
@@ -133,6 +159,15 @@ const parseUnformattedError = (text) => {
     // Known error patterns
     const patterns = [
         {
+            // ServiceKeyError in src/services/transcription/connectors/asr_endpoint.py, first as in ERROR_PATTERNS.
+            patterns: ['transcription service requires an api key', 'transcription service did not accept the api key'],
+            title: _t('errors.serviceKeyTitle', 'Transcription not available'),
+            message: _t('errors.serviceKeyMessage', 'The request was refused by the transcription service.'),
+            guidance: _t('errors.serviceKeyGuidance', 'An administrator can check the API key of the transcription model in System settings. The recording can be reprocessed afterwards.'),
+            icon: 'fa-key',
+            type: 'auth'
+        },
+        {
             // Same list as the no-speech entry of ERROR_PATTERNS in src/utils/error_formatting.py.
             patterns: [/\bno_speech\b/, /no (?:recognized |recognised |usable )?speech (?:was )?detected/, 'asr_response_have_no_words'],
             title: _t('errors.noSpeechTitle', 'No speech detected'),
@@ -145,7 +180,7 @@ const parseUnformattedError = (text) => {
             patterns: ['maximum content size limit', 'file too large', '413', 'payload too large', 'exceeded'],
             title: _t('errors.fileTooLargeTitle', 'File too large'),
             message: _t('errors.fileTooLargeMessage', 'The file is over the transcription service\'s size limit.'),
-            guidance: _t('errors.fileTooLargeGuidance', 'Enable audio chunking in your admin settings, or compress the audio file before uploading. If chunking is already enabled the file may still exceed the per-chunk limit.'),
+            guidance: _t('errors.fileTooLargeGuidance', "An administrator can raise the service's size limit, or set ASR_ENABLE_CHUNKING=true with ASR_MAX_DURATION_SECONDS so long recordings are sent in parts."),
             icon: 'fa-file-audio',
             type: 'size_limit'
         },
@@ -252,6 +287,7 @@ const parseUnformattedError = (text) => {
 document.addEventListener('DOMContentLoaded', async () => {
     installCloseOutside();
     installTabsBarFit();
+    installMetaRowFit();
     // Initialize i18n before creating Vue app (if not already initialized)
     try {
         if (window.i18n && !window.i18n.currentLocale) {
@@ -279,9 +315,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // The service worker is registered by js/service-worker-client.js, which
     // every signed-in page loads.
 
-    // Escapes text placed into the help markup returned by helpCode/helpLink.
-    const escapeHelpHtml = (text) => String(text)
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    // The help markup returned by helpCode/helpLink escapes its text (#692).
+    const safeHtml = window.safeHtml;
 
     // Create a safe t function that's always available
     const safeT = (key, params = {}) => {
@@ -322,7 +357,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             // Set true on mount when arriving via the /label/<name> deep link.
             // The first loadRecordings would otherwise auto-select the last
             // viewed recording, opening the detail view and rewriting the
-            // address bar to /recordings/<id>. The flag suppresses that one
+            // address bar to /recordings/<id>. The flag suppresses that
             // auto-selection so the label list is what the user lands on.
             const labelDeepLinkPending = ref(false);
             const dragover = ref(false);
@@ -387,7 +422,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 has_budget: false,
                 budget: null,
                 usage: 0,
-                percentage: 0
+                percentage: 0,
+                level: null
             });
             const isDarkMode = ref(false);
             const currentColorScheme = ref('blue');
@@ -417,6 +453,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             // opens the panel (composables/upload.js, audio.js).
             const progressPopupMinimized = ref(true);
             const maxFileSizeMB = ref(250);
+            const maxAttachmentSizeMB = ref(null);
+            const maxAttachmentsPerRecording = ref(null);
+            const allowedAttachmentExtensions = ref(null);
             const chunkingEnabled = ref(true);
             const chunkingMode = ref('size');
             const chunkingLimit = ref(20);
@@ -452,8 +491,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             const audioBlobURL = ref(null);
             const recordingTime = ref(0);
             const recordingInterval = ref(null);
-            const canRecordAudio = ref(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
-            const canRecordSystemAudio = computed(() => navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+            // Single flag read point for "microphone disabled" (see
+            // microphoneDisabled() in modules/utils/platform.js). When ON,
+            // no recording can ever start and no getUserMedia call is made.
+            const _micDisabled = microphoneDisabled();
+            const canRecordAudio = ref(!_micDisabled && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+            const canRecordSystemAudio = computed(() => !_micDisabled && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
             const systemAudioSupported = ref(false);
             const systemAudioError = ref('');
             const recordingNotes = ref('');
@@ -537,7 +580,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     return [];
                 }
             };
-            refreshInputAudioDevices();
+            if (!_micDisabled) refreshInputAudioDevices();
             // Platform + capability state for the system-audio flow.
             // Detected once on init; the help modal uses these to
             // pre-select the right OS tab and to gate which paragraphs
@@ -559,22 +602,28 @@ document.addEventListener('DOMContentLoaded', async () => {
             };
             // Initial probe — labels are usually empty pre-permission
             // so the result is often []; refreshed again after the
-            // first getUserMedia / getDisplayMedia grant.
-            refreshVirtualAudioDevices();
+            // first getUserMedia / getDisplayMedia grant. Skipped when
+            // browser recording is disabled: no device enumeration at all.
+            if (!_micDisabled) refreshVirtualAudioDevices();
 
             const handleAudioDeviceChange = () => {
                 refreshInputAudioDevices();
                 refreshVirtualAudioDevices();
             };
+            // The devicechange listener is only installed when recording
+            // is enabled; with the microphone disabled there is nothing
+            // to refresh and no mediaDevices interaction is desired.
             onMounted(() => {
-                if (typeof navigator !== 'undefined'
+                if (!_micDisabled
+                    && typeof navigator !== 'undefined'
                     && navigator.mediaDevices
                     && typeof navigator.mediaDevices.addEventListener === 'function') {
                     navigator.mediaDevices.addEventListener('devicechange', handleAudioDeviceChange);
                 }
             });
             onUnmounted(() => {
-                if (typeof navigator !== 'undefined'
+                if (!_micDisabled
+                    && typeof navigator !== 'undefined'
                     && navigator.mediaDevices
                     && typeof navigator.mediaDevices.removeEventListener === 'function') {
                     navigator.mediaDevices.removeEventListener('devicechange', handleAudioDeviceChange);
@@ -641,6 +690,20 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // --- Bulk Selection State ---
             const selectionMode = ref(false);
+            // The floating bulk bar sits against the right edge of the
+            // sidebar, whose width differs per theme: the edge is measured
+            // into --bulk-bar-left while selection mode is on.
+            const placeBulkBar = () => {
+                const side = document.querySelector('aside.sidebar');
+                if (!side) return;
+                const right = Math.round(side.getBoundingClientRect().right);
+                document.documentElement.style.setProperty('--bulk-bar-left', right + 'px');
+            };
+            watch(selectionMode, (on) => {
+                const fn = on ? 'addEventListener' : 'removeEventListener';
+                window[fn]('resize', placeBulkBar);
+                if (on) nextTick(placeBulkBar);
+            });
             const selectedRecordingIds = ref(new Set());
             const bulkActionInProgress = ref(false);
 
@@ -709,47 +772,97 @@ document.addEventListener('DOMContentLoaded', async () => {
             // when there is clearly more room there, and cap height with
             // internal scrolling otherwise.
             const hintsPopoverStyle = ref({});
-            const toggleHintsPopover = (event) => {
-                if (showHintsPopover.value) {
-                    showHintsPopover.value = false;
+            // The popovers that open from a chip of the metadata row (the
+            // hints and the "More" list): one toggle, one placement and one
+            // way to close them (popover-dismiss.js).
+            const chipPopovers = createPopoverDismissal(document);
+            const toggleChipPopover = (event, open, style, popoverSelector) => {
+                if (open.value) {
+                    open.value = false;
+                    chipPopovers.release(open);
                     return;
                 }
                 const btn = event.currentTarget;
-                hintsPopoverStyle.value = {};
-                showHintsPopover.value = true;
+                // The chip and its popover share this wrapper
+                const root = btn.parentElement;
+                style.value = {};
+                open.value = true;
+                chipPopovers.track(open, root, () => { open.value = false; });
                 nextTick(() => {
-                    const pop = btn.closest('.relative')?.querySelector('.hints-popover');
-                    if (!pop) return;
-                    const margin = 8;
-                    const rect = pop.getBoundingClientRect();
-                    const btnRect = btn.getBoundingClientRect();
-                    const style = {};
-
-                    const overflowRight = rect.right - (window.innerWidth - margin);
-                    if (overflowRight > 0) {
-                        // Never shift so far that the left edge leaves the viewport.
-                        const shift = Math.min(overflowRight, Math.max(rect.left - margin, 0));
-                        style.transform = `translateX(-${Math.round(shift)}px)`;
-                    }
-
-                    const spaceBelow = window.innerHeight - margin - rect.top;
-                    const spaceAbove = btnRect.top - margin;
-                    if (rect.height > spaceBelow) {
-                        if (spaceBelow < 120 && spaceAbove > spaceBelow) {
-                            style.top = 'auto';
-                            style.bottom = '100%';
-                            style.marginTop = '0';
-                            style.marginBottom = '0.25rem';
-                            style.maxHeight = `${Math.floor(spaceAbove)}px`;
-                        } else {
-                            style.maxHeight = `${Math.floor(spaceBelow)}px`;
-                        }
-                        style.overflowY = 'auto';
-                    }
-
-                    hintsPopoverStyle.value = style;
+                    const pop = root.querySelector(popoverSelector);
+                    if (pop) style.value = placeChipPopover(btn, pop);
                 });
             };
+            const toggleHintsPopover = (event) =>
+                toggleChipPopover(event, showHintsPopover, hintsPopoverStyle, '.hints-popover');
+            const placeChipPopover = (btn, pop) => {
+                const margin = 8;
+                const rect = pop.getBoundingClientRect();
+                const btnRect = btn.getBoundingClientRect();
+                const style = {};
+
+                // The popover stays inside the metadata row (its padding
+                // included), not only inside the window, so it never lies
+                // against the edge of the card around the row.
+                let limitLeft = margin;
+                let limitRight = window.innerWidth - margin;
+                const row = btn.closest('[data-meta-row]');
+                if (row) {
+                    const rowRect = row.getBoundingClientRect();
+                    const rowStyle = getComputedStyle(row);
+                    limitLeft = Math.max(limitLeft, rowRect.left + (parseFloat(rowStyle.paddingLeft) || 0));
+                    limitRight = Math.min(limitRight, rowRect.right - (parseFloat(rowStyle.paddingRight) || 0));
+                }
+                // Narrowed to the row; a smaller limit of the popover's own stays.
+                const ownMax = parseFloat(getComputedStyle(pop).maxWidth) || Infinity;
+                style.maxWidth = `${Math.floor(Math.min(ownMax, limitRight - limitLeft))}px`;
+                if (rect.right > limitRight) {
+                    // Opened from the end of the row, it aligns with the end
+                    // of its chip, as a menu does; it never shifts so far that
+                    // its left edge leaves the row.
+                    const wanted = Math.max(rect.right - btnRect.right, rect.right - limitRight);
+                    const shift = Math.min(wanted, Math.max(rect.left - limitLeft, 0));
+                    style.transform = `translateX(-${Math.round(shift)}px)`;
+                }
+
+                const spaceBelow = window.innerHeight - margin - rect.top;
+                const spaceAbove = btnRect.top - margin;
+                if (rect.height > spaceBelow) {
+                    if (spaceBelow < 120 && spaceAbove > spaceBelow) {
+                        style.top = 'auto';
+                        style.bottom = '100%';
+                        style.marginTop = '0';
+                        style.marginBottom = '0.25rem';
+                        style.maxHeight = `${Math.floor(spaceAbove)}px`;
+                    } else {
+                        style.maxHeight = `${Math.floor(spaceBelow)}px`;
+                    }
+                    style.overflowY = 'auto';
+                }
+
+                return style;
+            };
+            // The "More" chip of the metadata row lists the facts that
+            // meta-row-fit.js hid because they did not fit on the line.
+            const showMetaMorePopover = ref(false);
+            const metaMorePopoverStyle = ref({});
+            const metaMoreItems = ref([]);
+            const toggleMetaMorePopover = (event) => {
+                if (!showMetaMorePopover.value) {
+                    metaMoreRow = event.currentTarget.closest('[data-meta-row]');
+                    metaMoreItems.value = hiddenMetaFacts(metaMoreRow);
+                }
+                toggleChipPopover(event, showMetaMorePopover, metaMorePopoverStyle, '.meta-more-popover');
+            };
+            // When the row is fitted again while the list is open (a resize,
+            // another recording), the list shows the facts hidden now.
+            let metaMoreRow = null;
+            document.addEventListener(META_ROW_FIT_EVENT, (event) => {
+                if (!showMetaMorePopover.value || event.target !== metaMoreRow) return;
+                const items = hiddenMetaFacts(metaMoreRow);
+                if (items.length) metaMoreItems.value = items;
+                else showMetaMorePopover.value = false;
+            });
             const uploadTranscriptionModel = ref('');
             const uploadPromptVariables = reactive({});  // {variableName: value}
             const showPromptVariablesPanel = ref(true);  // expander state
@@ -763,13 +876,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             // Folder Selection
             const availableFolders = ref([]);
             const selectedFolderId = ref(null);
-            const foldersEnabled = ref(false);
-            const filterFolder = ref('');
+            const foldersEnabled = ref(document.getElementById('app')?.dataset.enableFolders === 'True');
+            // The saved folder applies to the first list already.
+            const filterFolder = ref((foldersEnabled.value && localStorage.getItem('selectedFolder')) || '');
             // Folder filter also lists recordings in subfolders (#585); off by default.
             const includeChildFolders = ref(false);
 
             // --- Modal State ---
-            const showEditModal = ref(false);
             const showDeleteModal = ref(false);
             const showEditTagsModal = ref(false);
             const selectedNewTagId = ref('');
@@ -814,7 +927,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const regenSummary = reactive({
                 recording: null, generate: false, loading: false, loadError: '', saving: false,
                 prompt: '', resolvedPrompt: '', instructions: '', isOwner: false,
-                base: null, startFrom: [], startFromOpen: false, variablesOpen: false,
+                base: null, used: null, startFrom: [], startFromOpen: false, variablesOpen: false,
             });
             const editingRecording = ref(null);
             const editingTranscriptionContent = ref('');
@@ -829,6 +942,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const shareOptions = reactive({
                 share_summary: true,
                 share_notes: true,
+                share_attachments: false,
             });
             const generatedShareLink = ref('');
             const existingShareDetected = ref(false);
@@ -923,7 +1037,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
             const currentPlayingSegmentIndex = ref(null);
             const followPlayerMode = ref(false);
-            const processingIndicatorMinimized = ref(false);
 
             // --- Translation view state ---
             const viewingTranslation = ref(false);
@@ -990,6 +1103,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     || '';
                 showTranslationModal.value = true;
             };
+            // Another recording: the chip popovers of the last one close
+            watch(() => selectedRecording.value?.id, () => chipPopovers.closeAll());
             watch(() => selectedRecording.value?.id, () => {
                 viewingTranslation.value = false;
                 showTranslationModal.value = false;
@@ -1338,15 +1453,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                     dockChatPanel(chatLastDock.value);
                 }
             };
-            const toggleChatPanelMax = () => {
-                // Backward-compatible alias used by old template; toggle full vs floating
-                if (chatPanelState.value === 'dock-full') {
-                    dockChatPanel('floating');
-                } else {
-                    dockChatPanel('full');
-                }
-            };
-
             const startChatPanelDrag = (event) => {
                 // Click vs drag: don't enter drag until pointer moves
                 // beyond DRAG_THRESHOLD. A pure click on the header is
@@ -1671,9 +1777,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             const speakerCountMode = ref('range');           // User pref: 'range' (min/max) or 'single' (one count)
             const connectorSupportsHotwords = ref(false);     // Connector accepts hotword/keyword biasing
             const connectorSupportsInitialPrompt = ref(false); // Connector accepts initial prompt / context hint
+            const connectorSupportsLanguage = ref(false);     // Connector sends a chosen language to the service
             const showTimestampsSimpleView = ref(false);     // User pref: display timestamps in simple view
             const editorAutosave = ref(false);                // User pref: autosave transcript editor
             const audioPlayerPosition = ref('bottom');        // User pref: 'bottom' or 'top' for desktop player placement
+            const filesPosition = ref('below');               // User pref: the files docked 'below' (bottom) or 'above' (top) in the Notes tab
+            const statsPosition = ref('below');               // User pref: the speaker stats docked 'below' or 'above' in the Summary tab
+            const showSpeakerStats = ref(true);               // User pref: speaker stats under the summary and on the phone
             const currentUserName = ref('');
             const canDeleteRecordings = ref(true);
             const enableInternalSharing = ref(false);
@@ -1742,8 +1852,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             // ---------------------------------------------------------------
             // Recording stats — per-speaker speaking time, % of audio, turn
             // counts, word counts and WPM, plus a silence row aggregating the
-            // gaps between consecutive segments. Surfaces a Stats tab in the
-            // right rail only when diarized transcript segments with
+            // gaps between consecutive segments. Shown as a folded section
+            // of the Summary tab only when diarized transcript segments with
             // start/end times are available; otherwise empty/null.
             //
             // Pure derivation from processedTranscription.simpleSegments +
@@ -1851,6 +1961,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             const hasRecordingStats = computed(() =>
                 !!recordingStats.value && recordingStats.value.speakerRows.length > 0
             );
+            // Speaker stats are shown where the recording has them and the
+            // account has not turned them off (Account > Preferences): the
+            // folded section under the summary on the desktop, the sheet on a
+            // phone. Whether the section is open is kept in this browser.
+            const showRecordingStats = computed(() => hasRecordingStats.value && showSpeakerStats.value);
+            const statsAbove = computed(() => statsPosition.value === 'above');
+            const statsExpanded = ref(localStorage.getItem('statsExpanded') === 'true');
+            const setStatsExpanded = (open) => {
+                if (statsExpanded.value === !!open) return;
+                statsExpanded.value = !!open;
+                localStorage.setItem('statsExpanded', statsExpanded.value);
+            };
             // Aggregate `{{name}}` variables across the currently selected
             // tags / folder / user / admin prompt chain. The pure helpers
             // live in modules/utils/prompt-variables.js so they can be unit
@@ -1879,7 +2001,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return runVariables({
                     prompt: regenSummary.prompt,
                     instructions: regenSummary.instructions,
-                    sourceType: typeOf[base.kind] || 'instructions',
+                    sourceType: typeOf[baseSourceKind(base)] || 'instructions',
                     sourceName: base.name || regenSourceLabel.value,
                     instructionsName: safeT('regenerateSummary.instructionsSource'),
                 });
@@ -1973,16 +2095,17 @@ document.addEventListener('DOMContentLoaded', async () => {
                 showSortOptions, currentLanguage, currentLanguageName, availableLanguages, showLanguageMenu,
                 colorSchemes, isMobileScreen, isMobileDevice,
                 summaryWordCount, notesWordCount, recordingStats, hasRecordingStats,
+                showRecordingStats, statsExpanded, setStatsExpanded, statsAbove, statsPosition, filesPosition, showSpeakerStats,
 
                 // Upload
                 uploadQueue, allJobs, currentlyProcessingFile, processingProgress, processingMessage,
                 isProcessingActive, pollInterval, progressPopupMinimized,
-                maxFileSizeMB, chunkingEnabled, chunkingMode, chunkingLimit, chunkingLimitDisplay,
+                maxFileSizeMB, maxAttachmentSizeMB, maxAttachmentsPerRecording, allowedAttachmentExtensions, chunkingEnabled, chunkingMode, chunkingLimit, chunkingLimitDisplay,
                 maxConcurrentUploads, recordingDisclaimer, showRecordingDisclaimerModal, pendingRecordingMode,
                 uploadDisclaimer, showUploadDisclaimerModal,
                 whatsNew, dismissWhatsNew,
                 customBanner, showBanner,
-                showAdvancedOptions, userTranscriptionLanguage, uploadLanguage, uploadMinSpeakers, uploadMaxSpeakers, uploadHotwords, uploadInitialPrompt, initialPromptTemplates, applyInitialPromptTemplate, showHintsPopover, hintsPopoverStyle, toggleHintsPopover, uploadTranscriptionModel, uploadPromptVariables, showPromptVariablesPanel, selectedPromptVariables, reprocessAvailableVariables, transcriptionModelOptions,
+                showAdvancedOptions, userTranscriptionLanguage, uploadLanguage, uploadMinSpeakers, uploadMaxSpeakers, uploadHotwords, uploadInitialPrompt, initialPromptTemplates, applyInitialPromptTemplate, showHintsPopover, hintsPopoverStyle, toggleHintsPopover, showMetaMorePopover, metaMorePopoverStyle, metaMoreItems, toggleMetaMorePopover, uploadTranscriptionModel, uploadPromptVariables, showPromptVariablesPanel, selectedPromptVariables, reprocessAvailableVariables, transcriptionModelOptions,
                 availableTags, selectedTagIds, uploadTagSearchFilter,
                 availableFolders, selectedFolderId, foldersEnabled, filterFolder, includeChildFolders,
 
@@ -2014,7 +2137,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 selectionMode, selectedRecordingIds, bulkActionInProgress,
 
                 // Modals
-                showEditModal, showDeleteModal, showEditTagsModal, selectedNewTagId, tagSearchFilter,
+                showDeleteModal, showEditTagsModal, selectedNewTagId, tagSearchFilter,
                 showReprocessModal, showResetModal, showSpeakerModal, speakerModalTab, speakerModalVideoCollapsed, toggleSpeakerModalVideo, showShareModal, showSharesListModal,
                 showTextEditorModal, showAsrEditorModal, asrEditorSession, asrEditorDirty, asrEditorRev, asrEditorSaving, asrEditorRegenerateSummary, showRegenerateSummaryModal, regenSummary, userSummaryPrompt, editingRecording, editingTranscriptionContent,
                 findReplace, availableSpeakers,
@@ -2048,7 +2171,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // Transcription
                 transcriptionViewMode, legendExpanded, highlightedSpeaker, showDownloadMenu, showSummaryDownloadMenu,
                 transcriptDownloadFormat, showUploadSplitMenu,
-                currentPlayingSegmentIndex, followPlayerMode, processingIndicatorMinimized,
+                currentPlayingSegmentIndex, followPlayerMode,
                 viewingTranslation, showTranslationModal, translationTargetLanguage,
                 openTranslationModal, translationLanguageLabel, translationLanguageOptions,
 
@@ -2057,7 +2180,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 chatPanelState, chatPanelX, chatPanelY, chatPanelW, chatPanelH,
                 chatDragActive, chatResizeActive, floatingChatPanelStyle, floatingChatFabStyle,
                 chatLastDock, chatDockMenuOpen,
-                openChatPanel, collapseChatPanel, toggleChatPanelMax,
+                openChatPanel, collapseChatPanel,
                 startChatPanelDrag, startChatPanelResize, dockChatPanel,
                 toggleChatDockToLast,
 
@@ -2076,7 +2199,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // Dropdown Positioning
 
                 // App Config
-                useAsrEndpoint, connectorSupportsDiarization, connectorSupportsSpeakerCount, connectorSupportsExactSpeakerCount, speakerCountMode, connectorSupportsHotwords, connectorSupportsInitialPrompt, showTimestampsSimpleView, editorAutosave, audioPlayerPosition, formatTimestamp, currentUserName, canDeleteRecordings, enableInternalSharing, enableAudioRemovedFilter, showUsernamesInUI, userSearchScope,
+                useAsrEndpoint, connectorSupportsDiarization, connectorSupportsSpeakerCount, connectorSupportsExactSpeakerCount, speakerCountMode, connectorSupportsHotwords, connectorSupportsInitialPrompt, connectorSupportsLanguage, showTimestampsSimpleView, editorAutosave, audioPlayerPosition, formatTimestamp, currentUserName, canDeleteRecordings, enableInternalSharing, enableAudioRemovedFilter, showUsernamesInUI, userSearchScope,
 
                 // Internal Sharing
                 showUnifiedShareModal, internalShareUserSearch, internalShareSearchResults,
@@ -2151,20 +2274,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             const formatPercent = (pct, options) => (window.i18n?.formatPercent ? window.i18n.formatPercent(pct, options) : `${Math.round((Number(pct) || 0) * 10) / 10}%`);
             const formatNumber = (n, options) => (window.i18n?.formatNumber ? window.i18n.formatNumber(n, options) : String(n));
 
-            // Parse a backend INSTANT timestamp. The backend stores/serializes
-            // naive UTC (no zone designator); new Date() would parse a zoneless
-            // string as LOCAL, showing the UTC clock value instead of converting
-            // it. Append 'Z' so it's parsed as UTC; toLocale* then renders it in
-            // the viewer's own timezone. meeting_date is stored as naive UTC too
-            // (src/utils/dates.py, #320), so it uses this as well. Do NOT use it
-            // for wall-clock event times, which are not UTC.
-            const parseServerInstant = (s) => {
-                if (s == null) return new Date(NaN);
-                if (typeof s === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
-                    s = s.replace(' ', 'T') + 'Z';
-                }
-                return new Date(s);
-            };
+            // Parse a backend INSTANT timestamp (see modules/utils/server-instant.js).
+            // meeting_date is stored as naive UTC too (src/utils/dates.py, #320),
+            // so it uses this as well. Do NOT use it for wall-clock event times,
+            // which are not UTC.
+            const parseServerInstant = parseSharedServerInstant;
 
             const formatDisplayDate = (dateString, isCalendar = false) => {
                 if (!dateString) return '';
@@ -2524,7 +2638,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                             bubbleRows.push({
                                 speaker: segment.speaker,
                                 color: segment.color,
-                                isMe: segment.speaker && (typeof segment.speaker === 'string') && segment.speaker.toLowerCase().includes('me'),
+                                isMe: isOwnSpeaker(segment.speaker, currentUserName.value),
                                 bubbles: []
                             });
                             lastBubbleSpeakerId = segment.speakerId;
@@ -2645,7 +2759,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                                 speaker: segment.speaker,
                                 color: segment.color,
                                 bubbles: [],
-                                isMe: segment.speaker && segment.speaker.toLowerCase().includes('me')
+                                isMe: isOwnSpeaker(segment.speaker, currentUserName.value)
                             };
                         }
                         currentRow.bubbles.push({
@@ -2726,6 +2840,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
 
             const uploadComposable = useUpload(state, utils);
+            // Deleting recordings frees storage: the recordings refused for a
+            // full storage are sent again (#744).
+            utils.onRecordingsDeleted = (ids) => {
+                chatThreads.drop(ids);
+                uploadComposable.retryQuotaBlockedUploads();
+            };
 
             // --- Inline tag/folder creation from the upload dialog ---
             // Opens the shared organizer modals (organizer-modals.js standalone
@@ -2750,6 +2870,155 @@ document.addEventListener('DOMContentLoaded', async () => {
                         selectedFolderId.value = folder.id;
                     },
                 });
+            };
+            // --- New-recording dialog: tab, record source, tag combobox ---
+            // The last-used tab and record source are remembered per browser.
+            const _stored = (key, allowed, fallback) => {
+                try {
+                    const v = localStorage.getItem(key);
+                    return allowed.includes(v) ? v : fallback;
+                } catch (_) { return fallback; }
+            };
+            const uploadDialogTab = ref(_stored('uploadDialogTab',
+                _micDisabled ? ['upload', 'meeting'] : ['upload', 'record', 'meeting'],
+                'upload'));
+            watch(uploadDialogTab, (v) => {
+                try { localStorage.setItem('uploadDialogTab', v); } catch (_) {}
+            });
+            const recordSource = ref(_stored('recordSource', ['microphone', 'system', 'both'], 'microphone'));
+            watch(recordSource, (v) => {
+                try { localStorage.setItem('recordSource', v); } catch (_) {}
+            });
+            // Files dropped or chosen always belong to the Upload tab.
+            watch(() => uploadQueue.value.filter(item => item.status === 'queued').length, (n, old) => {
+                if (n > (old || 0)) uploadDialogTab.value = 'upload';
+            });
+
+            // The meeting bot (composables/meeting-bot.js): the "Record a
+            // meeting" tab of this dialog and the meeting cards of the queue
+            // panel. Both exist only when GET /api/meeting-bots/config says
+            // the feature is on for this user.
+            const meetingBotComposable = useMeetingBot({
+                t, tc, showToast, csrfToken, currentUserName, selectedTagIds, selectedFolderId, uploadDialogTab,
+                // Milliseconds, as the queue reads them (the parseServerInstant of this file returns a Date)
+                parseServerInstant: parseQueueInstant,
+                closeUploadView: () => uiComposable.closeUploadView(),
+                openUploadView: () => uiComposable.switchToUploadView(),
+                openRecording: async (id) => {
+                    if (isPhoneLayout.value && phoneSheet.value === 'queue') closePhoneSheet();
+                    await recordingsComposable.selectRecordingById(id);
+                },
+                // The new recording is in the list and its transcription in the queue
+                onRecordingCreated: () => {
+                    fetchJobQueueStatus(true);
+                    recordingsComposable.loadRecordings(1, false, searchQuery.value || '');
+                },
+                // The meeting view (templates/components/meeting-view.html)
+                showMeetingView: () => {
+                    if (isPhoneLayout.value && phoneSheet.value === 'queue') closePhoneSheet();
+                    currentView.value = 'meeting';
+                    if (isMobileScreen.value) isSidebarCollapsed.value = true;
+                },
+                hideMeetingView: () => {
+                    if (currentView.value === 'meeting') currentView.value = 'detail';
+                },
+            });
+            // The offer of the form ends with the dialog
+            watch(showUploadModal, (shown) => { if (!shown) meetingBotComposable.resetMeetingOffer(); });
+            const { liveMeetingCards, endedMeetingCards, meetingQueuePart, meetingRequestPart, meetingQuestions,
+                dismissMeetingCardsWhere } = meetingBotComposable;
+            // The tab shown: a remembered "Record a meeting" is Upload files
+            // while the meeting bot is not offered; a remembered "Record" is
+            // Upload files while browser recording is disabled.
+            const newRecordingTab = computed(() => {
+                if (uploadDialogTab.value === 'record' && _micDisabled) return 'upload';
+                if (uploadDialogTab.value === 'meeting'
+                    && !meetingBotComposable.meetingBotEnabled.value) return 'upload';
+                return uploadDialogTab.value;
+            });
+            // A typed date outside 1800-2100, or a day that does not exist, is
+            // not sent (#631): the panel says so and does not count it.
+            const dateRangeActive = computed(() => {
+                const r = filterDateRange.value || {};
+                return isValidDateInput(r.start) || isValidDateInput(r.end);
+            });
+            const dateRangeInvalid = computed(() => {
+                const r = filterDateRange.value || {};
+                return [r.start, r.end].some(v => v && !isValidDateInput(v));
+            });
+            const showUploadTagMenu = ref(false);
+            // The tag list is teleported to <body> and placed under its
+            // field with fixed coordinates (above it where there is no room
+            // beneath), so it lies over the dialog and never scrolls it.
+            const uploadTagMenuStyle = ref({});
+            let uploadTagField = null;
+            const placeUploadTagMenu = () => {
+                if (!uploadTagField || !uploadTagField.isConnected) return;
+                const r = uploadTagField.getBoundingClientRect();
+                const below = window.innerHeight - r.bottom - 12;
+                const above = r.top - 12;
+                const up = below < 180 && above > below;
+                const style = {
+                    left: r.left + 'px',
+                    width: r.width + 'px',
+                    maxHeight: Math.max(120, Math.min(280, up ? above : below)) + 'px',
+                };
+                if (up) style.bottom = (window.innerHeight - r.top + 4) + 'px';
+                else style.top = (r.bottom + 4) + 'px';
+                uploadTagMenuStyle.value = style;
+            };
+            const openUploadTagMenu = (event) => {
+                uploadTagField = event.currentTarget.closest('.tag-combo__field');
+                placeUploadTagMenu();
+                showUploadTagMenu.value = true;
+            };
+            // Focus that moves between the field and its list keeps it open.
+            const closeUploadTagMenu = (event) => {
+                const to = event && event.relatedTarget;
+                if (to && to.closest && (to.closest('.tag-combo__menu')
+                        || (uploadTagField && uploadTagField.contains(to)))) return;
+                showUploadTagMenu.value = false;
+            };
+            const pickUploadTag = (id) => {
+                uploadComposable.addTagToSelection(id);
+                uploadTagSearchFilter.value = '';
+                const input = uploadTagField && uploadTagField.querySelector('input');
+                if (input) input.focus();
+                nextTick(placeUploadTagMenu);
+            };
+            const _followUploadTagField = (event) => {
+                if (event && event.target && event.target.closest
+                        && event.target.closest('.tag-combo__menu')) return;
+                placeUploadTagMenu();
+            };
+            watch(showUploadTagMenu, (open) => {
+                const fn = open ? 'addEventListener' : 'removeEventListener';
+                window[fn]('resize', _followUploadTagField);
+                document[fn]('scroll', _followUploadTagField, true);
+            });
+            watch(showUploadModal, (open) => { if (!open) showUploadTagMenu.value = false; });
+            // Enter in the tag field: the first match, or the create dialog
+            // when nothing matches the text.
+            const pickFirstUploadTag = () => {
+                const matches = uploadComposable.filteredAvailableTagsForUpload.value;
+                if (!(uploadTagSearchFilter.value || '').trim()) return;
+                if (matches.length > 0) {
+                    uploadComposable.addTagToSelection(matches[0].id);
+                    uploadTagSearchFilter.value = '';
+                } else {
+                    showUploadTagMenu.value = false;
+                    createTagFromUploadSearch();
+                }
+            };
+            // The folder select ends with a "New folder" option.
+            const onUploadFolderChange = (event) => {
+                const value = event.target.value;
+                if (value === '__new__') {
+                    event.target.value = selectedFolderId.value == null ? '' : String(selectedFolderId.value);
+                    createFolderFromUpload();
+                    return;
+                }
+                selectedFolderId.value = value === '' ? null : Number(value);
             };
             // Upload disclaimer handlers
             const acceptUploadDisclaimer = () => {
@@ -2824,6 +3093,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             utils.discardActiveRecording = audioComposable.discardRecording;
             const uiComposable = useUI(state, utils, processedTranscription);
             const modalsComposable = useModals(state, utils);
+            const attachmentsComposable = useAttachments(state, utils);
             const sharingComposable = useSharing(state, utils);
             const transcriptionComposable = useTranscription(state, utils);
             const asrEditorComposable = useAsrEditor(state, utils, {
@@ -2837,6 +3107,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const chatComposable = useChat(state, { ...utils, processedTranscription });
             const pwaComposable = usePWA(state, utils);
             const notificationsComposable = useNotifications(state, utils);
+            const recordingOptions = useRecordingOptions({ selectedRecording, availableFolders });
             const tagsComposable = useTags({
                 recordings,
                 availableTags,
@@ -2844,6 +3115,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 showEditTagsModal,
                 editingRecording,
                 tagSearchFilter,
+                canApplyTag: recordingOptions.canApplyTag,
                 showToast,
                 setGlobalError
             });
@@ -2853,6 +3125,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 recordings,
                 availableFolders,
                 filterFolder,
+                foldersEnabled,
                 selectedRecording,
                 showToast,
                 setGlobalError
@@ -2883,9 +3156,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 t,
                 finalizeRecordingMerge: audioComposable.finalizeRecordingMerge,
                 fetchRecordingsPage: recordingsComposable.fetchRecordingsPage,
-                onRecordingsDeleted: (ids) => chatThreads.drop(ids),
+                onRecordingsDeleted: (ids) => utils.onRecordingsDeleted(ids),
                 searchQuery,
-                showArchivedRecordings
+                showArchivedRecordings,
+                canDeleteRecordings
             });
 
             // Bridge merge-modal openers to the audio composable so the
@@ -2952,13 +3226,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                 seekAudioTo: uiComposable.seekAudioTo,
                 editingSummary, editingNotes, editingTitle, toggleEditTitle: uiComposable.toggleEditTitle,
                 filterByTag: recordingsComposable.filterByTag,
-                filterTags, filterSpeakers, filterDatePreset, filterDateRange, filterAudioRemoved,
-                filterNeedsTranscription, filterNeedsSummary, filterNeedsSpeakers,
                 parseServerInstant,
                 composerText: () => chatComposable.assistant.input,
                 locale: () => window.i18n?.getIntlLocale?.(),
             });
             const { phoneListOpen } = phoneLayoutComposable;
+
+            // The rules the themes and the phone layout ask by name
+            // (utils/recording-rules.js, utils/list-filters.js).
+            const recordingRulesComposable = useRecordingRules({
+                foldersEnabled, canDeleteRecordings, filterFolder, currentView, selectedRecording,
+            });
+            const listFiltersComposable = useListFilters({
+                searchQuery, filterTags, filterSpeakers, filterDatePreset, filterDateRange, filterTextQuery,
+                filterStarred, filterInbox, filterAudioRemoved, filterNeedsTranscription, filterNeedsSummary,
+                filterNeedsSpeakers, availableTags, availableSpeakers,
+            });
 
             // Recording ids in the order the sidebar shows them, for
             // Shift-click span selection.
@@ -3171,6 +3454,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                     });
                 }
 
+                // The owner's automatic corrections changed the wording of
+                // this transcript before it was saved (#828).
+                if (recording.transcript_corrections_applied > 0) {
+                    metadata.push({
+                        icon: 'fas fa-right-left',
+                        text: tc('detail.correctionsApplied', recording.transcript_corrections_applied)
+                    });
+                }
+
                 if (recording.original_filename) {
                     const maxLength = 30;
                     const truncated = recording.original_filename.length > maxLength
@@ -3202,7 +3494,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Backend processing queue - recordings being processed on the server
             const backendProcessingRecordings = computed(() => {
-                return recordings.value.filter(r => ['PENDING', 'PROCESSING', 'SUMMARIZING', 'QUEUED'].includes(r.status));
+                return recordings.value.filter(r => isPipelineStatus(r.status));
             });
 
             // Job queue polling state
@@ -3271,11 +3563,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
             };
 
-            // Start polling job queue status
+            const onJobQueueVisibilityChange = () => {
+                if (!document.hidden && jobQueuePollInterval) {
+                    fetchJobQueueStatus(true);
+                }
+            };
+
+            // Start polling job queue status (paused while tab is hidden)
             const startJobQueuePolling = () => {
                 if (jobQueuePollInterval) return;
                 fetchJobQueueStatus(true); // Fetch immediately (forced)
-                jobQueuePollInterval = setInterval(() => fetchJobQueueStatus(true), JOB_QUEUE_POLL_INTERVAL);
+                jobQueuePollInterval = setInterval(() => {
+                    if (!document.hidden) fetchJobQueueStatus(true);
+                }, JOB_QUEUE_POLL_INTERVAL);
+                document.addEventListener('visibilitychange', onJobQueueVisibilityChange);
             };
 
             const stopJobQueuePolling = () => {
@@ -3283,6 +3584,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     clearInterval(jobQueuePollInterval);
                     jobQueuePollInterval = null;
                 }
+                document.removeEventListener('visibilitychange', onJobQueueVisibilityChange);
             };
 
             // Bridge for the in-app recorder (#287): a server-side recording
@@ -3300,9 +3602,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Check if we have active items that need polling
             const hasActiveProcessing = computed(() => {
-                const completedStatuses = ['completed', 'failed', 'COMPLETED', 'FAILED'];
                 const hasActiveUploads = uploadQueue.value.some(item =>
-                    !completedStatuses.includes(item.status)
+                    !['completed', 'failed'].includes(item.status) && !isSettledStatus(item.status)
                 );
                 const hasActiveJobs = activeJobs.value.length > 0;
                 const hasProcessingRecordings = backendProcessingRecordings.value.length > 0;
@@ -3326,11 +3627,31 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Track completed recording IDs to detect new completions
             const completedRecordingIds = new Set();
+            // The queue also lists the jobs of the last hour. Those that had
+            // finished before this page asked for the list are in it already.
+            const pageStartedAt = Date.now();
 
             // Watch allJobs for completed/failed transitions - update local recordings state
             watch(allJobs, async (jobs) => {
                 let reconcileNeeded = false;
+                let budgetChanged = false;
+                // The full recording, read once per batch and only when it is
+                // open or its row or its upload is on screen; else null.
+                const details = new Map();
+                const shownDetail = async (id) => {
+                    const shown = selectedRecording.value?.id === id
+                        || recordings.value.some(r => r.id === id)
+                        || uploadQueue.value.some(u => u.recordingId === id);
+                    if (!shown) return null;
+                    if (!details.has(id)) {
+                        const response = await fetch(`/api/recordings/${id}`);
+                        details.set(id, response.ok ? await response.json() : null);
+                    }
+                    return details.get(id);
+                };
                 for (const job of jobs) {
+                    if (['completed', 'failed'].includes(job.job_status)
+                        && finishedBefore(job, pageStartedAt + jobQueueClockOffset.value)) continue;
                     // A 'stitch' job is an intermediate step for server-side
                     // recordings (#287): a 'transcribe' job always follows it.
                     // Only the terminal job is the recording's completion. If
@@ -3340,6 +3661,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     // "Processing". A FAILED stitch IS terminal (no transcribe
                     // follows), so only skip the completed case.
                     if (job.job_type === 'stitch' && job.job_status === 'completed') continue;
+                    // A sliced upload's deferred ingest is the same kind of step:
+                    // its transcribe job follows, so its completion is not the
+                    // recording's.
+                    if (job.job_type === 'ingest_upload' && job.job_status === 'completed') continue;
                     // A 'merge' job's completion means the concat finished: the
                     // merged recording now exists and (with delete_originals) the
                     // source recordings are gone, but a transcribe still follows.
@@ -3356,19 +3681,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                     }
                     if (job.job_status === 'completed' && !completedRecordingIds.has(`${job.job_type}_${job.id}`)) {
                         completedRecordingIds.add(`${job.job_type}_${job.id}`);
+                        budgetChanged = true;
+                        // Completed recording we don't have locally —
+                        // e.g. a merge result, an auto-processed file,
+                        // or one created in another tab. Reconcile.
+                        if (!recordings.value.some(r => r.id === job.recording_id)) reconcileNeeded = true;
                         try {
-                            const fullResponse = await fetch(`/api/recordings/${job.recording_id}`);
-                            if (fullResponse.ok) {
-                                const data = await fullResponse.json();
+                            const data = await shownDetail(job.recording_id);
+                            if (data) {
                                 const idx = recordings.value.findIndex(r => r.id === job.recording_id);
-                                if (idx !== -1) {
-                                    recordings.value[idx] = data;
-                                } else {
-                                    // Completed recording we don't have locally —
-                                    // e.g. a merge result, an auto-processed file,
-                                    // or one created in another tab. Reconcile.
-                                    reconcileNeeded = true;
-                                }
+                                if (idx !== -1) recordings.value[idx] = data;
                                 if (selectedRecording.value?.id === job.recording_id) {
                                     selectedRecording.value = data;
                                 }
@@ -3378,8 +3700,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                                     queueItem.displayName = data.title || data.original_filename || queueItem.file?.name;
                                     queueItem.status = 'completed';
                                 }
-                                // Refresh token budget
-                                if (typeof loadTokenBudget === 'function') loadTokenBudget();
                             }
                         } catch (err) {
                             console.error(`Error fetching completed recording ${job.recording_id}:`, err);
@@ -3387,9 +3707,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     } else if (job.job_status === 'failed' && !completedRecordingIds.has(`fail_${job.id}`)) {
                         completedRecordingIds.add(`fail_${job.id}`);
                         try {
-                            const failedResponse = await fetch(`/api/recordings/${job.recording_id}`);
-                            if (failedResponse.ok) {
-                                const failedData = await failedResponse.json();
+                            const failedData = await shownDetail(job.recording_id);
+                            if (failedData) {
                                 const idx = recordings.value.findIndex(r => r.id === job.recording_id);
                                 if (idx !== -1) {
                                     recordings.value[idx] = failedData;
@@ -3409,6 +3728,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     }
                 }
 
+                if (budgetChanged) loadTokenBudget();
+
                 // A merge created a new recording and/or deleted its sources that
                 // our local list doesn't reflect. Reload page 1 (respecting the
                 // current search) so the merged recording appears and the deleted
@@ -3418,14 +3739,23 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (reconcileNeeded) {
                     try {
                         await recordingsComposable.loadRecordings(1, false, searchQuery.value || '');
-                        if (selectedRecording.value && !recordings.value.some(r => r.id === selectedRecording.value.id)) {
+                        // The open recording is often not on page 1 although it
+                        // still exists (#702), so it is cleared only when the
+                        // server no longer has it. The dialogs that show it are
+                        // closed first, so that none of them renders without it.
+                        const open = selectedRecording.value;
+                        const keep = await keepSelectionAfterReconcile(
+                            open, recordings.value, (id) => fetch(`/api/recordings/${id}`));
+                        if (!keep && selectedRecording.value === open) {
+                            showSpeakerModal.value = false;
+                            showAsrEditorModal.value = false;
                             selectedRecording.value = null;
                         }
                     } catch (e) {
                         console.error('Reconcile after merge failed:', e);
                     }
                 }
-            }, { deep: true });
+            });
 
             // Get job details for a recording
             const getJobDetails = (recordingId) => {
@@ -3536,6 +3866,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         uploadQueue.value = uploadQueue.value.filter(item =>
                             !['completed', 'COMPLETED'].includes(item.status)
                         );
+                        dismissMeetingCardsWhere(bot => bot.state === 'done');
                         // Force fetch to update the job list (bypass debounce)
                         await fetchJobQueueStatus(true);
                     }
@@ -3557,6 +3888,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         uploadQueue.value = uploadQueue.value.filter(item =>
                             !['failed', 'FAILED'].includes(item.status)
                         );
+                        dismissMeetingCardsWhere(bot => bot.state === 'failed');
                         await fetchJobQueueStatus(true);
                         return true;
                     }
@@ -3667,6 +3999,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                             existing.clientId = upload.clientId;
                             existing.file = upload.file;
                             existing.duplicateWarning = upload.duplicateWarning || null;
+                            existing.duplicateReplay = !!upload.duplicateReplay;
                             // If still uploading, override job status with upload status
                             if (upload.status === 'uploading') {
                                 existing.status = 'uploading';
@@ -3741,10 +4074,49 @@ document.addEventListener('DOMContentLoaded', async () => {
                         canCancelUpload: canCancelUpload(upload),
                         queuePosition: null,
                         errorMessage: upload.status === 'failed' ? upload.error : null,
+                        // A recording refused for a full storage (#744)
+                        quotaBlocked: upload.status === 'failed' ? (upload.quotaBlocked || null) : null,
                         duplicateWarning: upload.duplicateWarning || null,
+                        // Answered with an earlier recording of the same file
+                        duplicateReplay: !!upload.duplicateReplay,
                         file: upload.file,
                         source: 'upload'
                     });
+                }
+
+                // 3. Ended meeting bots: a finished meeting is a finished row that
+                // opens its recording (unless the transcription job of that
+                // recording is a row already), a failed one is a failed row with
+                // the reason.
+                for (const card of endedMeetingCards.value) {
+                    if (card.state === 'done' && card.recording_id) {
+                        const key = `rec_${card.recording_id}`;
+                        if (items.has(key)) continue;
+                        items.set(key, {
+                            id: key,
+                            recordingId: card.recording_id,
+                            jobId: null,
+                            clientId: null,
+                            title: card.view.title,
+                            status: 'completed',
+                            completedAt: card.ended_at,
+                            meetingBotId: card.id,
+                            source: 'meeting'
+                        });
+                    } else if (card.state === 'failed') {
+                        items.set(`meeting_${card.id}`, {
+                            id: `meeting_${card.id}`,
+                            recordingId: null,
+                            jobId: null,
+                            clientId: null,
+                            title: card.view.title,
+                            status: 'failed',
+                            friendlyError: { title: card.view.reason, message: card.view.platform, isKnown: false },
+                            completedAt: card.ended_at,
+                            meetingBotId: card.id,
+                            source: 'meeting'
+                        });
+                    }
                 }
 
                 // Convert to array and sort: active first, then by status priority
@@ -3788,7 +4160,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 let detail = label.detailKey ? t(label.detailKey) : '';
                 if (group === 'waiting' && fromUpload) stage = item.progressMessage || stage;
                 if (item.status === 'uploading' && item.serverProcessing) detail = t('progressQueue.detail.onServer');
-                const error = group !== 'failed' ? null : item.friendlyError
+                const quotaBlocked = group === 'failed' && !item.jobId && !!item.quotaBlocked;
+                const error = group !== 'failed' ? null : quotaBlocked
+                    ? { title: t('storageQuota.title'), text: item.errorMessage || '' }
+                    : item.friendlyError
                     // A cause that is not recognized is shown in the words of the server (a used-up
                     // budget, for example); the advice to reprocess says nothing about it
                     ? { title: item.friendlyError.title,
@@ -3809,8 +4184,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     error,
                     canOpen: !!item.recordingId,
                     canCancel: fromUpload ? !!item.canCancelUpload : !!item.canCancel,
-                    canRetry: group === 'failed' && !!item.jobId,
+                    canRetry: group === 'failed' && !!item.jobId && item.canRetry !== false,
                     canRemove: group === 'failed' || group === 'done',
+                    // Upload again and Save to Downloads (#744)
+                    quotaBlocked,
                 };
             };
 
@@ -3829,21 +4206,40 @@ document.addEventListener('DOMContentLoaded', async () => {
                     items: groups[name].map(item => ({ ...item, view: queueRowView(item, name) })),
                 }));
             });
+            // The row of the open recording while it waits or runs: the
+            // transcript pane shows its stage, number and bar
+            // (detail/_transcript-progress.html).
+            const transcriptProgress = computed(() => {
+                const id = selectedRecording.value ? selectedRecording.value.id : null;
+                if (!id) return null;
+                for (const group of queueGroupList.value) {
+                    if (group.name !== 'active' && group.name !== 'waiting') continue;
+                    const item = group.items.find(row => row.recordingId === id && row.jobType !== 'translate_transcription');
+                    if (item) return item.view;
+                }
+                return null;
+            });
             const queueSummary = computed(() => {
                 const groups = {};
                 for (const group of queueGroupList.value) groups[group.name] = group.items;
-                return summarizeQueue(groups);
+                const summary = summarizeQueue(groups);
+                // A bot in a meeting keeps the queue busy
+                return meetingQueuePart.value ? { ...summary, state: 'busy' } : summary;
             });
-            // "2 processing · 1 queued · 1 failed"
-            const queueParts = computed(() => summaryParts(queueSummary.value).map(part => ({
-                ...part,
-                text: t(`progressQueue.count.${part.key}`, { count: part.count }),
-            })));
+            // "1 meeting · 2 processing · 1 queued · 1 failed"
+            const queueParts = computed(() => [
+                ...[meetingQueuePart.value, meetingRequestPart.value].filter(Boolean),
+                ...summaryParts(queueSummary.value).map(part => ({
+                    ...part,
+                    text: t(`progressQueue.count.${part.key}`, { count: part.count }),
+                })),
+            ]);
             // The pill in the top bar has less room: "5 in queue · 1 failed"
             const queuePillParts = computed(() => {
                 const { processing, queued } = queueSummary.value;
                 if (!(processing + queued)) return queueParts.value;
                 return [
+                    ...queueParts.value.filter(part => part.key === 'meetings' || part.key === 'requests'),
                     { key: 'inQueue', count: processing + queued, tone: 'plain', text: t('progressQueue.count.inQueue', { count: processing + queued }) },
                     ...queueParts.value.filter(part => part.key === 'failed'),
                 ];
@@ -3870,7 +4266,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Cancel/remove an item from the queue
             const removeProgressItem = async (item) => {
-                if (item.jobId && ['failed', 'completed'].includes(item.status)) {
+                // The meeting of a finished recording leaves the queue with its row
+                if (item.recordingId && ['failed', 'completed'].includes(item.status)) {
+                    dismissMeetingCardsWhere(bot => bot.recording_id === item.recordingId);
+                }
+                if (item.source === 'meeting') {
+                    dismissMeetingCardsWhere(bot => bot.id === item.meetingBotId);
+                } else if (item.jobId && ['failed', 'completed'].includes(item.status)) {
                     // Delete backend job
                     await deleteJob(item.jobId);
                 } else if (item.clientId && !item.jobId) {
@@ -3903,7 +4305,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // The queue has rows
             const showProcessingPopup = computed(() => {
-                return unifiedProgressItems.value.length > 0;
+                return unifiedProgressItems.value.length > 0 || liveMeetingCards.value.length > 0
+                    || meetingQuestions.value.length > 0;
             });
 
             // Where the queue is on the page (the indicator cannot be closed;
@@ -3921,9 +4324,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             const queuePlace = computed(() => (isPhoneLayout.value ? 'phone' : (isSidebarCollapsed.value ? 'float' : 'dock')));
             const queuePanelOpen = computed(() => (isPhoneLayout.value
                 ? phoneSheet.value === 'queue' : !progressPopupMinimized.value));
-            // An open panel stays when its last row is cleared (the empty state)
-            const queuePopupShown = computed(() => showProcessingPopup.value || (!isPhoneLayout.value && queuePanelOpen.value));
+            // The queue is on the page only while it has rows. When the last
+            // row is cleared, the open panel is removed with it; the open or
+            // minimized choice is kept for the next row.
+            const queuePopupShown = computed(() => showProcessingPopup.value);
             const queueStatusBar = computed(() => uiTheme.value === 'desk' && !isMobileScreen.value);
+            // The panel over the page while the list is collapsed
+            const queueFloatShown = computed(() => queuePlace.value === 'float' && queuePopupShown.value && queuePanelOpen.value);
             const queueIndicatorLabel = computed(() => `${t('progressQueue.title')}: ${queueParts.value.map(part => part.text).join(', ')}`);
 
             const toggleQueuePanel = () => {
@@ -3936,6 +4343,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (!progressPopupMinimized.value) fetchJobQueueStatus();
             };
             watch(phoneSheet, (name) => { if (name === 'queue') fetchJobQueueStatus(); });
+            // On a phone the sheet of the queue is closed with its last row
+            watch(showProcessingPopup, (rows) => {
+                if (!rows && isPhoneLayout.value && phoneSheet.value === 'queue') closePhoneSheet();
+            });
 
             const openQueueRecording = async (item) => {
                 if (!item || !item.recordingId) return;
@@ -3997,13 +4408,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             }, { immediate: true });
 
             // One clock for every elapsed time and "finished ... ago" in the
-            // panel. It writes the text into the rows itself, so a second
-            // that passes re-renders nothing, and it runs only while the
-            // panel is open and the tab is in front.
+            // panel and in the transcript at work. It writes the text into
+            // the page itself, so a second that passes re-renders nothing,
+            // and it runs only while one of them is shown and the tab is in
+            // front.
             let queueClock = null;
             const tickQueueClock = () => {
                 const now = Date.now();
-                for (const el of document.querySelectorAll('[data-queue-panel] [data-queue-since]')) {
+                for (const el of document.querySelectorAll('[data-queue-panel] [data-queue-since], [data-transcript-progress] [data-queue-since]')) {
                     const since = Number(el.dataset.queueSince);
                     const text = since > 0 ? formatElapsed((now - since) / 1000) : '';
                     if (el.textContent !== text) el.textContent = text;
@@ -4015,12 +4427,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
             };
             const syncQueueClock = () => {
-                const run = queuePanelOpen.value && queuePopupShown.value && document.visibilityState === 'visible';
+                const shown = (queuePanelOpen.value && queuePopupShown.value) || !!transcriptProgress.value;
+                const run = shown && document.visibilityState === 'visible';
                 if (run) tickQueueClock();
                 if (run && !queueClock) queueClock = setInterval(tickQueueClock, 1000);
                 if (!run && queueClock) { clearInterval(queueClock); queueClock = null; }
             };
-            watch([queuePanelOpen, queuePopupShown, queueGroupList], syncQueueClock, { flush: 'post' });
+            watch([queuePanelOpen, queuePopupShown, queueGroupList, liveMeetingCards, transcriptProgress], syncQueueClock, { flush: 'post' });
             document.addEventListener('visibilitychange', syncQueueClock);
 
             // Speaker computed properties
@@ -4062,14 +4475,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return window.renderMarkdownSafe(customBanner.value);
             });
 
-            // Summary and notes of the open recording. The server's sanitized
-            // HTML is used when present; without it (a summary saved in this
-            // tab, an incognito recording) the markdown is rendered here and
-            // sanitized. The raw text is never used as HTML (#439).
+            // Summary and notes of the open recording. The server's HTML is
+            // used when present and sanitized again here, at the sink, like
+            // every other v-html value (#695); without it (a summary saved in
+            // this tab, an incognito recording) the markdown is rendered here
+            // and sanitized. The raw text is never used as HTML (#439).
             const renderedField = (field) => {
                 const rec = selectedRecording.value;
                 if (!rec) return '';
-                if (rec[field + '_html']) return rec[field + '_html'];
+                const serverHtml = rec[field + '_html'];
+                if (serverHtml) return window.sanitizeHtml(serverHtml);
                 return rec[field] ? window.renderMarkdownSafe(rec[field]) : '';
             };
             const summaryHtml = computed(() => renderedField('summary'));
@@ -4080,6 +4495,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 duplicatesModalData.value = duplicateInfo;
                 showDuplicatesModal.value = true;
             };
+
+            // The kept span and length of one entry of the copies dialog (#761)
+            const duplicateSpanLabel = (copy) => copySpanLabel(copy, { t: safeT, formatTime, formatDuration });
 
             const navigateToDuplicate = (id) => {
                 showDuplicatesModal.value = false;
@@ -4096,9 +4514,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 recordingsComposable.debouncedSearch(newQuery);
             });
 
-            // Auto-apply filters when they change
+            // Auto-apply filters and sync URL when tags change (single deep watcher)
             watch(filterTags, () => {
                 recordingsComposable.applyAdvancedFilters();
+                syncAddressBar();
             }, { deep: true });
 
             watch(filterSpeakers, () => {
@@ -4189,7 +4608,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             };
 
             watch(selectedRecording, syncAddressBar);
-            watch(filterTags, syncAddressBar, { deep: true });
 
             watch(sortBy, (newValue) => {
                 localStorage.setItem('recordingsSortBy', newValue);
@@ -4226,9 +4644,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                     uiComposable.destroyRecordingNotesEditor();
                 }
 
+                // The meeting view saves its notes when the page leaves it
+                if (oldView === 'meeting' && newView !== 'meeting') {
+                    meetingBotComposable.meetingViewClosed();
+                }
+
                 // Clear incognito data when navigating away from detail view
                 // This ensures incognito data doesn't linger when user goes to upload/recording view
-                if (oldView === 'detail' && newView !== 'detail') {
+                // (the meeting view is a look at a bot, so the incognito result stays)
+                if (oldView === 'detail' && newView !== 'detail' && newView !== 'meeting') {
                     if (uploadComposable.hasIncognitoRecording()) {
                         console.log('[Incognito] Clearing data on view change from detail');
                         sessionStorage.removeItem('speakr_incognito_recording');
@@ -4351,6 +4775,37 @@ document.addEventListener('DOMContentLoaded', async () => {
             onMounted(async () => {
                 // Get config from data attributes
                 const appElement = document.getElementById('app');
+                // Show the shell before any startup request. Those requests
+                // have no timeout; waiting to hide the overlay until they
+                // finished left "Loading…" on screen until a manual reload
+                // when one of them never answered. The list has its own
+                // loading state (isLoadingRecordings).
+                const revealApp = () => {
+                    const loader = document.getElementById('loader');
+                    const appEl = document.getElementById('app');
+                    if (loader) {
+                        loader.style.opacity = '0';
+                        setTimeout(() => {
+                            loader.style.display = 'none';
+                        }, 500);
+                    }
+                    if (appEl) {
+                        appEl.style.opacity = '1';
+                        appEl.classList.remove('opacity-0');
+                    }
+                    if (window.AppLoader) {
+                        window.AppLoader.hide();
+                    } else {
+                        // loading.js did not load: the overlay of
+                        // includes/loading_overlay.html is removed here.
+                        window.__appLoaderHidden = true;
+                        if (typeof window.__speakrStartupDone === 'function') window.__speakrStartupDone();
+                        document.documentElement.classList.remove('app-loading');
+                        document.body.classList.remove('app-loading');
+                        document.querySelectorAll('.app-loading-overlay').forEach((el) => el.remove());
+                    }
+                };
+
                 if (appElement) {
                     useAsrEndpoint.value = appElement.dataset.useAsrEndpoint === 'True';
                     connectorSupportsDiarization.value = appElement.dataset.connectorSupportsDiarization === 'True';
@@ -4359,28 +4814,45 @@ document.addEventListener('DOMContentLoaded', async () => {
                     speakerCountMode.value = appElement.dataset.speakerCountMode === 'single' ? 'single' : 'range';
                     connectorSupportsHotwords.value = appElement.dataset.connectorSupportsHotwords === 'True';
                     connectorSupportsInitialPrompt.value = appElement.dataset.connectorSupportsInitialPrompt === 'True';
+                    connectorSupportsLanguage.value = appElement.dataset.connectorSupportsLanguage === 'True';
                     showTimestampsSimpleView.value = appElement.dataset.showTimestampsSimpleView === 'True';
                     editorAutosave.value = appElement.dataset.editorAutosave === 'True';
                     const pos = appElement.dataset.audioPlayerPosition;
                     audioPlayerPosition.value = (pos === 'top') ? 'top' : 'bottom';
+                    filesPosition.value = appElement.dataset.filesPosition === 'above' ? 'above' : 'below';
+                    statsPosition.value = appElement.dataset.statsPosition === 'above' ? 'above' : 'below';
+                    showSpeakerStats.value = appElement.dataset.showSpeakerStats !== 'False';
                     currentUserName.value = appElement.dataset.currentUserName || '';
                     defaultTranslationLanguage.value = appElement.dataset.defaultTranslationLanguage || '';
                     if (!translationTargetLanguage.value) {
                         translationTargetLanguage.value = defaultTranslationLanguage.value;
                     }
                 }
+                // The meeting bot: one request at start, and the list of bots when it is on
+                meetingBotComposable.loadMeetingBotConfig();
 
-                // Load saved transcription initial-prompt templates (#309) for
-                // the upload-modal picker. Non-fatal if it fails.
-                try {
-                    const r = await fetch('/api/initial-prompt-templates');
-                    if (r.ok) initialPromptTemplates.value = await r.json();
-                } catch (e) { /* picker simply stays empty */ }
-
-                // Initialize UI
+                // Theme, sidebar, saved view settings and the phone layout's
+                // measurements before the first paint of the shell, then
+                // drop the full-page overlay. Startup fetches continue
+                // underneath.
                 uiComposable.initializeDarkMode();
                 uiComposable.initializeColorScheme();
                 uiComposable.initializeSidebar();
+                uiComposable.restoreSavedView();
+                window.addEventListener('resize', () => {
+                    windowWidth.value = window.innerWidth;
+                    updateMobileBottomInset();
+                });
+                // Initial measurement once the layout has painted.
+                nextTick(updateMobileBottomInset);
+                revealApp();
+
+                // Load saved transcription initial-prompt templates (#309) in parallel
+                // with startup data so it never blocks Time-to-First-Recording.
+                fetch('/api/initial-prompt-templates')
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((data) => { if (data) initialPromptTemplates.value = data; })
+                    .catch(() => { /* picker simply stays empty */ });
                 // Start the notification badge poll. Cheap and slow; see the
                 // composable for why this is polled rather than pushed.
                 notificationsComposable.startNotificationPolling();
@@ -4415,62 +4887,87 @@ document.addEventListener('DOMContentLoaded', async () => {
                     console.warn('[App] share-target query handling failed:', e);
                 }
 
-                // Unified recording recovery (#287 task #4): ONE decision so
-                // the user never sees two prompts for the same recording.
-                // Preference order:
-                //   1. A durable in-progress SERVER session (survives device
-                //      loss) → themed recovery modal (finish / discard).
-                //   2. Otherwise a local IndexedDB copy → themed modal
-                //      (restore / discard). This is the fallback path used
-                //      when server chunking is off or the server was
-                //      unreachable.
-                // If a remembered server session exists but is no longer
-                // recoverable (already finalized / aborted / expired), we
-                // forget it AND clear the now-redundant local copy so the old
-                // double-prompt + duplicate-restore bug can't recur.
-                try {
-                    const ServerSessions = await import('./modules/db/server-recording-sessions.js');
-                    const remembered = ServerSessions.getRememberedSession();
-                    let serverSession = null;
-                    if (remembered && remembered.session_id) {
-                        try { serverSession = await ServerSessions.getSessionStatus(remembered.session_id); }
-                        catch (_) { serverSession = null; }
-                    }
+                // The configuration, the list and the recovery checks run side
+                // by side. The checks read IndexedDB and may ask the server;
+                // the list does not wait for them.
+                const configLoaded = (async () => {
+                    try {
+                        const response = await fetch('/api/config');
+                        if (response.ok) {
+                            const config = await response.json();
+                            maxFileSizeMB.value = config.max_file_size_mb || 250;
+                            maxAttachmentSizeMB.value = config.max_attachment_size_mb;
+                            maxAttachmentsPerRecording.value = config.max_attachments_per_recording;
+                            allowedAttachmentExtensions.value = config.allowed_attachment_extensions;
+                            chunkingEnabled.value = config.chunking_enabled !== false;
+                            chunkingMode.value = config.chunking_mode || 'size';
+                            chunkingLimit.value = config.chunking_limit || 20;
+                            recordingDisclaimer.value = config.recording_disclaimer || '';
+                            uploadDisclaimer.value = config.upload_disclaimer || '';
+                            customBanner.value = config.custom_banner || '';
+                            canDeleteRecordings.value = config.can_delete_recordings !== false;
+                            enableInternalSharing.value = config.enable_internal_sharing === true;
+                            enableAudioRemovedFilter.value = config.enable_audio_removed_filter === true;
+                            showUsernamesInUI.value = config.show_usernames_in_ui === true;
+                            userSearchScope.value = resolveSearchScope(config.user_search_scope, showUsernamesInUI.value);
+                            enableIncognitoMode.value = config.enable_incognito_mode === true;
+                            // What's new after an update: once per account. Every
+                            // release with notes since the one the account last saw
+                            // is listed, newest first (utils/whats-new.js).
+                            const wn = config.whats_new;
+                            if (wn && wn.enabled && wn.release && wn.seen !== wn.release && window.i18n?.items) {
+                                const available = window.i18n.keys ? window.i18n.keys('whatsNew.releases') : [wn.release];
+                                const releases = releasesToShow(available, wn.release, wn.seen, undefined, wn.features)
+                                    .map((key) => ({ key, version: releaseVersion(key),
+                                                     items: window.i18n.items('whatsNew.releases.' + key) }))
+                                    .filter((release) => release.items.length);
+                                if (releases.length) {
+                                    whatsNew.value = { show: true, releases, items: releases[0].items,
+                                        version: String(wn.version || '').replace(/^v/, '').replace(/-.*$/, '') };
+                                }
+                            }
+                            maxConcurrentUploads.value = config.max_concurrent_uploads || 3;
+                            // Video / audio-only upload config. videoRetention from
+                            // the server controls whether the "Keep audio only"
+                            // toggle is shown; max_audio_only_video_size_mb sets
+                            // the larger limit applied to video uploads in
+                            // audio-only mode.
+                            videoRetentionEnabled.value = config.video_retention === true;
+                            if (typeof config.max_audio_only_video_size_mb === 'number') {
+                                maxAudioOnlyVideoSizeMB.value = config.max_audio_only_video_size_mb;
+                            } else if (config.max_audio_only_video_size_mb) {
+                                maxAudioOnlyVideoSizeMB.value = parseInt(config.max_audio_only_video_size_mb, 10) || 1000;
+                            }
 
-                    if (serverSession && serverSession.status === 'recording' && serverSession.chunk_count > 0) {
-                        // Pull any local metadata (mode/notes) just for display.
-                        let localMeta = null;
-                        try { localMeta = await audioComposable.checkForRecoverableRecording(); } catch (_) { /* ignore */ }
-                        recoverableRecording.value = {
-                            source: 'server',
-                            sessionId: remembered.session_id,
-                            mimeType: remembered.mime_type || (localMeta && localMeta.mimeType) || 'audio/webm',
-                            chunkCount: serverSession.chunk_count,
-                            totalSize: serverSession.bytes_received,
-                            duration: (localMeta && localMeta.duration) || null,
-                            startTime: serverSession.created_at,
-                            mode: (localMeta && localMeta.mode) || null,
-                            notes: (localMeta && localMeta.notes) || null,
-                        };
-                        showRecoveryModal.value = true;
-                        console.log('[App] In-progress server recording detected, offering recovery');
-                    } else if (remembered && remembered.session_id) {
-                        // Remembered session is no longer recoverable → forget
-                        // the pointer and clear the redundant local copy.
-                        ServerSessions.forgetActiveSession();
-                        try { await audioComposable.clearRecordingSession(); } catch (_) { /* ignore */ }
-                    } else {
-                        // No server session involved → legacy local recovery.
-                        const recoverable = await audioComposable.checkForRecoverableRecording();
-                        if (recoverable && recoverable.chunks && recoverable.chunks.length > 0) {
-                            recoverableRecording.value = { source: 'local', ...recoverable };
-                            showRecoveryModal.value = true;
-                            console.log('[App] Found local recoverable recording, showing recovery dialog');
+                            // Per-upload transcription model dropdown options
+                            // (issue #266). Only set when admin configured at least
+                            // one model in TRANSCRIPTION_MODELS_AVAILABLE.
+                            transcriptionModelOptions.value = Array.isArray(config.transcription_model_options)
+                                ? config.transcription_model_options
+                                : [];
+
+                            // Set user's default transcription language for upload and reprocess forms
+                            if (config.user_transcription_language) {
+                                userTranscriptionLanguage.value = config.user_transcription_language;
+                                uploadLanguage.value = config.user_transcription_language;
+                            }
+
+                            // Capture the user's personal summary prompt and the
+                            // site-wide admin default so the upload form can scan
+                            // them for `{{variable}}` placeholders when no tag /
+                            // folder prompt is active.
+                            userSummaryPrompt.value = config.user_summary_prompt || '';
+                            adminDefaultSummaryPrompt.value = config.admin_default_summary_prompt || '';
+
+                            // Set default incognito mode state if feature enabled and default is true
+                            if (config.enable_incognito_mode && config.incognito_mode_default) {
+                                incognitoMode.value = true;
+                            }
                         }
+                    } catch (error) {
+                        console.error('Failed to load config:', error);
                     }
-                } catch (error) {
-                    console.warn('[App] Recording recovery check failed:', error);
-                }
+                })();
 
                 // Detect the ?upload=1 deep-link (inquire mode's "+ New
                 // Recording") BEFORE loading recordings. loadRecordings
@@ -4556,60 +5053,177 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // the user never sees the unfiltered list flash past.
                 const deepLinkLabelName = parseLabelPath(window.location.pathname);
 
-                let labelDeepLinkResolved = false;
-                if (deepLinkLabelName) {
+                // The app is on screen during startup, so the last viewed
+                // recording that loadRecordings opens would show before the
+                // linked one. The flag skips that selection.
+                if (deepLinkRecordingId && !wantUploadDeepLink) {
                     labelDeepLinkPending.value = true;
-                    await recordingsComposable.loadTags();
-                    labelDeepLinkResolved = recordingsComposable.filterByLabelName(deepLinkLabelName);
-                    if (labelDeepLinkResolved) {
-                        // Applying the filter also wakes the filterTags ->
-                        // searchQuery watchers, which queue a debounced
-                        // re-search. Let them run, then drop the timer: the
-                        // load below already carries the filter, so a second
-                        // identical fetch 300ms later is pure waste.
-                        await nextTick();
-                        clearTimeout(searchDebounceTimer.value);
-                    } else {
-                        labelDeepLinkPending.value = false;
-                    }
                 }
 
+                let labelDeepLinkResolved = false;
+                const loadFirstList = async () => {
+                    if (deepLinkLabelName) {
+                        labelDeepLinkPending.value = true;
+                        await recordingsComposable.loadTags();
+                        labelDeepLinkResolved = recordingsComposable.filterByLabelName(deepLinkLabelName);
+                        if (labelDeepLinkResolved) {
+                            // Applying the filter also wakes the filterTags ->
+                            // searchQuery watchers, which queue a debounced
+                            // re-search. Let them run, then drop the timer: the
+                            // load below already carries the filter, so a second
+                            // identical fetch 300ms later is pure waste.
+                            await nextTick();
+                            clearTimeout(searchDebounceTimer.value);
+                        } else {
+                            labelDeepLinkPending.value = false;
+                        }
+                    }
+                    await recordingsComposable.loadRecordings(1, false, searchQuery.value);
+                };
+
                 // Load initial data
-                await Promise.all([
-                    recordingsComposable.loadRecordings(1, false, searchQuery.value),
+                const dataLoaded = Promise.all([
+                    loadFirstList(),
                     ...(deepLinkLabelName ? [] : [recordingsComposable.loadTags()]),
                     recordingsComposable.loadFolders(),
                     recordingsComposable.loadSpeakers(),
                     loadTokenBudget()
-                ]);
-
-                // The viewer has no label by that name (wrong case is fine,
-                // a typo or someone else's private tag is not). Say so rather
-                // than let an unfiltered list masquerade as the label's
-                // contents, and drop the dead path from the address bar.
-                if (deepLinkLabelName && !labelDeepLinkResolved) {
-                    showToast(t('tags.noLabelNamed', { name: deepLinkLabelName }), 'fa-tag', 4000, 'error');
-                    syncAddressBar();
-                }
-
-                // Now open the upload modal. The pending flag (set above)
-                // prevents the auto-selected recording's selectRecording() from
-                // closing it once its fetch resolves.
-                if (openDialogDeepLink === 'shares') {
-                    sharingComposable.openSharesList();
-                } else if (openDialogDeepLink === 'appearance') {
-                    uiComposable.openColorSchemeModal();
-                }
-                if (wantUploadDeepLink) {
-                    await nextTick();
-                    uiComposable.switchToUploadView();
-                } else if (deepLinkRecordingId) {
-                    // Honour the /recordings/<id> deep link now that data is loaded.
-                    await recordingsComposable.selectRecordingById(deepLinkRecordingId);
-                    if (deepLinkSeekSeconds !== null) {
-                        applyDeepLinkSeek(deepLinkSeekSeconds);
+                ]).then(async () => {
+                    // The viewer has no label by that name (wrong case is fine,
+                    // a typo or someone else's private tag is not). Say so rather
+                    // than let an unfiltered list masquerade as the label's
+                    // contents, and drop the dead path from the address bar.
+                    if (deepLinkLabelName && !labelDeepLinkResolved) {
+                        showToast(t('tags.noLabelNamed', { name: deepLinkLabelName }), 'fa-tag', 4000, 'error');
+                        syncAddressBar();
                     }
+
+                    // Now open the upload modal. The pending flag (set above)
+                    // prevents the auto-selected recording's selectRecording() from
+                    // closing it once its fetch resolves.
+                    if (openDialogDeepLink === 'shares') {
+                        sharingComposable.openSharesList();
+                    } else if (openDialogDeepLink === 'appearance') {
+                        uiComposable.openColorSchemeModal();
+                    }
+                    if (wantUploadDeepLink) {
+                        await nextTick();
+                        uiComposable.switchToUploadView();
+                    } else if (deepLinkRecordingId) {
+                        // Honour the /recordings/<id> deep link now that data is loaded.
+                        await recordingsComposable.selectRecordingById(deepLinkRecordingId);
+                        if (deepLinkSeekSeconds !== null) {
+                            applyDeepLinkSeek(deepLinkSeekSeconds);
+                        }
+                    }
+                });
+
+                // Unified recording recovery (#287 task #4): ONE decision so
+                // the user never sees two prompts for the same recording.
+                // Preference order:
+                //   1. A durable in-progress SERVER session (survives device
+                //      loss) → themed recovery modal (finish / discard).
+                //   2. Otherwise a local IndexedDB copy → themed modal
+                //      (restore / discard). This is the fallback path used
+                //      when server chunking is off or the server was
+                //      unreachable.
+                // If a remembered server session exists but is no longer
+                // recoverable (already finalized / aborted / expired), we
+                // forget it AND clear the now-redundant local copy so the old
+                // double-prompt + duplicate-restore bug can't recur.
+                // Copies of another account that signed in on this browser
+                // before (a session that ended without a sign-out) are
+                // deleted first, with a notice: they are neither offered
+                // nor uploaded to this account (#650).
+                try { await uploadComposable.removeOtherAccountsCopies(); }
+                catch (error) { console.warn('[App] Copies of other accounts not checked:', error); }
+                // Browser recording is disabled by configuration
+                // (DISABLE_BROWSER_RECORDING): no new recording can start.
+                // An unfinished recording made before the setting was
+                // turned on is still offered below, so that the user can
+                // save it or discard it; only resuming it is not offered.
+                // The offline recorder page (served from the service
+                // worker's cache when the network is down) has no access to
+                // this page's DOM, so the flag is mirrored into localStorage
+                // for it (static/js/offline-recorder.js) and removed again
+                // when the setting is off. The offline recorder's context is
+                // removed too: without it the offline recorder records
+                // nothing. Recordings it saved before stay in the browser
+                // and are uploaded as before.
+                if (_micDisabled) {
+                    try { localStorage.setItem('speakr.microphoneDisabled', 'true'); } catch (_) { /* ignore */ }
+                    try {
+                        const { OFFLINE_CONTEXT_KEY } = await import('./modules/utils/pending-uploads.js');
+                        localStorage.removeItem(OFFLINE_CONTEXT_KEY);
+                    } catch (_) { /* ignore */ }
+                } else {
+                    try { localStorage.removeItem('speakr.microphoneDisabled'); } catch (_) { /* ignore */ }
                 }
+                try {
+                    const ServerSessions = await import('./modules/db/server-recording-sessions.js');
+                    const remembered = ServerSessions.getRememberedSession();
+                    let serverSession = null;
+                    let statusUnknown = false;
+                    let localMeta = null;
+                    if (remembered && remembered.session_id) {
+                        try { serverSession = await ServerSessions.getSessionStatus(remembered.session_id); }
+                        catch (_) { statusUnknown = true; }
+                        // The copy in this browser: mode and notes for display,
+                        // and the parts that did not reach the server.
+                        try { localMeta = await audioComposable.checkForRecoverableRecording(); } catch (_) { /* ignore */ }
+                    }
+                    const partsWait = !!(localMeta && localMeta.serverSessionId && localMeta.serverSessionId === (remembered && remembered.session_id));
+
+                    // A copy whose recording waits in this browser as a failed
+                    // upload is not offered: the upload of that record (below,
+                    // resurfaceFailedUploads) is the one copy that goes up, and
+                    // its success removes the others (#650).
+                    const serverCovered = !!(serverSession && remembered && await uploadComposable.pendingUploadCovers({ sessionId: remembered.session_id }));
+                    if (serverCovered) {
+                        console.log('[App] The remembered server session waits as a failed upload; not offered for recovery');
+                    } else if (serverSession && serverSession.status === 'recording' && (serverSession.chunk_count > 0 || partsWait)) {
+                        recoverableRecording.value = {
+                            source: 'server',
+                            sessionId: remembered.session_id,
+                            mimeType: remembered.mime_type || (localMeta && localMeta.mimeType) || 'audio/webm',
+                            chunkCount: serverSession.chunk_count,
+                            totalSize: serverSession.bytes_received,
+                            duration: (localMeta && localMeta.duration) || null,
+                            startTime: serverSession.created_at,
+                            mode: (localMeta && localMeta.mode) || null,
+                            notes: (localMeta && localMeta.notes) || null,
+                        };
+                        showRecoveryModal.value = true;
+                        console.log('[App] In-progress server recording detected, offering recovery');
+                    } else if (statusUnknown) {
+                        // The server did not say: nothing is deleted, and the
+                        // recording is offered at the next load.
+                        console.warn('[App] The state of the remembered server session is unknown; asked again at the next load');
+                    } else if (remembered && remembered.session_id) {
+                        // Remembered session is no longer recoverable → forget
+                        // the pointer and clear the redundant local copy.
+                        ServerSessions.forgetActiveSession();
+                        try { await audioComposable.clearRecordingSession(); } catch (_) { /* ignore */ }
+                    } else {
+                        // No server session involved → legacy local recovery.
+                        const recoverable = await audioComposable.checkForRecoverableRecording();
+                        if (recoverable && recoverable.chunks && recoverable.chunks.length > 0
+                            && await uploadComposable.pendingUploadCovers({ startTime: recoverable.startTime })) {
+                            // The whole recording waits as a failed upload: the
+                            // chunks saved while it was recorded are redundant.
+                            console.log('[App] The local recording waits as a failed upload; its recovery copy is removed');
+                            try { await audioComposable.clearRecordingSession(); } catch (_) { /* ignore */ }
+                        } else if (recoverable && recoverable.chunks && recoverable.chunks.length > 0) {
+                            recoverableRecording.value = { source: 'local', ...recoverable };
+                            showRecoveryModal.value = true;
+                            console.log('[App] Found local recoverable recording, showing recovery dialog');
+                        }
+                    }
+                } catch (error) {
+                    console.warn('[App] Recording recovery check failed:', error);
+                }
+
+                await dataLoaded;
 
                 // Auto-retry any uploads that previously failed and were saved to
                 // IndexedDB (#313): once on load, and again whenever the browser
@@ -4618,88 +5232,36 @@ document.addEventListener('DOMContentLoaded', async () => {
                 uploadComposable.resurfaceFailedUploads();
                 window.addEventListener('online', () => uploadComposable.resurfaceFailedUploads());
 
-                // Load config
-                try {
-                    const response = await fetch('/api/config');
-                    if (response.ok) {
-                        const config = await response.json();
-                        maxFileSizeMB.value = config.max_file_size_mb || 250;
-                        chunkingEnabled.value = config.chunking_enabled !== false;
-                        chunkingMode.value = config.chunking_mode || 'size';
-                        chunkingLimit.value = config.chunking_limit || 20;
-                        recordingDisclaimer.value = config.recording_disclaimer || '';
-                        uploadDisclaimer.value = config.upload_disclaimer || '';
-                        customBanner.value = config.custom_banner || '';
-                        canDeleteRecordings.value = config.can_delete_recordings !== false;
-                        enableInternalSharing.value = config.enable_internal_sharing === true;
-                        enableAudioRemovedFilter.value = config.enable_audio_removed_filter === true;
-                        showUsernamesInUI.value = config.show_usernames_in_ui === true;
-                        userSearchScope.value = resolveSearchScope(config.user_search_scope, showUsernamesInUI.value);
-                        enableIncognitoMode.value = config.enable_incognito_mode === true;
-                        foldersEnabled.value = config.enable_folders === true;
-                        // What's new after an update: once per account. Every
-                        // release with notes since the one the account last saw
-                        // is listed, newest first (utils/whats-new.js).
-                        const wn = config.whats_new;
-                        if (wn && wn.enabled && wn.release && wn.seen !== wn.release && window.i18n?.items) {
-                            const available = window.i18n.keys ? window.i18n.keys('whatsNew.releases') : [wn.release];
-                            const releases = releasesToShow(available, wn.release, wn.seen)
-                                .map((key) => ({ key, version: releaseVersion(key),
-                                                 items: window.i18n.items('whatsNew.releases.' + key) }))
-                                .filter((release) => release.items.length);
-                            if (releases.length) {
-                                whatsNew.value = { show: true, releases, items: releases[0].items,
-                                    version: String(wn.version || '').replace(/^v/, '').replace(/-.*$/, '') };
-                            }
-                        }
-                        maxConcurrentUploads.value = config.max_concurrent_uploads || 3;
-                        // Video / audio-only upload config. videoRetention from
-                        // the server controls whether the "Keep audio only"
-                        // toggle is shown; max_audio_only_video_size_mb sets
-                        // the larger limit applied to video uploads in
-                        // audio-only mode.
-                        videoRetentionEnabled.value = config.video_retention === true;
-                        if (typeof config.max_audio_only_video_size_mb === 'number') {
-                            maxAudioOnlyVideoSizeMB.value = config.max_audio_only_video_size_mb;
-                        } else if (config.max_audio_only_video_size_mb) {
-                            maxAudioOnlyVideoSizeMB.value = parseInt(config.max_audio_only_video_size_mb, 10) || 1000;
-                        }
+                await configLoaded;
 
-                        // Per-upload transcription model dropdown options
-                        // (issue #266). Only set when admin configured at least
-                        // one model in TRANSCRIPTION_MODELS_AVAILABLE.
-                        transcriptionModelOptions.value = Array.isArray(config.transcription_model_options)
-                            ? config.transcription_model_options
-                            : [];
-
-                        // Set user's default transcription language for upload and reprocess forms
-                        if (config.user_transcription_language) {
-                            userTranscriptionLanguage.value = config.user_transcription_language;
-                            uploadLanguage.value = config.user_transcription_language;
-                        }
-
-                        // Capture the user's personal summary prompt and the
-                        // site-wide admin default so the upload form can scan
-                        // them for `{{variable}}` placeholders when no tag /
-                        // folder prompt is active.
-                        userSummaryPrompt.value = config.user_summary_prompt || '';
-                        adminDefaultSummaryPrompt.value = config.admin_default_summary_prompt || '';
-
-                        // Restore saved folder selection from localStorage
-                        if (foldersEnabled.value) {
-                            const savedFolder = localStorage.getItem('selectedFolder');
-                            if (savedFolder) {
-                                filterFolder.value = savedFolder;
-                            }
-                        }
-
-                        // Set default incognito mode state if feature enabled and default is true
-                        if (config.enable_incognito_mode && config.incognito_mode_default) {
-                            incognitoMode.value = true;
-                        }
+                // The account and language for the offline recorder page,
+                // and its files in the service worker's cache (#650).
+                // Skipped when browser recording is disabled
+                // (DISABLE_BROWSER_RECORDING): the offline recorder must
+                // never record either, so its context is not written (a
+                // stale one is removed in the startup cleanup above) and
+                // the PREPARE_OFFLINE_RECORDER message is not sent, which
+                // leaves the service worker serving the plain offline stub.
+                if (!_micDisabled) {
+                    try {
+                        const { rememberForOfflineRecorder } = await import('./modules/db/offline-recorder-context.js');
+                        const appEl = document.getElementById('app');
+                        const data = (appEl && appEl.dataset) || {};
+                        const MB = 1024 * 1024;
+                        rememberForOfflineRecorder({
+                            userId: data.currentUserId || '',
+                            locale: (window.i18n && window.i18n.currentLocale) || 'en',
+                            incognitoDefault: !!(enableIncognitoMode.value && incognitoMode.value),
+                            // REMEMBER_COOKIE_DAYS: the note lasts as long as a remembered sign-in.
+                            days: parseFloat(data.rememberCookieDays) || 30,
+                            // The limits of the in-app recorder and of the server's upload.
+                            maxSeconds: (parseFloat(data.recordingMaxHours) || 8) * 3600,
+                            maxRecorderBytes: (maxRecordingMB.value || 0) * MB,
+                            maxUploadBytes: (maxFileSizeMB.value || 0) * MB,
+                        });
+                    } catch (error) {
+                        console.warn('[App] Offline recorder not prepared:', error);
                     }
-                } catch (error) {
-                    console.error('Failed to load config:', error);
                 }
 
                 // Initialize UI settings from localStorage
@@ -4711,38 +5273,12 @@ document.addEventListener('DOMContentLoaded', async () => {
                     uploadComposable.loadIncognitoRecording();
                 }
 
-                // Initialize audio capabilities
-                await audioComposable.initializeAudio();
+                // Initialize audio capabilities. Skipped when browser
+                // recording is disabled: there is nothing to initialize.
+                if (!_micDisabled) await audioComposable.initializeAudio();
 
                 // Initialize PWA features
                 pwaComposable.initPWA();
-
-                // Show app - hide loader and show main content
-                const loader = document.getElementById('loader');
-                const appEl = document.getElementById('app');
-                if (loader) {
-                    loader.style.opacity = '0';
-                    setTimeout(() => {
-                        loader.style.display = 'none';
-                    }, 500);
-                }
-                if (appEl) {
-                    appEl.style.opacity = '1';
-                    appEl.classList.remove('opacity-0');
-                }
-
-                // Also hide AppLoader overlay if it exists
-                if (window.AppLoader) {
-                    window.AppLoader.hide();
-                }
-
-                // Window resize handler
-                window.addEventListener('resize', () => {
-                    windowWidth.value = window.innerWidth;
-                    updateMobileBottomInset();
-                });
-                // Initial measurement once the layout has painted.
-                nextTick(updateMobileBottomInset);
 
                 // Visibility change handler for wake lock
                 document.addEventListener('visibilitychange', audioComposable.handleVisibilityChange);
@@ -4837,6 +5373,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (!rec || !rec.sessionId) return;
                 try {
                     const ServerSessions = await import('./modules/db/server-recording-sessions.js');
+                    await ServerSessions.sendWaitingParts(rec.sessionId, await audioComposable.checkForRecoverableRecording(), rec.chunkCount);
                     await ServerSessions.finalizeSession(rec.sessionId, {});
                     try { await audioComposable.clearRecordingSession(); } catch (_) { /* ignore */ }
                     showToast(safeT('messages.recordingRecovered') || safeT('toasts.recordingFinalized') || 'Recording uploaded', 'success');
@@ -4872,6 +5409,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                         if (typeof status.chunk_count === 'number') chunkCount = status.chunk_count;
                         if (typeof status.bytes_received === 'number') priorBytes = status.bytes_received;
                     } catch (_) { /* fall back to the modal's count */ }
+                    // Before the new segment replaces the copy in this browser.
+                    const sent = await ServerSessions.sendWaitingParts(rec.sessionId, await audioComposable.checkForRecoverableRecording(), chunkCount);
+                    chunkCount = sent.chunkCount;
+                    priorBytes += sent.bytes;
                     const mode = rec.mode || 'microphone';
                     const priorSeconds = rec.duration || (chunkCount * 5);
                     await audioComposable.startRecording(mode, {
@@ -4928,7 +5469,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const shortcutsComposable = useAppShortcuts({
                 t, currentView, selectedRecording, recordings, visibleRecordingIds, selectedTab, isSidebarCollapsed,
                 showAdvancedFilters, selectionMode, chatPanelState,
-                queuePopupShown, queuePanelOpen, videoFullscreen, hasRecordingStats, processedTranscription,
+                queuePopupShown, queuePanelOpen, videoFullscreen, showRecordingStats, setStatsExpanded, processedTranscription,
                 viewingTranslation, editingSummary, editingNotes, playbackRate, playbackSpeeds, canDeleteRecordings,
                 transcriptFind: transcriptViewComposable.transcriptFind,
                 menus: [isUserMenuOpen, showHeaderFolderMenu, showHeaderReprocessMenu, showHeaderMoreMenu, showSortOptions,
@@ -5020,12 +5561,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                 removeProgressItem,
                 retryProgressItem,
                 queueGroupList,
+                transcriptProgress,
                 queueSummary,
                 queueParts,
                 queuePillParts,
                 queueSummaryText,
                 queuePlace,
                 queuePanelOpen,
+                queueFloatShown,
                 queueStatusBar,
                 queueIndicatorLabel,
                 toggleQueuePanel,
@@ -5041,6 +5584,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 duplicatesModalData,
                 openDuplicatesModal,
                 navigateToDuplicate,
+                duplicateSpanLabel,
                 regenEdited, regenSourceLabel, regenSaveLabel, regenStartFromGroups, regenOptionLabel,
                 regenVariablesSetCount, regenCanRun, REGEN_MAX_PROMPT_LENGTH,
                 recordingDisclaimerHtml,
@@ -5057,8 +5601,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 uiLocale: () => window.i18n?.getIntlLocale?.(),
                 // Markup for translated help text shown with v-html (the
                 // system-audio guide): a command or path, an external link.
-                helpCode: (text) => `<code style="background: var(--bg-tertiary); padding: 0 4px; border-radius: 3px;">${escapeHelpHtml(text)}</code>`,
-                helpLink: (href, label) => `<a href="${escapeHelpHtml(href)}" target="_blank" rel="noopener" style="color: var(--text-accent); text-decoration: underline;">${escapeHelpHtml(label)}</a>`,
+                helpCode: (text) => String(safeHtml`<code style="background: var(--bg-tertiary); padding: 0 4px; border-radius: 3px;">${text}</code>`),
+                helpLink: (href, label) => String(safeHtml`<a href="${href}" target="_blank" rel="noopener" style="color: var(--text-accent); text-decoration: underline;">${label}</a>`),
                 parseServerInstant,
                 formatDisplayDate,
                 formatShortDate,
@@ -5121,6 +5665,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ...uiComposable,
                 ...notificationsComposable,
                 ...modalsComposable,
+                ...attachmentsComposable,
                 ...sharingComposable,
                 ...reprocessComposable,
                 ...transcriptionComposable,
@@ -5129,17 +5674,26 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ...speakersComposable,
                 ...speakerModalComposable,
                 ...chatComposable,
+                ...recordingOptions,
                 ...tagsComposable,
                 ...foldersComposable,
                 ...pwaComposable,
                 ...bulkSelectionComposable,
                 ...bulkOperationsComposable,
                 ...phoneLayoutComposable,
+                ...meetingBotComposable,
+                ...recordingRulesComposable,
+                ...listFiltersComposable,
                 ...shortcutsComposable,
 
                 // Inline tag/folder creation (upload dialog)
                 createTagFromUploadSearch,
                 createFolderFromUpload,
+                uploadDialogTab, newRecordingTab, recordSource, showUploadTagMenu,
+                microphoneDisabled: _micDisabled,
+                dateRangeActive, dateRangeInvalid,
+                pickFirstUploadTag, onUploadFolderChange,
+                uploadTagMenuStyle, openUploadTagMenu, closeUploadTagMenu, pickUploadTag,
 
                 // Translation
                 generateTranslation,
@@ -5168,10 +5722,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         return window.i18n.tc(key, count, params);
     });
 
-    // The transcript pane of the segment editor (templates/components/asr-editor-pane.html).
-    app.component('asr-editor-pane', createAsrEditorPane());
-    // Its timeline (templates/components/asr-editor-timeline.html).
-    app.component('asr-editor-timeline', createAsrEditorTimeline());
+    // The transcript pane of the segment editor (templates/components/asr-editor-pane.html)
+    // and its timeline (templates/components/asr-editor-timeline.html). Their
+    // modules load when the editor first opens, as a chunk of their own in
+    // the bundle (#725, #727). A failed load is tried once more.
+    const onFirstUse = (loader) => Vue.defineAsyncComponent({
+        loader,
+        onError: (error, retry, fail, attempts) => (attempts <= 1 ? retry() : fail()),
+    });
+    app.component('asr-editor-pane', onFirstUse(
+        () => import('./modules/asr-editor/pane.js').then((m) => m.createAsrEditorPane())));
+    app.component('asr-editor-timeline', onFirstUse(
+        () => import('./modules/asr-editor/timeline.js').then((m) => m.createAsrEditorTimeline())));
 
     app.mount('#app');
 });

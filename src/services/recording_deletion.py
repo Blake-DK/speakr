@@ -12,6 +12,40 @@ from flask import current_app
 from src.database import db
 from src.utils.log_filters import loggable_error, loggable_locator
 
+# Who may delete a recording is decided by src/services/recording_access.py
+# (DELETE); this name stays importable from here.
+from src.services.recording_access import may_delete_recordings  # noqa: E402,F401
+
+
+
+def users_can_delete():
+    """The users_can_delete setting: System Settings, else USERS_CAN_DELETE.
+
+    The one place it is read. Outside an app context (the startup log) the
+    environment decides.
+    """
+    from src.utils import system_settings
+    return bool(system_settings.get('users_can_delete'))
+
+
+# Most recordings one bulk or batch delete may name
+MAX_BATCH_DELETE = 100
+
+
+def delete_attachment_files(recording, storage=None, strict=False):
+    """Only on full deletion. Rows cascade even when attachments are disabled."""
+    for attachment in recording.attachments:
+        if storage is None:
+            from src.services.storage import get_storage_service
+            storage = get_storage_service()
+        try:
+            storage.delete(attachment.locator, missing_ok=True)
+        except Exception as exc:
+            if strict:
+                raise
+            current_app.logger.error("Could not delete attachment %s of recording %s: %s",
+                                     attachment.id, recording.id, loggable_error(exc, attachment.locator))
+
 
 def delete_recording_completely(recording, storage=None, strict_media=False, reason='deleted',
                                 audit_reason=None):
@@ -43,6 +77,7 @@ def delete_recording_completely(recording, storage=None, strict_media=False, rea
     title = recording.title
     user_id = recording.user_id
 
+    delete_attachment_files(recording, storage, strict=strict_media)
     if recording.audio_path:
         try:
             storage.delete(recording.audio_path, missing_ok=True)
@@ -60,6 +95,11 @@ def delete_recording_completely(recording, storage=None, strict_media=False, rea
     # did; they only lose the reference (SQLite does not apply SET NULL).
     from src.models import SpeakerVoiceSample
     SpeakerVoiceSample.query.filter_by(recording_id=recording_id).update({'recording_id': None})
+
+    # The same for the bot that recorded the meeting and its requests
+    from src.models import MeetingBot, MeetingBotRequest
+    for model in (MeetingBot, MeetingBotRequest):
+        model.query.filter_by(recording_id=recording_id).update({'recording_id': None})
 
     forget_recording_sessions(recording_id)
 

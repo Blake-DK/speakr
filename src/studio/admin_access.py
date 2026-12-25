@@ -1,7 +1,7 @@
 """Administrators open every project's recordings: STUDIO_ADMINS_SEE_RECORDINGS.
 
 Speakr opens a recording to its owner and to the people it is shared with
-(``has_recording_access`` in src/app.py); being a site admin gives nothing.
+(``src/services/recording_access.py``); being a site admin gives nothing.
 With this setting on, the studio gives every site admin a read-only share of
 every recording in a project's folder, in the way Speakr's own group folders
 share:
@@ -60,6 +60,7 @@ from sqlalchemy import event, inspect
 from sqlalchemy.exc import IntegrityError
 
 from src.database import db
+from src.services import recording_access
 from src.studio import access
 
 logger = logging.getLogger(__name__)
@@ -151,7 +152,7 @@ def _take_back(project, folder, grant):
     People list: their recordings leave the folder, and the shares the folder
     gave them, and gave of their recordings, end.
     """
-    from src.models import GroupMembership, Recording
+    from src.models import GroupMembership
     from src.services.auto_shares import drop_stale_auto_shares
     from src.studio import sharing
     user_id, group_id = grant.user_id, grant.group_id
@@ -165,7 +166,7 @@ def _take_back(project, folder, grant):
     sharing._audit('group.member.removed', group_id=group_id, target_user_id=user_id)
     moved = []
     if folder is not None and folder.group_id == group_id:
-        moved = sharing._move_out(folder, Recording.user_id == user_id)
+        moved = sharing._move_out(folder, recording_access.owned_condition(user_id))
     drop_stale_auto_shares(user_ids=[user_id])
     if moved:
         drop_stale_auto_shares(recording_ids=moved)

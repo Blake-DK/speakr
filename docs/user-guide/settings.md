@@ -28,32 +28,41 @@ Control how your recordings are automatically processed:
 
 #### Auto-Summarization
 
-The **Auto-Summarization** toggle controls whether summaries are automatically generated after transcription completes. When enabled (the default), every recording receives an AI-generated summary using your custom prompt or the system default. Disable this if you prefer to manually trigger summarization or if you only need transcripts.
+The **Auto-summarize** toggle sits in the header of the **Prompts** tab (Prompt options), next to your custom summary prompt. It controls whether summaries are automatically generated after transcription completes. When enabled (the default), every recording receives an AI-generated summary using your custom prompt or the system default. Disable this if you prefer to manually trigger summarization or if you only need transcripts.
 
 #### Auto Speaker Labeling
 
-When you have speaker voice profiles with embeddings (from WhisperX ASR), the **Auto Speaker Labeling** feature can automatically identify and label speakers in new recordings.
+The **Auto-label** toggle sits in the header of the **Speakers** tab. It can automatically identify and label speakers in new recordings in two ways:
 
-- **Enable/Disable** - Toggle automatic speaker identification
-- **Confidence Threshold** - Choose how strict the matching should be:
+- **Voice matching** - when a backend returns speaker voice embeddings (such as WhisperX), the new recording's embeddings are compared against your saved speaker profiles. When a match exceeds your confidence threshold, the speaker is automatically labeled with the known name:
   - **Low** - More matches, but may have false positives
   - **Medium** - Balanced accuracy (recommended)
   - **High** - Fewer matches, but higher confidence
-
-Auto speaker labeling works by comparing voice embeddings from the new recording against your saved speaker profiles. When a match exceeds your confidence threshold, the speaker is automatically labeled with the known name.
+- **Contextual labeling** - when the transcription service returns no embeddings, speakers are matched from the conversation itself (who is addressed by name, who answers whom). There is no similarity score, so no threshold applies; expect mistakes when nobody is named in the conversation. A speaker matched by voice keeps that name, and the rest are labeled from the context.
 
 !!! tip "Building Voice Profiles"
-    Auto speaker labeling requires voice profiles with embeddings. These are created when you identify speakers in recordings processed with WhisperX ASR (with `ASR_RETURN_SPEAKER_EMBEDDINGS=true`). The more recordings you identify a speaker in, the better the matching becomes.
+    Voice matching requires voice profiles with embeddings. These are created when you identify speakers in recordings processed with a backend that returns speaker embeddings: WhisperX, or OpenASR from openasr#379 onward with `ASR_RETURN_SPEAKER_EMBEDDINGS=true`. The more recordings you identify a speaker in, the better the matching becomes. Contextual labeling needs no embeddings: it works from the names already used in your conversations.
 
 ### Account Actions
 
-The account actions section provides quick access to essential functions. The prominent "Go to recordings" button takes you directly to your recording library. The "Change password" button opens a secure dialog for updating your credentials. The "Manage speakers" link provides a shortcut to speaker profile management, though this functionality is also accessible via its dedicated tab.
+The Speakr logo in the header is the link back to your recordings. The **Sign-in & security** section of the Account tab holds the **Change password** (or Set password) button and, when SSO is enabled, the link for your provider account.
 
-## Custom Prompts Tab
+The same section has the switch **Sign out of all browsers when I sign out**. While the switch is off, signing out ends the session of the current browser only. While the switch is on, your account is signed out in every other browser as well. The switch is saved as soon as you change it. Apps that are connected with an API token, such as the mobile app, stay signed in.
+
+Your administrator sets whether the switch is on or off until you change it. When the administrator has turned it on for all accounts, the switch is shown on and cannot be changed.
+
+!!! note "Recordings in another browser"
+    When you sign out with this switch on, a recording that is running in another browser continues in its open page, and its audio is kept in that browser. To upload the recording, stop it, select **Upload**, and sign in again in that browser with the same account. If the page was reloaded or closed during the recording, the recording is offered for recovery after you sign in. The last few seconds can then be missing.
+
+    An incognito recording is held in its tab only and is lost when the page is reloaded or closed. Stop and process the recording before you sign out in another browser.
+
+    A recording that waits in another browser for its upload is kept there and is uploaded after you sign in there again with the same account.
+
+## Prompt Options Tab
 
 ![Custom Prompts](../assets/images/screenshots/custom-summary-prompt.png)
 
-The Custom Prompts tab unlocks one of Speakr's most powerful features - the ability to shape how AI interprets and summarizes your recordings.
+The Prompt options tab unlocks one of Speakr's most powerful features - the ability to shape how AI interprets and summarizes your recordings.
 
 ### Your Custom Summary Prompt
 
@@ -65,7 +74,7 @@ Below your custom prompt area, you'll see the default prompt that applies when y
 
 ### Prompt Hierarchy
 
-Understanding prompt precedence helps you use this feature effectively. Tag prompts have the highest priority - when you tag a recording with "Legal" or "Sales," any prompts associated with those tags override everything else. Your personal custom prompt comes next, applying to all recordings without tag-specific prompts. Below that sits the admin default set by your Speakr administrator, with a system fallback ensuring summaries always generate.
+Understanding prompt precedence helps you use this feature effectively. Tag prompts have the highest priority - when you tag a recording with "Legal" or "Sales," any prompts associated with those tags override everything else. Next comes the folder prompt when the recording is in a folder with one and its owner is the viewer; your personal custom prompt comes after that, applying to all recordings without tag or folder prompts. Below that sits the admin default set by your Speakr administrator, with a system fallback ensuring summaries always generate.
 
 ### Prompt Stacking
 
@@ -90,6 +99,53 @@ These defaults apply to all your recordings unless overridden by tag defaults, f
 
 !!! tip "When to use hotwords vs initial prompt"
     Use **hotwords** for specific terms the model tends to misspell - proper nouns, brand names, technical acronyms. Use **initial prompt** for broader context that helps the model understand the domain and make better overall word choices.
+
+### Automatic transcript corrections
+
+A name or term that is transcribed with the same wrong spelling in many recordings can be corrected by a rule. The rules are in **Account → Prompt options → Automatic transcript corrections**, below the transcription hints.
+
+![Three rules in Automatic transcript corrections](../assets/images/screenshots/transcript-corrections.png)
+
+Each rule is a row with two fields. **Transcribed as** has the text as it appears in the transcript, and **Replace with** has the text that takes its place.
+
+1. Select **Add rule**. Enter in the last row also adds a row.
+2. Enter the two texts, for example `Acme Labz` and `Acme Labs`.
+3. Select **Save settings**.
+
+A rule is removed with the **×** button of its row. The change is saved with **Save settings**. The list is empty at first, and an empty list turns the corrections off.
+
+A row with a problem is marked when the row is left, and the settings are not saved until the row is corrected:
+
+- Both fields of a rule are required.
+- A text under **Transcribed as** can be used in one rule only.
+- Each side can have up to 120 characters and cannot contain `=>`.
+- A list can have up to 100 rules and 8,000 characters in total.
+
+#### When the rules are applied
+
+The rules of the recording owner are applied after transcription and before the transcript is saved. The speaker labelling, the title and the summary are made from the corrected text. Hotwords are sent to the transcription service, which may ignore them. The rules are not sent to any service and are applied to the text that comes back.
+
+- The rules are applied to new recordings and to recordings that are transcribed again with **Reprocess**.
+- Existing transcripts, manual edits in the transcript editor and imported text are not changed. A single mistake in one recording is corrected in the transcript editor.
+- Recordings in incognito mode are not corrected.
+- Removing a rule does not change the transcripts that were corrected earlier.
+
+The rule list is part of the account. The corrected text is part of the saved transcript, so it is visible to the people the recording is shared with and is sent to the services used for summaries and translation.
+
+#### How text is matched
+
+- The match is literal and case-sensitive. A rule for `Ann` does not change `ann`.
+- Only whole words are matched. A rule for `Ann` does not change `Anna` or `JoAnn`. An accent or vowel sign written as a separate character is part of its word.
+- Chinese characters, Japanese kana, Korean, Thai, Lao, Myanmar and Khmer text need no space around the match, because words in these scripts are written together. A rule for `李名` changes `请李名发言` to `请李明发言`.
+- Where two rules match at the same position, the longer one is used. Replaced text is not corrected a second time.
+- In a transcript with speakers, a rule matches within one segment. Speaker labels and times are not changed.
+- When the replacements would add more than 100,000 characters to a transcript, the transcript is saved as it was transcribed.
+
+#### The number of corrections on a recording
+
+A recording whose transcript was changed by the rules shows the number of replacements with its other details, for example **3 automatic corrections applied**. In the phone layout the number is in the **Info** sheet under **Automatic corrections**. The line is absent when no rule matched. The number belongs to the last transcription of the recording.
+
+An administrator can turn the feature off for the whole instance with the [`transcript_corrections` setting](../admin-guide/system-settings.md#automatic-transcript-corrections). The section is then not shown, and the saved rules are kept and not applied.
 
 ### What Ambrose can read
 
@@ -140,7 +196,7 @@ A new account starts with the theme and color scheme that your administrator set
 
 Three language settings shape your Speakr experience. The interface language dropdown immediately transforms all menus, buttons, and messages to your chosen language; the transcription language field sets a default ISO 639-1 code that the recognition service uses to optimise accuracy when auto-detect is too slow or ambiguous; and the preferred output language controls the language of titles, summaries, and chat responses regardless of the source audio's language. Leaving the transcription language on **Auto-detect** is the right default for multilingual content.
 
-The interface language also applies to the notices shown after account actions, such as signing in, saving settings or changing a password, and to the email verification and password reset messages. Error messages returned by the API are still in English. Text without a translation for the selected language is shown in English. Dates, times, numbers and file sizes are formatted for the interface language, independent of the browser language: month and weekday names, the decimal separator and the 12- or 24-hour clock all follow the selected language. File sizes in exported Markdown follow it as well.
+The interface language also applies to the notices shown after account actions, such as signing in, saving settings or changing a password, and to the email verification and password reset messages. Error messages returned by the API follow the interface language as well, while their error codes stay the same in every language. Text without a translation for the selected language is shown in English. Dates, times, numbers and file sizes are formatted for the interface language, independent of the browser language: month and weekday names, the decimal separator and the 12- or 24-hour clock all follow the selected language. File sizes in exported Markdown follow it as well.
 
 These settings used to live on the Account Information tab. They moved here so all preferences that affect your day-to-day Speakr experience live in one place.
 
@@ -188,6 +244,12 @@ The checkbox only appears when your administrator has enabled automatic translat
 
 **Audio player position (desktop only).** Choose whether the audio player sits at the **top** of a recording's page, under the title, or at the **bottom**, under the transcript and summary. A new account starts with the position that your administrator set for new accounts, by default the top. An account that never picked a position keeps the player at the bottom. The setting is saved on your account and applies to every recording. On a phone, the player always sits between the content and the bottom navigation.
 
+**Show speaker stats.** The [speaker stats](transcripts.md#recording-stats) of a recording are shown in a fold docked in the Summary tab, and on a phone as a sheet opened from **Actions**. Clear the checkbox to hide the speaker stats on every recording. The setting is on for every account and is saved on the account.
+
+**Position of the speaker stats.** Choose whether the Stats fold is docked at the **Bottom of the Summary tab** (the default) or at the **Top of the Summary tab**. The fold stays at the chosen edge whatever the length of the summary. The setting is saved on the account and applies to every recording on a desktop screen.
+
+**Position of the files.** Choose whether the [files attached to a recording](transcripts.md#files) are docked at the **Bottom of the Notes tab** (the default) or at the **Top of the Notes tab**. The setting is saved on the account and applies to every recording. The choice is shown when the administrator has turned on attachments.
+
 **Recordings list sort.** Choose whether the recordings list opens sorted and grouped by **Date added** (the default) or by **Meeting date**. The setting is saved on your account. It is the starting point for any browser that has not picked a sort yet: choosing a sort from the Sort menu in the list overrides it, and that choice is remembered per browser.
 
 ## Shared Transcripts Tab
@@ -196,9 +258,9 @@ The checkbox only appears when your administrator has enabled automatic translat
 
 The Shared recordings tab, also opened from **Shared recordings** in the user menu, lists everything you have shared and everything shared with you, in three sections:
 
-- **Public links**: each recording with a public link, when you created it, whether it includes the summary and notes, and the link itself.
-- **People and groups**: each recording you have shared with other users, with each person's permissions (view, edit, share). A share made through a group tag or group folder is marked as such. It lasts until the tag or folder is removed from the recording, so it has no revoke button here.
-- **Shared with me**: recordings other users have shared with you, with the owner, your permissions and a link to open each one.
+- **Public links**: each recording with a public link, when you created it, whether it includes the summary, notes and attachments, and the link itself.
+- **People and groups**: each recording you have shared with other users, with each person's permissions (view, edit, share). For your own recordings, shares that other people made are listed as well. A share made through a group tag or group folder is marked as such. It lasts until the tag or folder is removed from the recording, or until you revoke it.
+- **Shared with me**: recordings other users have shared with you, with your permissions and a link to open each one. The owner is named only while usernames are visible; with usernames hidden, no owner name is shown.
 
 The last two sections appear when internal sharing is enabled. In the user menu dialog they are split into two tabs, **Shared by me** and **Shared with me**.
 
@@ -206,7 +268,7 @@ The last two sections appear when internal sharing is enabled. In the user menu 
 
 The Share Summary checkbox determines whether recipients see your AI-generated summary - useful for giving quick overviews without requiring full transcript reading. The Share Notes checkbox controls access to your personal notes, those additional thoughts and context you've added after the recording.
 
-You can modify these settings anytime without generating new links. Toggle summary or notes on or off, and the change applies immediately to anyone accessing that link. This flexibility lets you adjust sharing based on evolving needs or feedback from recipients.
+You can modify these settings anytime without generating new links. Toggle summary or notes on or off, and the change applies immediately to anyone accessing that link. This flexibility lets you adjust sharing based on evolving needs or feedback from recipients. The files toggle, shown when the administrator allows files on public links, is off by default. With the toggle on, anyone with that link can download every file attached to the recording, including files attached later.
 
 ### Revoking Access
 
@@ -214,12 +276,12 @@ To change what a person may do, click **Change permissions**, check or clear **A
 
 For a public link, click the delete button (trash icon) to revoke access immediately. Once deleted, anyone trying to access that link sees an error message. This instant revocation provides security when you've accidentally shared with wrong parties or when access is no longer appropriate. Remember that deletion can't retrieve information already viewed or downloaded by recipients.
 
-## Speakers Management Tab
+## Speakers Tab
 
-![Speakers Management with Voice Profiles](../assets/images/screenshots/speaker-id-voice-profiles.png)
-*Speakers Management with voice profile statistics, confidence scores, and voice sample playback*
+![Speakers with Voice Profiles](../assets/images/screenshots/speaker-id-voice-profiles.png)
+*Speakers with voice profile statistics, confidence scores, and voice sample playback*
 
-The Speakers Management tab provides a comprehensive interface for managing all speakers identified across your recordings, including advanced voice profile capabilities.
+The Speakers tab provides a comprehensive interface for managing all speakers identified across your recordings, including advanced voice profile capabilities.
 
 ### Automatic Speaker Creation
 
@@ -245,7 +307,7 @@ The voice profile data improves speaker suggestion accuracy when identifying spe
 
 ### Interface Layout
 
-The grid layout accommodates multiple speakers per row, making efficient use of screen space while maintaining readability. Each card includes action buttons - an edit icon for updating speaker details and a delete icon for removal. The red trash icon on each card provides individual deletion, while the "Delete all" button at the bottom enables bulk cleanup when needed.
+The grid layout accommodates multiple speakers per row, making efficient use of screen space while maintaining readability. Each card includes action buttons - an edit icon for updating speaker details and a delete icon for removal. The red trash icon on each card provides individual deletion. For bulk cleanup, select speakers with their checkboxes and use the toolbar's **Delete**, **Clear**, or **Merge** buttons; they stay disabled until a selection exists.
 
 ### Library Statistics
 
@@ -319,17 +381,17 @@ Tags can also carry default **hotwords** and an **initial prompt** to improve tr
 
 For example, a "Medical Rounds" tag might include hotwords like `epinephrine, tachycardia, intubation` and an initial prompt like "This is a medical team discussion about patient care in an ICU setting." When you upload a recording with this tag, these hints are automatically applied during transcription.
 
-These values follow a precedence hierarchy: upload form values take highest priority, then tag defaults, then folder defaults, then your personal defaults in [account settings](#custom-prompts-tab). They apply both at initial upload and when reprocessing the transcription, so changes you make to a tag's defaults will affect future reprocesses of recordings carrying that tag.
+These values follow a precedence hierarchy: upload form values take highest priority, then tag defaults, then folder defaults, then your personal defaults in [account settings](#prompt-options-tab). They apply both at initial upload and when reprocessing the transcription, so changes you make to a tag's defaults will affect future reprocesses of recordings carrying that tag.
 
 ### Default Transcription Model
 
-When your administrator has configured a transcription model list (via `TRANSCRIPTION_MODELS_AVAILABLE` or the admin dashboard), tag and folder edit forms gain a **Default transcription model** dropdown. Recordings with that tag will use the chosen model unless the upload form, folder default, or admin default overrides it. The precedence chain mirrors hotwords and initial prompt: per-upload selection beats tag default beats folder default beats admin default.
+When your administrator has marked at least one model in the **Transcription models** section of the admin settings as visible to users, tag and folder edit forms gain a **Default transcription model** dropdown with the same models as the upload form. Recordings with that tag use the chosen model unless the upload form overrides it. The precedence chain mirrors hotwords and initial prompt: per-upload selection beats tag default beats folder default beats the administrator default.
 
-If a tag has a default model set and the model is later removed from the configured list, the edit form shows a compact warning so you know to pick a replacement. The default itself is preserved in the database in case the model is added back, and the precedence chain falls through to the next available layer in the meantime.
+A tag or folder saved before this section existed may hold a plain model name, such as `large-v3`. When a visible model uses that name, the edit form shows that model; when the name is the model of the server's own configuration, the form shows that configuration. If the model is later hidden or deleted, the edit form shows a compact warning so you know to pick a replacement. The default itself is preserved in the database in case the model returns, and the precedence chain falls through to the next available layer in the meantime.
 
 ### Managing Tags
 
-Edit and delete buttons on each card provide full control. Edit to refine prompts based on results, adjust colors for better organization, or update ASR defaults as meeting patterns change. Delete removes tags no longer needed, though this doesn't affect recordings already tagged - they retain their labels for historical accuracy.
+Edit and delete buttons on each card provide full control. Edit to refine prompts based on results, adjust colors for better organization, or update ASR defaults as meeting patterns change. Deleting a tag removes it from the recordings that carry it, along with the shares the tag made; the recordings themselves stay.
 
 ## API Tokens Tab
 
@@ -340,7 +402,7 @@ The API Tokens tab enables programmatic access to your Speakr instance through p
 Click the **Create token** button to generate a new token. You'll provide a descriptive name (like "n8n automation" or "CLI scripts") and choose an expiration period, which is set to 90 days by default (**Never expires** can still be selected). The token value is shown only once after creation - copy it immediately and store it securely.
 
 !!! warning "Token Security"
-    Treat API tokens like passwords. They provide full access to your account. Never share tokens publicly, commit them to version control, or expose them in client-side code.
+    Treat API tokens like passwords. A token without scopes provides full access to your account; a scoped token is limited to its scopes. Never share tokens publicly, commit them to version control, or expose them in client-side code.
 
 ### Token Display
 
@@ -362,12 +424,9 @@ curl -H "Authorization: Bearer YOUR_TOKEN" https://speakr.example.com/api/record
 
 # X-API-Token header
 curl -H "X-API-Token: YOUR_TOKEN" https://speakr.example.com/api/recordings
-
-# Query parameter (deprecated; GET requests only)
-curl "https://speakr.example.com/api/recordings?token=YOUR_TOKEN"
 ```
 
-The Authorization header is the preferred form. The `?token=` query parameter is deprecated and is accepted only on `GET` requests; a request with any other method that carries the token only in the query string gets `401`.
+The Authorization header is the preferred form. The `?token=` query parameter is deprecated and is off by default; a request that carries the token only in the query string gets `401`. An administrator can turn it on again for `GET` requests, as described in [API Tokens](api-tokens.md#query-parameter-deprecated).
 
 ### Revoking Tokens
 
@@ -407,9 +466,9 @@ This section provides complete transparency about your instance's capabilities. 
 
 Quick access buttons connect you to essential resources. The GitHub Repository button links to source code, issues, and releases - your primary channel for reporting bugs or requesting features. The Docker Hub button provides access to official container images for deployment and updates. The Documentation button opens setup guides and user manuals, ensuring help is always one click away.
 
-### Key Features
+### Third-Party Notices
 
-Colorful cards remind you of Speakr's core capabilities. Audio Transcription highlights support for both Whisper API and custom ASR with high accuracy. AI Summarization emphasizes the OpenRouter and Ollama integrations for flexible, powerful summary generation. Speaker Diarization showcases the ability to identify and label different speakers automatically. Interactive Chat demonstrates the conversational AI capabilities for exploring transcripts. Library search highlights questions across all recordings. Sharing & Export emphasizes the ability to share recordings and export to various formats.
+The pane also carries the third-party notices for the software Speakr bundles.
 
 ### Using This Information
 

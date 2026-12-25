@@ -8,7 +8,6 @@ request has no side effect.
 SHARED-DB: users, tokens and recordings are removed afterwards.
 """
 
-import io
 import json
 import os
 import secrets
@@ -16,8 +15,6 @@ import sys
 from unittest.mock import patch
 
 import pytest
-from flask import g, has_app_context
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,14 +22,9 @@ from src.app import app, db
 from src.models import APIToken, Recording, User, Webhook, WebhookDelivery
 from src.utils.token_auth import hash_token
 
+from tests.support import LoginClient as _Client
+
 app.config["WTF_CSRF_ENABLED"] = False
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        if has_app_context():
-            g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
 
 
 @pytest.fixture
@@ -95,7 +87,8 @@ def test_a_full_token_works_everywhere_as_before(world):
         assert c.get("/api/v1/recordings", headers=_h(plain)).status_code == 200
         assert c.patch(f"/api/v1/recordings/{world['rec']}", json={"title": "Renamed"}, headers=_h(plain)).status_code == 200
         assert c.get("/api/recordings", headers=_h(plain)).status_code == 200          # web-UI route
-        assert c.get(f"/api/v1/recordings?token={plain}").status_code == 200          # query token
+        query = c.get(f"/api/v1/recordings?token={plain}")                             # query token: off by default (#688)
+        assert query.status_code == 401 and query.get_json()["code"] == "query_token_disabled"
     assert _title(world["rec"]) == "Renamed"
 
 
@@ -216,6 +209,35 @@ def test_scopes_can_only_be_narrowed(world):
     assert c.patch(f"/api/tokens/{fid}", json={"scopes": ["read"]}).status_code == 200
 
 
+def test_token_rename_validates_the_name_and_keeps_the_token(world):
+    c = _session(world)
+    tid = c.post("/api/tokens", json={"name": "original", "scopes": ["read", "write"]}).get_json()["id"]
+    for body, code in (({"name": 5}, "field_must_be_string"),
+                       ({"name": ["x"]}, "field_must_be_string"),
+                       ({"name": {"x": 1}}, "field_must_be_string"),
+                       ({"name": False}, "field_must_be_string"),
+                       ({"name": True}, "field_must_be_string"),
+                       ({"name": "x" * 101}, "token_name_too_long")):
+        resp = c.patch(f"/api/tokens/{tid}", json=body)
+        assert resp.status_code == 400 and resp.get_json()["code"] == code, body
+    token = next(t for t in c.get("/api/tokens").get_json()["tokens"] if t["id"] == tid)
+    assert token["name"] == "original" and token["scopes"] == ["read", "write"]
+
+    for body in ({"name": None}, {"name": ""}, {"name": "   "}):
+        resp = c.patch(f"/api/tokens/{tid}", json=body)
+        assert resp.status_code == 400 and resp.get_json()["code"] == "name_required", body
+
+    ok = c.patch(f"/api/tokens/{tid}", json={"name": "renamed"})
+    assert ok.status_code == 200 and ok.get_json()["name"] == "renamed"
+    narrowed = c.patch(f"/api/tokens/{tid}", json={"scopes": ["read"]})
+    assert narrowed.status_code == 200
+    assert narrowed.get_json()["name"] == "renamed" and narrowed.get_json()["scopes"] == ["read"]
+    for blank in (None, "", "   "):
+        resp = c.patch(f"/api/tokens/{tid}", json={"name": blank, "scopes": ["read"]})
+        assert resp.status_code == 200, (blank, resp.get_json())
+        assert resp.get_json()["name"] == "renamed" and resp.get_json()["scopes"] == ["read"]
+
+
 # ------------------------------------------------------------ introspection
 
 def test_tokens_current_and_capabilities(world):
@@ -241,7 +263,8 @@ def test_rate_limits_are_per_token():
             from flask import request
             request.environ["_speakr_api_token"] = (type("T", (), {"id": tid})(), False)
             assert ta.token_rate_key() == f"token:{tid}"
-    assert ta._RATE_LIMITS == {"read": "120 per minute", "write": "30 per minute", "process": "10 per minute"} \
+    assert ta._RATE_LIMITS == {"read": "120 per minute", "write": "30 per minute", "process": "10 per minute",
+                               "voice": "20 per minute"} \
         or os.environ.get("API_TOKEN_RATE_LIMIT_READ")
     assert ta._rate_category({"read"}) == "read"
     assert ta._rate_category({"process"}) == "process"
@@ -253,7 +276,7 @@ def test_the_account_budget_defaults_to_twice_the_token_budget():
     assert ta._doubled("120 per minute") == "240 per minute"
     assert ta._doubled("10/second; 100 per 5 minutes") == "20 per second; 200 per 5 minute"
     assert ta._doubled("not a limit") is None
-    if not any(os.environ.get(f"API_USER_RATE_LIMIT_{k}") for k in ("READ", "WRITE", "PROCESS")):
+    if not any(os.environ.get(f"API_USER_RATE_LIMIT_{k}") for k in ("READ", "WRITE", "PROCESS", "VOICE")):
         assert ta._USER_RATE_LIMITS == {k: ta._doubled(v) for k, v in ta._RATE_LIMITS.items()}
 
 
@@ -487,3 +510,203 @@ def test_a_token_never_carries_over_to_the_next_request(world):
         with _Client(app, app.response_class) as c:   # drops Flask-Login's own g cache, as a new request does
             assert c.get("/api/v1/recordings", headers=_h(plain)).status_code == 200
             assert c.get("/api/v1/recordings").status_code == 401
+
+
+# ------------------------------------------------- scope inside a write route
+
+def _speaker_rec(world):
+    with app.app_context():
+        r = Recording(user_id=world["user"], title="Speakers", status="COMPLETED", original_filename="s.wav",
+                      transcription=json.dumps([{"speaker": "SPEAKER_00", "sentence": "Hi."}]))
+        db.session.add(r)
+        db.session.commit()
+        world["recs"].append(r.id)
+        return r.id
+
+
+def _assign(world, scopes, regenerate):
+    rid = _speaker_rec(world)
+    with patch("src.services.job_queue.job_queue") as jq, app.test_client() as c:
+        jq.enqueue.return_value = "job-1"
+        resp = c.put(f"/api/v1/recordings/{rid}/speakers/assign", headers=_h(world["token"](scopes)),
+                     json={"speaker_map": {"SPEAKER_00": "Alice"}, "regenerate_summary": regenerate})
+    with app.app_context():
+        participants = db.session.get(Recording, rid).participants
+    return resp, jq.enqueue.called, participants
+
+
+def test_assigning_speakers_with_a_new_summary_needs_process(world):
+    resp, enqueued, participants = _assign(world, ["read", "write"], True)
+    assert resp.status_code == 403
+    assert resp.get_json()["required_scopes"] == ["process"]
+    assert not enqueued and not participants
+
+
+@pytest.mark.parametrize("scopes,regenerate", [(["write"], False), (["write", "process"], True), (None, True)])
+def test_assigning_speakers_without_a_new_summary_needs_only_write(world, scopes, regenerate):
+    resp, enqueued, participants = _assign(world, scopes, regenerate)
+    assert resp.status_code == 200
+    assert resp.get_json()["summary_queued"] is regenerate and enqueued is regenerate
+    assert participants == "Alice"
+
+
+# ------------------------------------------------- merge and the delete scope
+
+def _merge_sources(world):
+    ids = []
+    with app.app_context():
+        for i in range(2):
+            r = Recording(user_id=world["user"], title=f"Merge source {i}", status="COMPLETED",
+                          audio_path="local://recordings/source.wav", original_filename="source.wav")
+            db.session.add(r)
+            db.session.commit()
+            world["recs"].append(r.id)
+            ids.append(r.id)
+    return ids
+
+
+@pytest.mark.parametrize("flags", [{"delete_originals": True}, {"remove_original_audio": True}])
+def test_a_write_only_token_cannot_merge_with_deletion_flags(world, flags):
+    from tests.merge_export_support import _endpoint_mocks
+    plain = world["token"](["write"])
+    sources = _merge_sources(world)
+    with app.app_context():
+        before = Recording.query.filter_by(user_id=world["user"]).count()
+        with _endpoint_mocks() as enqueue:
+            resp = app.test_client().post("/api/v1/recordings/merge",
+                                          json={"recording_ids": sources, **flags},
+                                          headers=_h(plain))
+        assert resp.status_code == 403
+        assert resp.get_json() == {
+            "error": "This token does not have the 'delete' scope",
+            "code": "insufficient_scope",
+            "required_scopes": ["delete"],
+            "token_scopes": ["write"],
+        }
+        assert resp.headers["WWW-Authenticate"] == 'Bearer error="insufficient_scope", scope="delete"'
+        enqueue.assert_not_called()
+        assert Recording.query.filter_by(user_id=world["user"]).count() == before
+        assert db.session.get(Recording, sources[0]) is not None
+        assert db.session.get(Recording, sources[1]) is not None
+
+
+@pytest.mark.parametrize("flags", [{}, {"delete_originals": False, "remove_original_audio": False}])
+def test_a_write_only_token_can_merge_without_deletion(world, flags):
+    from tests.merge_export_support import _endpoint_mocks
+    plain = world["token"](["write"])
+    sources = _merge_sources(world)
+    with app.app_context():
+        with _endpoint_mocks() as enqueue:
+            resp = app.test_client().post("/api/v1/recordings/merge",
+                                          json={"recording_ids": sources, **flags},
+                                          headers=_h(plain))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        world["recs"].append(resp.get_json()["recording_id"])
+        enqueue.assert_called_once()
+
+
+@pytest.mark.parametrize("flags", [{"delete_originals": True}, {"remove_original_audio": True}])
+def test_a_write_and_delete_token_can_merge_with_deletion(world, flags):
+    from tests.merge_export_support import _endpoint_mocks
+    plain = world["token"](["write", "delete"])
+    sources = _merge_sources(world)
+    with app.app_context():
+        with _endpoint_mocks() as enqueue:
+            resp = app.test_client().post("/api/v1/recordings/merge",
+                                          json={"recording_ids": sources, **flags},
+                                          headers=_h(plain))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        world["recs"].append(resp.get_json()["recording_id"])
+        enqueue.assert_called_once()
+
+
+@pytest.mark.parametrize("auth", ["session", "full_token"])
+def test_deletion_merges_still_work_for_sessions_and_full_tokens(world, auth):
+    from tests.merge_export_support import _endpoint_mocks
+    sources = _merge_sources(world)
+    if auth == "session":
+        client = _session(world)
+        headers = {}
+        path = "/api/recordings/merge"
+    else:
+        client = app.test_client()
+        headers = _h(world["token"](None))
+        path = "/api/v1/recordings/merge"
+    with app.app_context():
+        with _endpoint_mocks() as enqueue:
+            resp = client.post(path, json={"recording_ids": sources, "delete_originals": True},
+                               headers=headers)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        world["recs"].append(resp.get_json()["recording_id"])
+        enqueue.assert_called_once()
+
+
+# --- A token cannot create a token with more access than it has (GHSA-g426-wwfg-grfm) ---
+
+def _expiring_token(world, scopes, days):
+    from datetime import datetime, timedelta
+    plain = world["token"](scopes)
+    with app.app_context():
+        row = APIToken.query.filter_by(token_hash=hash_token(plain)).one()
+        row.expires_at = datetime.utcnow() + timedelta(days=days)
+        db.session.commit()
+    return plain
+
+
+@pytest.mark.parametrize("body", [
+    {"name": "x"},
+    {"name": "x", "scopes": ["full"]},
+    {"name": "x", "scopes": ["account", "read"]},
+    {"name": "x", "scopes": ["read"]},
+])
+def test_a_scoped_token_cannot_create_a_token_outside_its_scopes(world, body):
+    plain = world["token"](["account"])
+    resp = app.test_client().post("/api/v1/tokens", json=body, headers=_h(plain))
+    assert resp.status_code == 403, resp.get_json()
+    answer = resp.get_json()
+    assert answer["code"] == "token_scopes_exceed_token" and answer["allowed_scopes"] == ["account"]
+    with app.app_context():
+        assert APIToken.query.filter_by(user_id=world["user"]).count() == 1
+
+
+def test_a_scoped_token_can_create_a_token_within_its_scopes(world):
+    plain = world["token"](["account", "read", "write"])
+    client = app.test_client()
+    same = client.post("/api/v1/tokens", json={"name": "a", "scopes": ["account", "read", "write"]}, headers=_h(plain))
+    less = client.post("/api/v1/tokens", json={"name": "b", "scopes": ["read"]}, headers=_h(plain))
+    assert same.status_code == 201 and same.get_json()["scopes"] == ["account", "read", "write"]
+    assert less.status_code == 201 and less.get_json()["scopes"] == ["read"]
+    # The new token has the scopes it was given and no more
+    made = less.get_json()["token"]
+    assert client.get("/api/v1/recordings", headers=_h(made)).status_code == 200
+    assert client.post("/api/v1/tokens", json={"name": "c", "scopes": ["read"]}, headers=_h(made)).status_code == 403
+
+
+def test_a_full_access_token_creates_tokens_as_before(world):
+    plain = world["token"](None)
+    client = app.test_client()
+    full = client.post("/api/v1/tokens", json={"name": "f"}, headers=_h(plain))
+    scoped = client.post("/api/v1/tokens", json={"name": "s", "scopes": ["read", "delete"]}, headers=_h(plain))
+    assert full.status_code == 201 and full.get_json()["scopes"] == ["full"]
+    assert scoped.status_code == 201 and scoped.get_json()["scopes"] == ["delete", "read"]
+
+
+@pytest.mark.parametrize("scopes", [None, ["account"]])
+@pytest.mark.parametrize("days, status", [(None, 403), (0, 403), (31, 403), (29, 201), (1, 201)])
+def test_a_token_that_expires_cannot_create_a_token_that_expires_later(world, scopes, days, status):
+    plain = _expiring_token(world, scopes, 30)
+    body = {"name": "x"}
+    if scopes is not None:
+        body["scopes"] = scopes
+    if days is not None:
+        body["expires_in_days"] = days
+    resp = app.test_client().post("/api/v1/tokens", json=body, headers=_h(plain))
+    assert resp.status_code == status, resp.get_json()
+    if status == 403:
+        assert resp.get_json()["code"] == "token_expiry_exceeds_token"
+
+
+def test_a_session_creates_any_token_while_an_api_token_is_also_sent(world):
+    # The browser session decides, as on every route: its request has no ceiling
+    c = _session(world)
+    assert c.post("/api/tokens", json={"name": "full"}).get_json()["scopes"] == ["full"]

@@ -86,7 +86,7 @@ def test_no_word_speakr_is_left_in_the_rewritten_files(image):
             assert LEFTOVER.search(form), (rel, form)
 
 
-LEFTOVER = re.compile(r'Speakr[A-Z][A-Za-z]*$|Speakr-(Signature|Attempt|Delivery|Event|Timestamp)\b|Speakr-cache-$')
+LEFTOVER = re.compile(r'Speakr[A-Z][A-Za-z]*$|Speakr-(Signature|Attempt|Delivery|Event|Timestamp|Version)\b|Speakr-cache-$')
 
 
 def test_no_link_to_github_or_speakrs_documentation_is_left(image):
@@ -103,9 +103,9 @@ def test_the_about_tab_share_page_and_page_feet(image):
     account = _read(root, 'templates/account.html')
     assert account.count("{% include 'studio/about_licence.html' %}") == 1
     assert 'aboutPage.projectLinks' not in account and 'aboutPage.githubRepository' not in account
-    assert account.count('`ScriptBot © {{ now.year }}`') == 1
-    assert "textContent = {{ studio_release|tojson }} || data.version;" in account
-    assert '`ScriptBot © {{ now.year }}`' in _read(root, 'templates/admin.html')
+    assert '`ScriptBot © ${year}`' in _read(root, 'static/js/modules/utils/system-info.js')
+    assert account.count('<span id="system-version" data-studio-release="{{ studio_release }}" ') == 1
+    assert "dataset.studioRelease || data.version;" in _read(root, 'static/js/account/main.js')
     share = _read(root, 'templates/share.html')
     assert share.count("{% include 'studio/share_foot.html' %}") == 1
     assert 'sharePage.builtWith' not in share and 'fa-github' not in share
@@ -263,13 +263,14 @@ def test_the_licence_line(monkeypatch):
     monkeypatch.delenv('STUDIO_SOURCE_URL', raising=False)
     monkeypatch.delenv('STUDIO_APP_NAME', raising=False)
     monkeypatch.setenv('STUDIO_RELEASE', '0.11.0-studio.16')
+    monkeypatch.setenv('STUDIO_ADMINS_AS_OWNERS', 'true')
     html = _render('studio/about_licence.html')
     text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', html.split('#}')[-1])).strip()
     assert text == ('ScriptBot is built on Speakr, free software under the GNU Affero General Public License v3. '
-                    'Source code of this version .'
+                    'Source code of this version . Third-party notices'
                     ' The administrators of this site can open and change every project and recording.')
     links = re.findall(r'href="([^"]+)"', html)
-    assert links == ['https://github.com/Blake-DK/speakr/tree/v0.11.0-studio.16']
+    assert links == ['https://github.com/Blake-DK/speakr/tree/v0.11.0-studio.16', '/third-party-notices']
 
 
 def test_the_share_foot_has_one_source_link_and_no_name(monkeypatch):

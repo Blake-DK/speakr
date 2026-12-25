@@ -22,10 +22,7 @@
     const isAccountPage = () => !!document.getElementById('tagsGrid');
 
     function csrfHeaders() {
-        const headers = { 'Content-Type': 'application/json' };
-        const token = document.querySelector('meta[name=csrf-token]');
-        if (token) headers['X-CSRFToken'] = token.getAttribute('content');
-        return headers;
+        return window.SpeakrCsrf.csrfHeaders({ 'Content-Type': 'application/json' });
     }
 
     // ------------------------------------------------------------------
@@ -63,6 +60,17 @@
         } catch (error) {
             console.error('Error loading template options for ' + selectId + ':', error);
         }
+    }
+
+    // The transcription defaults a dialog shows depend on the connector
+    // (speaker counts only with diarization, hotwords and prompt only where
+    // supported). A field the dialog does not show is left out of the
+    // payload, so saving keeps the value the tag or folder already has.
+    const TRANSCRIPTION_DEFAULTS = ['default_language', 'default_min_speakers', 'default_max_speakers', 'default_hotwords', 'default_initial_prompt', 'default_transcription_model'];
+
+    function omitHiddenDefaults(data, isShown) {
+        TRANSCRIPTION_DEFAULTS.forEach((key) => { if (!isShown(key)) delete data[key]; });
+        return data;
     }
 
     /** Assemble the tag create/update payload from the tag modal form. */
@@ -105,7 +113,7 @@
         } else {
             tagData.group_id = null;
         }
-        return tagData;
+        return omitHiddenDefaults(tagData, (key) => !!(tagForm.elements && tagForm.elements.namedItem(key)));
     }
 
     /** Assemble the folder create/update payload from the folder modal form. */
@@ -148,14 +156,17 @@
         const parentEl = document.getElementById('folderParentId');
         if (parentEl) folderData.parent_id = parentEl.value ? parseInt(parentEl.value) : null;
 
+        // Protection alone: a folder's retention period is stored but not
+        // applied yet, so the dialog neither offers nor sends it, and a stored
+        // value stays as it is. The checkbox counts only where it is shown
+        // (auto-deletion on).
         const protect = document.getElementById('folderProtectFromDeletion');
-        const retention = document.getElementById('folderRetentionDays');
-        if (protect && protect.checked) {
-            folderData.retention_days = -1;
-        } else if (retention && retention.value) {
-            folderData.retention_days = parseInt(retention.value);
+        const section = document.getElementById('folderRetentionSection');
+        if (protect && !(section && section.classList.contains('hidden'))) {
+            folderData.protect_from_deletion = protect.checked;
         }
-        return folderData;
+        const folderIds = { default_language: 'folderLanguage', default_min_speakers: 'folderMinSpeakers', default_max_speakers: 'folderMaxSpeakers', default_hotwords: 'folderHotwords', default_initial_prompt: 'folderInitialPrompt', default_transcription_model: 'folderTranscriptionModel' };
+        return omitHiddenDefaults(folderData, (key) => !!document.getElementById(folderIds[key]));
     }
 
     function switchOrganizerModalTab(navId, tabClass, contentClass, targetTabId) {

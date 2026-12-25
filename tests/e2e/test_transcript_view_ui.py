@@ -41,14 +41,14 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
 
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
-from browser_checks import PageProblems, check_common, en, login, open_page  # noqa: E402
+from browser_checks import PageProblems, check_common, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import AUDIO_SECONDS, TITLES, meeting_segments  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 LONG_TITLE, MEETING_TITLE = TITLES
@@ -205,7 +205,7 @@ def viewer(browser, segments):
     session = Viewer(browser, {"width": 1400, "height": 900})
     if set(session.ids) != set(TITLES):
         session.close()
-        pytest.skip("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+        precondition_unmet("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
     session.store(session.ids[LONG_TITLE], segments)
     yield session
     session.store(session.ids[LONG_TITLE], meeting_segments())
@@ -345,6 +345,9 @@ def test_a_click_on_a_far_row_seeks_and_the_playing_segment_is_followed(viewer, 
     # ... and stays followed as the player moves on
     page.evaluate(f"(time) => {{ ({MEDIA}).currentTime = time; }}", segments[far + 3]["start_time"] + STEP / 2)
     viewer.wait_in_view(far + 3)
+    page.wait_for_function(
+        "(index) => { const el = document.querySelector('[data-tv-list] .active-playing-segment'); return !!el && Number(el.dataset.segmentIndex) === index; }",
+        arg=far + 3, timeout=10000)
     assert "active-playing-segment" in viewer.segment(far + 3).get_attribute("class")
     assert_small(viewer.state(), "following the player")
     viewer.shot("transcript-view-test-follow")

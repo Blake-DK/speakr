@@ -4,7 +4,7 @@
      it renders only the rows in view over an editing model with undo. Above
      it, the asr-editor-timeline component draws the same model on a canvas.
      The player, the find and replace bar and the save buttons stay here. -->
-<div v-if="showAsrEditorModal" @click.self="closeAsrEditorModal()" class="modal-overlay" data-shortcut-scope="editor">
+<div v-if="showAsrEditorModal && selectedRecording" @click.self="closeAsrEditorModal()" class="modal-overlay" data-shortcut-scope="editor">
     <div class="modal-panel modal-panel--xl modal-panel--phone-full asr-editor-modal">
         <div class="modal-header">
             <h3 class="modal-title" v-text="t('modal.editAsrTranscription')"></h3>
@@ -18,13 +18,13 @@
         <!-- Audio Player Section -->
         <div class="asr-editor-player border-b border-[var(--border-primary)] flex-shrink-0">
             <!-- Show message if audio has been deleted -->
-            <div v-if="selectedRecording.audio_deleted_at"
+            <div v-if="selectedRecording?.audio_deleted_at"
                  class="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] text-[var(--text-secondary)] px-4 py-3 rounded-lg flex items-center gap-2 text-sm">
                 <i class="fas fa-info-circle"></i>
                 <span v-text="t('help.audioDeletedMessage')"></span>
             </div>
             <!-- Show message for incognito recordings -->
-            <div v-else-if="selectedRecording.incognito"
+            <div v-else-if="selectedRecording?.incognito"
                  class="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] text-[var(--text-secondary)] px-4 py-3 rounded-lg flex items-center gap-2 text-sm">
                 <i class="fas fa-user-secret"></i>
                 <span v-text="t('incognito.audioNotStored')"></span>
@@ -33,7 +33,7 @@
             <div v-else class="flex items-center gap-3">
                 <audio ref="asrEditorAudioRef" class="hidden" data-asr-editor-audio
                        :key="'asr-editor-' + selectedRecording.id"
-                       :src="'/audio/' + selectedRecording.id"
+                       :src="selectedAudioSrc"
                        :volume="playerVolume"
                        @play="handleModalAudioPlayPause"
                        @pause="handleModalAudioPlayPause"
@@ -84,7 +84,10 @@
         <!-- Timeline: waveform and one lane per speaker (static/js/modules/asr-editor/timeline.js) -->
         <asr-editor-timeline v-if="asrEditorSession" :key="'timeline-' + asrEditorSession.key" :session="asrEditorSession"
                              :duration="Number(selectedRecording.audio_duration_seconds) || 0"
-                             :has-audio="!selectedRecording.audio_deleted_at && !selectedRecording.incognito"></asr-editor-timeline>
+                             :has-audio="!selectedRecording.audio_deleted_at && !selectedRecording.incognito"
+                             :can-trim="canTrimRecording(asrEditorSession)"
+                             :has-summary="!!selectedRecording.summary"
+                             :stored-duration="Number(selectedRecording.audio_duration) || 0"></asr-editor-timeline>
 
         {% include 'components/find-replace-bar.html' %}
 

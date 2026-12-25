@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SLICE_BYTES, shouldSliceUpload, uploadFileInSlices } from './sliced-file-upload.js';
+import { SLICE_BYTES, followSlicedUpload, shouldSliceUpload, uploadFileInSlices } from './sliced-file-upload.js';
 
 const MB = 1024 * 1024;
 
@@ -164,8 +164,57 @@ describe('uploadFileInSlices', () => {
         const finalizeCall = sent[sent.length - 1];
         expect(finalizeCall.url).toBe('/upload/session/sess-1/finalize-upload');
         expect(finalizeCall.body).toBe(form);
+        expect(slicePosts().every((call) => call.body !== form)).toBe(true);
         expect(result).toEqual({ id: 42, title: 'talk' });
         expect(progress[progress.length - 1]).toBe(1);
+    });
+
+    it('names the range at session start, so a range no file accepts is refused before any slice (#699)', async () => {
+        const form = new Map([['trim_start', '5'], ['trim_end', '3']]);
+        global.fetch.mockImplementationOnce(async (url, options) => {
+            fetchCalls.push({ url, options });
+            return {
+                status: 400,
+                text: async () => JSON.stringify({ error: 'Choose a start before the end, within the audio.', code: 'invalid_trim_range' }),
+            };
+        });
+        await expect(uploadFileInSlices(fakeFile(40 * MB), form, {})).rejects.toThrow('Choose a start before the end');
+        const body = JSON.parse(createCalls()[0].options.body);
+        expect(body.trim_start).toBe('5');
+        expect(body.trim_end).toBe('3');
+        expect(slicePosts()).toEqual([]);
+        expect(finalizePosts()).toEqual([]);
+    });
+
+    it('says when the file is a recording made in this browser (#650)', async () => {
+        await uploadFileInSlices(fakeFile(40 * MB), new Map([['from_recorder', 'true']]), {});
+        expect(JSON.parse(fetchCalls[0].options.body).from_recorder).toBe(true);
+        expect(JSON.parse(fetchCalls[0].options.body)).not.toHaveProperty('recording_session_id');
+    });
+
+    it('sends the session opened when the recording started (#744)', async () => {
+        await uploadFileInSlices(fakeFile(40 * MB),
+            new Map([['from_recorder', 'true'], ['recording_session_id', 'rec-sess-1']]), {});
+        const body = JSON.parse(fetchCalls[0].options.body);
+        expect(body.from_recorder).toBe(true);
+        expect(body.recording_session_id).toBe('rec-sess-1');
+    });
+
+    it('keeps the code and the numbers of a storage refusal (#744)', async () => {
+        global.fetch = vi.fn(async () => ({
+            status: 507,
+            text: async () => JSON.stringify({ error: 'full', code: 'storage_quota_exceeded',
+                used_bytes: 900, quota_bytes: 1000, file_bytes: 300 }),
+        }));
+        const error = await uploadFileInSlices(fakeFile(40 * MB), new Map([['from_recorder', 'true']]), {})
+            .catch((e) => e);
+        expect(error.code).toBe('storage_quota_exceeded');
+        expect(error.quota).toEqual({ used: 900, quota: 1000, file: 300 });
+    });
+
+    it('sends no session for a file that is not a recording made here', async () => {
+        await uploadFileInSlices(fakeFile(40 * MB), new Map([['recording_session_id', 'rec-sess-1']]), {});
+        expect(JSON.parse(fetchCalls[0].options.body)).not.toHaveProperty('recording_session_id');
     });
 
     it('honours a lower max_chunk_bytes from the server', async () => {
@@ -512,6 +561,29 @@ describe('resuming an interrupted upload', () => {
         expect(finalizePosts()).toHaveLength(2);
     });
 
+    it('retries a finalize that failed after creating the recording', async () => {
+        // The endpoint answers 500 when the ingest job could not be queued,
+        // after the placeholder exists and the session names it. Discarding
+        // the session would leave that placeholder for the cleanup hook, so
+        // the replay is the recovery: it re-enqueues the job.
+        vi.useFakeTimers();
+        const file = fakeFile(40 * MB);
+        finalizeResponse = [
+            { status: 500, text: JSON.stringify({ id: 42, error: 'Could not queue the upload' }) },
+            INGESTED,
+        ];
+        const stale = new Date(Date.now() - 3 * 60 * 1000).toISOString().replace('Z', '');
+        sessionStatus = { kind: 'sliced_upload', status: 'finalizing', chunk_count: 3,
+                          upload_total_bytes: 40 * MB, last_seen_at: stale };
+
+        const upload = uploadFileInSlices(file, new Map(), {});
+        await vi.advanceTimersByTimeAsync(30 * 1000);
+
+        expect(await upload).toMatchObject({ id: 42 });
+        expect(finalizePosts()).toHaveLength(2);
+        expect(deleteCalls()).toHaveLength(0);
+    });
+
     it('keeps waiting while the ingest is still stamping the row', async () => {
         // The converse: a fresh heartbeat means a live ingest, and re-finalizing
         // would get a 409 for nothing. Same shape as the existing timeout test
@@ -735,5 +807,54 @@ describe('canceling an upload', () => {
         await assertion;
         expect(deleteCalls()).toHaveLength(0);
         expect(Object.keys(rememberedSessions())).toHaveLength(1);
+    });
+});
+
+describe('following a finalized upload to its recording (replay_duplicate_uploads)', () => {
+    const noWait = { wait: async () => {} };
+
+    beforeEach(() => { _installMocks(); });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('reads the session until the file is ingested and returns the recording it names', async () => {
+        sessionStatus = [
+            { status: 'finalizing', finalized_recording_id: 42 },
+            { status: 'finalizing', finalized_recording_id: 42 },
+            // The check found an earlier recording of the file: the placeholder 42 is gone.
+            { status: 'finalized', finalized_recording_id: 7 },
+        ];
+        expect(await followSlicedUpload('sess-1', noWait)).toBe(7);
+        expect(fetchCalls.filter((c) => !c.options.method)).toHaveLength(3);
+        expect(fetchCalls[0].url).toContain('/upload/session/sess-1');
+    });
+
+    it('returns the placeholder itself when the upload was stored as a new recording', async () => {
+        sessionStatus = [{ status: 'finalized', finalized_recording_id: 42 }];
+        expect(await followSlicedUpload('sess-1', noWait)).toBe(42);
+    });
+
+    it('returns null for a failed session and for one the server no longer has', async () => {
+        sessionStatus = [{ status: 'finalizing' }, { status: 'failed', error_message: 'no audio' }];
+        expect(await followSlicedUpload('sess-1', noWait)).toBeNull();
+        sessionStatus = null;
+        expect(await followSlicedUpload('sess-1', noWait)).toBeNull();
+    });
+
+    it('keeps reading after a status that could not be read', async () => {
+        sessionStatus = [{ httpStatus: 502 }, { status: 'finalized', finalized_recording_id: 7 }];
+        expect(await followSlicedUpload('sess-1', noWait)).toBe(7);
+    });
+
+    it('stops when the upload was canceled and when the time is up', async () => {
+        sessionStatus = [{ status: 'finalizing' }];
+        expect(await followSlicedUpload('sess-1', { ...noWait, isCanceled: () => true })).toBeNull();
+        expect(fetchCalls.filter((c) => !c.options.method)).toHaveLength(0);
+        expect(await followSlicedUpload('sess-1', { ...noWait, maxWaitMs: 0 })).toBeNull();
+    });
+
+    it('tells the caller the session id of the upload', async () => {
+        const seen = [];
+        await uploadFileInSlices(fakeFile(20 * MB), new Map(), { onSession: (id) => seen.push(id) });
+        expect(seen).toEqual(['sess-1']);
     });
 });

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-    cancelResult, clockOffsetMs, elapsedSeconds, jobProgress, jobStage, parseServerInstant, queueFieldsFromJob,
+    cancelResult, clockOffsetMs, elapsedSeconds, finishedBefore, jobProgress, jobStage, parseServerInstant, queueFieldsFromJob,
     settledCancels,
 } from './queue-data.js';
 
@@ -135,6 +135,9 @@ describe('queueFieldsFromJob', () => {
         const failed = queueFieldsFromJob({
             job_status: 'failed', job_type: 'transcribe', completed_at: '2026-11-15T09:45:00',
         });
+        // A job that someone else started on the user's recording
+        expect(queueFieldsFromJob({ job_status: 'failed', can_retry: false }))
+            .toMatchObject({ canRemove: true, canRetry: false });
         expect(failed).toMatchObject({ canRemove: true, canRetry: true, finishedAt: '2026-11-15T09:45:00' });
     });
     it('offers no cancel on an older server', () => {
@@ -185,5 +188,18 @@ describe('settledCancels', () => {
         const pending = new Map([[5, null]]);
         expect(settledCancels(pending, [])).toEqual([]);
         expect(pending.size).toBe(0);
+    });
+});
+
+describe('finishedBefore', () => {
+    const instant = Date.UTC(2026, 10, 15, 9, 30);
+
+    it('compares the end of the job with an instant of the server clock', () => {
+        expect(finishedBefore({ completed_at: '2026-11-15T09:29:59Z' }, instant)).toBe(true);
+        expect(finishedBefore({ completed_at: '2026-11-15T09:30:01Z' }, instant)).toBe(false);
+    });
+
+    it('is false for a job without a time', () => {
+        expect(finishedBefore({ completed_at: null }, instant)).toBe(false);
     });
 });

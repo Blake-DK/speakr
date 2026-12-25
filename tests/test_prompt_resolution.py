@@ -20,13 +20,13 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app, db
-from src.models import Folder, Recording, RecordingTag, SystemSetting, Tag, User
+from src.models import Folder, Recording, RecordingTag, Tag, User
 import src.tasks.processing as proc
 from src.services.transcription_defaults import resolve_transcription_params
 
 
 @pytest.fixture
-def world():
+def world(folders_on):
     with app.app_context():
         s = uuid.uuid4().hex[:8]
         owner = User(username=f"own_{s}", email=f"own_{s}@local.test", password="x",
@@ -86,7 +86,7 @@ def test_an_editors_personal_tag_does_not_shape_the_summary(world):
             seen.append("\n".join(m["content"] for m in messages))
             return MagicMock(choices=[MagicMock(message=MagicMock(content="## Summary", reasoning=None))])
 
-        with patch.object(proc, "client", MagicMock()), patch.object(proc, "call_llm_completion", side_effect=fake), \
+        with patch.object(proc.llm_config, "is_configured", return_value=True), patch.object(proc, "call_llm_completion", side_effect=fake), \
              patch.object(proc, "finish_processing"):
             proc.generate_summary_only_task(app.app_context(), world["rec"], user_id=world["editor"])
         assert "EDITOR TAG PROMPT" not in seen[0]

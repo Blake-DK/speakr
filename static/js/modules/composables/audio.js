@@ -9,8 +9,12 @@ import * as ServerSessions from '../db/server-recording-sessions.js';
 import {
     findExternalAudioInputCandidates,
     getAudioInputCandidateSignature,
-    shouldAutoOfferExternalAudioInput
+    shouldAutoOfferExternalAudioInput,
+    microphoneDisabled
 } from '../utils/platform.js';
+import { closeAudioContext, displayMediaConstraints, retryDisplayDifferently, stopStreams } from '../utils/audio-capture.js';
+import { createSilenceMonitor, rmsLevel, silenceDelayMs } from '../utils/silence-monitor.js';
+import { incognitoRecordingFromResponse, readIncognitoUploadResponse } from '../utils/incognito-upload.js';
 
 export function buildMicrophoneConstraints(deviceId = '', disableAudioProcessing = false) {
     const constraints = {
@@ -79,6 +83,36 @@ export function useAudio(state, utils) {
     let serverResumePriorBytes = 0;
 
     const isPreparingRecording = Vue.ref(false);
+
+    // The silence warning (#706): whether the microphone or the system audio
+    // has picked up no sound for SILENCE_DELAY_MS (utils/silence-monitor.js).
+    // drawVisualizers() reads the levels at each frame while the recording
+    // runs; the refs change only when the state does, so the warning's live
+    // region is not rewritten at every frame.
+    const micSilent = Vue.ref(false);
+    const systemSilent = Vue.ref(false);
+    let silenceMonitors = null;
+    let levelSamples = null;
+    const resetSilence = () => {
+        // The browser tests shorten the delay with window.__SPEAKR_SILENCE_DELAY_MS.
+        const delayMs = silenceDelayMs(typeof window !== 'undefined' ? window.__SPEAKR_SILENCE_DELAY_MS : undefined);
+        silenceMonitors = {
+            microphone: createSilenceMonitor({ delayMs }),
+            system: createSilenceMonitor({ delayMs }),
+        };
+        micSilent.value = false;
+        systemSilent.value = false;
+    };
+    const checkSilence = (source, analyserNode, now) => {
+        if (!silenceMonitors || !analyserNode || typeof analyserNode.getFloatTimeDomainData !== 'function') return;
+        if (!levelSamples || levelSamples.length !== analyserNode.fftSize) {
+            levelSamples = new Float32Array(analyserNode.fftSize);
+        }
+        analyserNode.getFloatTimeDomainData(levelSamples);
+        const silent = silenceMonitors[source].update(rmsLevel(levelSamples), now);
+        const flag = source === 'system' ? systemSilent : micSilent;
+        if (flag.value !== silent) flag.value = silent;
+    };
     const pendingMicrophoneSelection = Vue.ref(null);
     let pendingMicrophoneSelectionResolver = null;
     let dismissedMicrophoneCandidateSignature = '';
@@ -149,6 +183,7 @@ export function useAudio(state, utils) {
     let currentRecordingSessionStartTime = null;
     let serverSessionId = null;
     let serverSessionUploader = null;
+    let serverSessionResumed = false;   // continued after a reload of the page
     let serverSessionMimeType = 'audio/webm';
     let serverSessionLastError = null;
     // Mime type of the recording currently in memory (set at start, restored
@@ -176,6 +211,7 @@ export function useAudio(state, utils) {
     function _resetServerSessionState() {
         serverSessionId = null;
         serverSessionUploader = null;
+        serverSessionResumed = false;
         serverSessionLastError = null;
         if (isServerStreamedRecording) isServerStreamedRecording.value = false;
     }
@@ -267,7 +303,7 @@ export function useAudio(state, utils) {
     // stop, discard, and the start-error path.
     function _releaseAudioContext() {
         if (audioContext.value) {
-            try { audioContext.value.close(); } catch (_) { /* already closed */ }
+            closeAudioContext(audioContext.value);
             audioContext.value = null;
         }
         analyser.value = null;
@@ -425,7 +461,10 @@ export function useAudio(state, utils) {
         showToast(message, 'fa-exclamation-triangle');
     };
 
+    // When the microphone is disabled by configuration (DISABLE_BROWSER_RECORDING),
+    // no getUserMedia call may ever be made — not even the permission probe.
     const requestMicrophonePermission = async () => {
+        if (microphoneDisabled()) return;
         if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
             showToast(
                 (utils.t && utils.t('recording.micPermissionUnavailable'))
@@ -457,6 +496,9 @@ export function useAudio(state, utils) {
     // IMPORTANT: For Firefox, getDisplayMedia MUST be the first async call from user gesture
     const startRecording = async (mode = 'microphone', resumeContext = null) => {
         if (isPreparingRecording.value || isRecording.value) return;
+        // The microphone/recording is disabled by configuration
+        // (DISABLE_BROWSER_RECORDING): never open getUserMedia/getDisplayMedia.
+        if (microphoneDisabled()) return;
         isPreparingRecording.value = true;
 
         try {
@@ -466,11 +508,8 @@ export function useAudio(state, utils) {
             // This is required for Firefox's "transient activation" security model
             if (needsDisplayMedia) {
                 try {
-                    const displayStream = await navigator.mediaDevices.getDisplayMedia({
-                        video: true,
-                        audio: true,
-                        audioSelection: 'preferred'
-                    });
+                    // The constraints the offline recorder asks with as well (utils/audio-capture.js).
+                    const displayStream = await navigator.mediaDevices.getDisplayMedia(displayMediaConstraints());
 
                     // Check if we got an audio track
                     const audioTrack = displayStream.getAudioTracks()[0];
@@ -489,6 +528,8 @@ export function useAudio(state, utils) {
                     console.error('[Recording] Failed to get display media:', error);
                     if (error.name === 'NotAllowedError') {
                         showToast((utils.t && utils.t('toasts.screenShareCancelled')) || 'Screen sharing was canceled', 'error');
+                    } else if (retryDisplayDifferently(error, navigator.mediaDevices)) {
+                        showToast((utils.t && utils.t('toasts.systemAudioRetry')) || "System audio couldn't be started. Try again to use a different recording method.", 'error');
                     } else {
                         showToast((utils.t && utils.t('toasts.captureFailed', { error: error.message })) || `Failed to capture: ${error.message}`, 'error');
                     }
@@ -513,6 +554,7 @@ export function useAudio(state, utils) {
     // Accept recording disclaimer and start recording
     const acceptRecordingDisclaimer = async () => {
         if (isPreparingRecording.value || isRecording.value) return;
+        if (microphoneDisabled()) return;
         isPreparingRecording.value = true;
         showRecordingDisclaimerModal.value = false;
         const resumeContext = pendingResumeContext;
@@ -560,6 +602,11 @@ export function useAudio(state, utils) {
     };
 
     const startRecordingInternal = async (mode, resumeContext = null) => {
+        // Hard guard: the microphone is disabled by configuration
+        // (DISABLE_BROWSER_RECORDING). The canRecordAudio/canRecordSystemAudio
+        // refs are already false in that case, but this explicit check keeps
+        // the invariant even if the refs are ever wired differently.
+        if (microphoneDisabled()) return;
         if (!resumeContext && !(incognitoMode && incognitoMode.value) && !(await hasStorageRoom())) {
             if (pendingDisplayStream) {
                 pendingDisplayStream.getTracks().forEach(track => track.stop());
@@ -571,6 +618,7 @@ export function useAudio(state, utils) {
             recordingMode.value = mode;
             recordingVideoActive.value = false;
             if (isPaused) isPaused.value = false;
+            resetSilence();
             audioChunks.value = [];
             // On resume, continue the on-screen timer and size estimate from
             // where the prior segment left off so both reflect the WHOLE
@@ -951,7 +999,10 @@ export function useAudio(state, utils) {
                         transcription_model: asrTranscriptionModel.value || ''
                     },
                     mimeType,
-                    incognito: !!(incognitoMode && incognitoMode.value)
+                    incognito: !!(incognitoMode && incognitoMode.value),
+                    // The account the copy belongs to: another account
+                    // signing in on this browser deletes it (#650).
+                    ownerId: document.getElementById('app')?.dataset?.currentUserId || null
                 });
                 currentRecordingSessionStartTime = savedSession ? savedSession.startTime : null;
             } catch (dbError) {
@@ -980,6 +1031,7 @@ export function useAudio(state, utils) {
                         // MediaRecorder's chunks append after what the server
                         // already has (its header chunk opens a new segment).
                         serverSessionId = resumeContext.sessionId;
+                        serverSessionResumed = true;
                         serverSessionMimeType = resumeContext.mimeType || mimeType.split(';')[0];
                         startIndex = (resumeContext.startIndex && resumeContext.startIndex > 1)
                             ? resumeContext.startIndex : 1;
@@ -990,13 +1042,13 @@ export function useAudio(state, utils) {
                         serverSessionId = session.session_id;
                         console.log('[Recording] Opened server session', serverSessionId);
                     }
+                    // Which part of the server session each saved chunk is, so
+                    // that parts not sent before a reload can be sent after it.
+                    RecordingDB.updateRecordingMetadata({ serverSessionId, serverStartIndex: startIndex });
                     serverSessionUploader = ServerSessions.createUploader(serverSessionId, {
                         startIndex,
                         onError: (info) => {
                             serverSessionLastError = info.error;
-                            if (info.droppedFromQueue) {
-                                console.warn('[Recording] dropped chunk after max retries:', info);
-                            }
                         },
                     });
                     // Mirror the streaming state into a ref so the recording
@@ -1013,15 +1065,17 @@ export function useAudio(state, utils) {
             recorder.ondataavailable = async (event) => {
                 if (event.data.size > 0) {
                     audioChunks.value.push(event.data);
+                    // Counted for every chunk, saved or not: the number names
+                    // the part on the server (sendWaitingParts).
+                    const chunkIndex = currentChunkIndex++;
 
                     // Save chunk to IndexedDB for crash recovery
                     try {
-                        await RecordingDB.saveChunk(event.data, currentChunkIndex);
+                        await RecordingDB.saveChunk(event.data, chunkIndex);
                         await RecordingDB.updateRecordingMetadata({
                             duration: recordingTime.value,
                             notes: recordingNotes.value || ''
                         });
-                        currentChunkIndex++;
                     } catch (dbError) {
                         // Don't spam console - recording continues in memory regardless
                     }
@@ -1138,9 +1192,7 @@ export function useAudio(state, utils) {
 
             // Clean up any started streams
             if (activeStreams.value.length > 0) {
-                activeStreams.value.forEach(stream => {
-                    stream.getTracks().forEach(track => track.stop());
-                });
+                stopStreams(activeStreams.value);
                 activeStreams.value = [];
             }
             // Also release the display stream grabbed before the failure point
@@ -1169,6 +1221,7 @@ export function useAudio(state, utils) {
             return;
         }
         if (isPaused) isPaused.value = true;
+        resetSilence();
         // The capture tracks stay live while paused, so freeze the level meter —
         // otherwise it would keep animating to incoming (unrecorded) audio.
         if (animationFrameId.value) {
@@ -1195,6 +1248,7 @@ export function useAudio(state, utils) {
             return;
         }
         if (isPaused) isPaused.value = false;
+        resetSilence();
         drawVisualizers();  // restart the level meter
         showToast(
             (utils.t && utils.t('toasts.recordingResumed')) || 'Recording resumed',
@@ -1220,12 +1274,11 @@ export function useAudio(state, utils) {
             stopSizeMonitoring();
             cancelAnimationFrame(animationFrameId.value);
             animationFrameId.value = null;
+            resetSilence();
 
             // Stop all active media streams (mic, screen share, etc.)
             if (activeStreams.value.length > 0) {
-                activeStreams.value.forEach(stream => {
-                    stream.getTracks().forEach(track => track.stop());
-                });
+                stopStreams(activeStreams.value);
                 activeStreams.value = [];
             }
 
@@ -1322,6 +1375,13 @@ export function useAudio(state, utils) {
                 return result;
             } catch (e) {
                 console.error('[Recording] finalize failed; falling back to single-shot upload:', e);
+                if (serverSessionResumed && serverSessionUploader.getBacklog() > 0) {
+                    // Only the audio since the reload is in memory; the first
+                    // part is on the server. Everything is kept, and Upload
+                    // sends the waiting parts again.
+                    setGlobalError(e.message);
+                    return;
+                }
                 setGlobalError((utils.t && utils.t('errors.recordingFinalizeFallback')) || `Server-side stitch failed (${e.message}); uploading as a single file instead.`);
                 // Fall through to the legacy upload path below.
             }
@@ -1362,9 +1422,16 @@ export function useAudio(state, utils) {
             clientId: queueClientId,
             fromInProgressRecording: true,  // marker: upload-success handler clears RecordingDB session
             recordingSessionStartTime: currentRecordingSessionStartTime,  // clear only this session (#407)
+            // The server session that could not be finished (finalize failed
+            // above): removed once this upload has reached the server, so it
+            // is not offered for recovery as a second recording (#650).
+            serverSessionId: serverSessionId || null,
             error: null,
             willAutoSummarize: false // Server will tell us via SUMMARIZING status
         });
+        // From here the queue item stands for the server session; the next
+        // recording opens a session of its own.
+        if (serverSessionId) _resetServerSessionState();
 
         // Release the in-memory audio resources so the recording view does not
         // keep showing the old waveform, but DO NOT clear the IndexedDB session
@@ -1557,37 +1624,16 @@ export function useAudio(state, utils) {
             processingProgress.value = 50;
 
             // Parse response
-            const contentType = response.headers.get('content-type') || '';
-            if (!contentType.includes('application/json')) {
-                const text = await response.text();
-                const titleMatch = text.match(/<title>([^<]+)<\/title>/i);
-                throw new Error(titleMatch?.[1] || (utils.t && utils.t('errors.serverErrorStatus', { status: response.status })) || `Server error (${response.status})`);
-            }
-
-            const data = await response.json();
-
-            if (!response.ok || data.error) {
-                throw new Error(data.error || (utils.t && utils.t('errors.processingFailedWithStatus', { status: response.status })) || `Processing failed with status ${response.status}`);
-            }
+            const data = await readIncognitoUploadResponse(response, {
+                httpServerError: (status) => (utils.t && utils.t('errors.serverErrorStatus', { status })) || `Server error (${status})`,
+                httpProcessingError: (status) => (utils.t && utils.t('errors.processingFailedWithStatus', { status })) || `Processing failed with status ${status}`
+            });
 
             processingProgress.value = 80;
             processingMessage.value = (utils.t && utils.t('incognito.processingComplete')) || 'Processing complete';
 
             // Store result in sessionStorage
-            const incognitoData = {
-                id: 'incognito',
-                incognito: true,
-                title: data.title || (utils.t && utils.t('incognito.recordingTitle')) || 'Incognito recording',
-                transcription: data.transcription,
-                summary: data.summary,
-                summary_html: data.summary_html,
-                created_at: data.created_at,
-                original_filename: data.original_filename,
-                file_size: data.file_size,
-                audio_duration_seconds: data.audio_duration_seconds,
-                processing_time_seconds: data.processing_time_seconds,
-                status: 'COMPLETED'
-            };
+            const incognitoData = incognitoRecordingFromResponse(data, () => (utils.t && utils.t('incognito.recordingTitle')) || 'Incognito recording');
 
             IncognitoStorage.saveIncognitoRecording(incognitoData);
             incognitoRecording.value = incognitoData;
@@ -1644,9 +1690,7 @@ export function useAudio(state, utils) {
         // Stop any still-live capture tracks (e.g. discarding while the tab
         // stayed on the finished-review pane with tracks not yet stopped).
         if (activeStreams.value.length > 0) {
-            activeStreams.value.forEach(stream => {
-                try { stream.getTracks().forEach(track => track.stop()); } catch (_) {}
-            });
+            stopStreams(activeStreams.value);
             activeStreams.value = [];
         }
         if (audioBlobURL.value) {
@@ -1656,6 +1700,7 @@ export function useAudio(state, utils) {
         audioChunks.value = [];
         isRecording.value = false;
         if (isPaused) isPaused.value = false;
+        resetSilence();
         recordingTime.value = 0;
         if (recordingInterval.value) clearInterval(recordingInterval.value);
         recordingNotes.value = '';
@@ -1754,6 +1799,17 @@ export function useAudio(state, utils) {
             drawSingleVisualizer(systemAnalyser.value, systemVisualizer.value);
         } else {
             drawSingleVisualizer(analyser.value, visualizer.value);
+        }
+
+        // The silence warning (#706), from the same frame. The loop does not
+        // run while paused; pause and resume reset the monitors.
+        if (isPaused && isPaused.value) return;
+        const now = performance.now();
+        if (recordingMode.value === 'both') {
+            checkSilence('microphone', micAnalyser.value, now);
+            checkSilence('system', systemAnalyser.value, now);
+        } else {
+            checkSilence(recordingMode.value === 'system' ? 'system' : 'microphone', analyser.value, now);
         }
     };
 
@@ -1912,6 +1968,8 @@ export function useAudio(state, utils) {
         cancelPendingMicrophoneSelection,
         isPreparingRecording,
         pendingMicrophoneSelection,
+        micSilent,
+        systemSilent,
         pauseRecording,
         resumeRecording,
         stopRecording,

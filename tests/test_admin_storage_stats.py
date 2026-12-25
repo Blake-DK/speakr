@@ -25,14 +25,14 @@ import pytest
 
 from src.app import app
 from src.database import db
-from src.models import Recording, User
+from src.models import Recording, RecordingAttachment, User
 
 
 @pytest.fixture
 def stats_fixture():
     """Two users with recordings, several with none, one deleted audio file."""
     with app.app_context():
-        tag = f'stats_{os.getpid()}'
+        tag = f'st{os.getpid() % 100000}'
         users, by_name = [], {}
         for name in ('has_files', 'also_has', 'empty1', 'empty2', 'empty3', 'empty4', 'empty5'):
             u = User(username=f'{tag}_{name}', email=f'{tag}_{name}@example.com',
@@ -61,6 +61,7 @@ def stats_fixture():
     yield ids
 
     with app.app_context():
+        RecordingAttachment.query.filter(RecordingAttachment.recording_id.in_(ids['recs'])).delete()
         Recording.query.filter(Recording.id.in_(ids['recs'])).delete(synchronize_session=False)
         User.query.filter(User.id.in_(ids['users'])).delete(synchronize_session=False)
         db.session.commit()
@@ -98,6 +99,26 @@ def test_storage_totals_exclude_audio_that_retention_removed(stats_fixture):
     assert also['recordings_count'] == 1, 'deleted recordings were counted'
 
 
+def test_attachments_count_once_even_without_audio(stats_fixture):
+    from src.services.storage_quota import storage_used
+
+    with app.app_context():
+        first, _, _, removed = stats_fixture['recs']
+        for rid, size in ((first, 10), (first, 20), (removed, 30)):
+            db.session.add(RecordingAttachment(recording_id=rid, filename='slides.pdf',
+                                               file_size=size, locator='local://slides'))
+        db.session.commit()
+        assert storage_used(stats_fixture['admin']) == 8030
+
+    top = {u['username']: u for u in _top_users(app.test_client(), stats_fixture['admin'])}
+    assert top[stats_fixture['tag'] + '_has_files']['storage_used'] == 8030
+    other = top[stats_fixture['tag'] + '_also_has']
+    assert other['storage_used'] == 9030
+    # The count keeps its meaning from before attachments: recordings whose
+    # audio is kept. The recording without audio adds its file to the storage only.
+    assert other['recordings_count'] == 1
+
+
 def test_an_empty_account_reports_zero_rather_than_null(stats_fixture):
     """None would render as 'null bytes' if one reaches the template."""
     client = app.test_client()
@@ -107,27 +128,29 @@ def test_an_empty_account_reports_zero_rather_than_null(stats_fixture):
         assert u['recordings_count'] is not None, u
 
 
-def test_the_ordering_is_null_safe_in_the_compiled_sql():
-    """The structural check, and the one that actually holds the line.
+def test_the_top_users_query_joins_on_live_audio_and_orders_by_a_coalesced_sum(stats_fixture):
+    """The query the route sends, checked as SQL, since SQLite passes the
+    results tests above even with the broken query: the deleted-audio test
+    sits in the outer join's ON clause, and the sort key is coalesced so that
+    PostgreSQL does not put the NULL sums of empty accounts first."""
+    from sqlalchemy import event
 
-    The results tests above run on whatever backend the suite is configured
-    for, which is SQLite by default, and SQLite sorts NULLs last so the broken
-    query passes them. Compiling the ORDER BY and asserting the coalesce is
-    present catches the regression on every backend.
-    """
-    from sqlalchemy.dialects import postgresql
-    import inspect as _inspect
-    import src.api.admin as admin_module
+    statements = []
 
-    source = _inspect.getsource(admin_module.admin_get_stats)
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(' '.join(statement.split()).lower())
 
-    # The predicate must be part of the join, not a WHERE on the outer side.
-    assert 'isouter=True' in source
-    assert 'Recording.audio_deleted_at.is_(None)' in source
-    assert '.filter(Recording.audio_deleted_at.is_(None)) \\\n     .group_by' not in source, (
-        'the deleted-audio test is back in WHERE, which re-selects users with no recordings')
+    with app.app_context():
+        engine = db.engine
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        _top_users(app.test_client(), stats_fixture['admin'])
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
 
-    # And the sort key must be coalesced, or PostgreSQL puts NULLs first.
-    assert 'coalesce' in source, 'the ordering is not NULL-safe'
-    assert '.order_by(storage_used.desc())' in source, (
-        'ordering no longer uses the coalesced expression')
+    [query] = [s for s in statements if ' left outer join recording on ' in s and ' limit ' in s]
+    join = query[query.index(' left outer join recording on '):]
+    assert join.index('recording.audio_deleted_at is null') < join.index(' group by ')
+    # The attachment EXISTS subquery has its own WHERE.
+    assert ' where recording.audio_deleted_at' not in join
+    assert 'order by coalesce(cast(sum(' in query, 'the ordering is not NULL-safe'

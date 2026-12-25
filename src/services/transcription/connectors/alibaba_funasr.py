@@ -7,14 +7,14 @@ Docs: https://help.aliyun.com/zh/model-studio/fun-asr-recorded-speech-recognitio
 
 import json
 import logging
-import os
 import re
 import time
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Set
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from ..base import effective_asr_timeout
 from ..base import (
     BaseTranscriptionConnector,
     TranscriptionCapability,
@@ -27,7 +27,7 @@ from ..exceptions import TranscriptionError, ConfigurationError, ProviderError
 from src.utils.error_body import summarize_error_body
 from src.utils.log_filters import loggable_error, loggable_locator
 
-from src.utils.error_text import describe_body, log_failure
+from src.utils.error_text import log_failure
 logger = logging.getLogger(__name__)
 
 
@@ -47,6 +47,8 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
         TranscriptionCapability.SPEAKER_COUNT_CONTROL,
     }
     PROVIDER_NAME = "funasr"
+    DISPLAY_NAME = "Alibaba FunASR"
+    DESCRIPTION = "Alibaba DashScope FunASR, a submit-and-poll service for long recordings."
 
     SPECIFICATIONS = ConnectorSpecifications(
         max_file_size_bytes=None,
@@ -65,7 +67,7 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                 - model: Model name (default: "fun-asr")
                 - timeout: Transcription timeout in seconds (default: 1800)
                 - poll_interval: Seconds between status polls (default: 10)
-                - diarize: Enable speaker diarization (default: False)
+                - diarize: Enable speaker diarization (default: True)
                 - disfluency_removal_enabled: Filter filler words (default: False)
                 - timestamp_alignment_enabled: Timestamp alignment (default: False)
                 - speaker_count: Speaker count hint (2-100)
@@ -82,7 +84,7 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
         self.model = model
         self._config_timeout = config.get('timeout', 1800)
         self.poll_interval = max(1, int(config.get('poll_interval', 10) or 10))
-        self.default_diarize = config.get('diarize', False)
+        self.default_diarize = config.get('diarize', True)
         self.disfluency_removal_enabled = config.get('disfluency_removal_enabled', False)
         self.timestamp_alignment_enabled = config.get('timestamp_alignment_enabled', False)
         self.speaker_count = config.get('speaker_count', None)
@@ -109,15 +111,9 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
 
     @property
     def timeout(self):
-        """Get timeout with env-var override, falling back to config default."""
-        env_timeout = os.environ.get('ASR_TIMEOUT')
-        if env_timeout:
-            try:
-                return int(env_timeout)
-            except (ValueError, TypeError):
-                pass
-
-        return self._config_timeout
+        """The asr_timeout_seconds setting (saved, else ASR_TIMEOUT in .env),
+        else the timeout of the connector's configuration."""
+        return effective_asr_timeout(self._config_timeout)
 
     def _poll_task_result(self, task_id: str, headers: Dict[str, str]) -> Dict[str, Any]:
         """
@@ -180,7 +176,8 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                                 'output': {
                                     'task_status': 'SUCCEEDED',
                                     'results': [],
-                                    'message': error_msg
+                                    'message': error_msg,
+                                    'no_valid_fragment': True,
                                 }
                             }
 
@@ -346,6 +343,11 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                 output = result_data.get('output', {})
                 results = output.get('results', [])
 
+                if not results and output.get('no_valid_fragment'):
+                    # The task succeeded and found no speech: an empty
+                    # transcript, as for silent audio, not a failure.
+                    return self._parse_transcription_data({'transcripts': []})
+
                 if not results:
                     raise TranscriptionError("FunASR returned empty results")
 
@@ -465,7 +467,8 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                     if not text:
                         continue
 
-                    speaker_num = sentence.get('speaker_id', 0)
+                    # A null speaker_id is read like a missing one
+                    speaker_num = sentence.get('speaker_id') or 0
                     speaker_id = f"SPEAKER_{speaker_num}"
 
                     # Aliyun timestamps are in milliseconds, convert to seconds
@@ -521,6 +524,7 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                 },
                 "api_key": {
                     "type": "string",
+                    "writeOnly": True,
                     "description": "FunASR API key"
                 },
                 "model": {
@@ -535,7 +539,7 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                 },
                 "diarize": {
                     "type": "boolean",
-                    "default": False,
+                    "default": True,
                     "description": "Enable speaker diarization"
                 },
                 "disfluency_removal_enabled": {
@@ -553,6 +557,27 @@ class AlibabaFunASRConnector(BaseTranscriptionConnector):
                     "items": {"type": "string"},
                     "default": [],
                     "description": "Language hint array"
+                },
+                "poll_interval": {
+                    "type": "integer",
+                    "default": 10,
+                    "description": "Seconds between status polls"
+                },
+                "speaker_count": {
+                    "type": "integer",
+                    "default": None,
+                    "description": "Speaker count hint (2-100)"
+                },
+                "vocabulary_id": {
+                    "type": "string",
+                    "default": None,
+                    "description": "Hot-word vocabulary id"
+                },
+                "channel_id": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "default": None,
+                    "description": "Channel indices"
                 }
             }
         }

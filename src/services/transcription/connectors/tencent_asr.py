@@ -15,7 +15,8 @@ from uuid import uuid4
 import httpx
 
 from ..base import (BaseTranscriptionConnector, ConnectorSpecifications,
-                    TranscriptionCapability, TranscriptionResponse, TranscriptionSegment)
+                    TranscriptionCapability, TranscriptionResponse, TranscriptionSegment,
+                    provider_speaker_name, upload_timeout)
 from ..exceptions import ConfigurationError, ProviderError, TranscriptionError
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ TASK_MAX_AGE = 23 * 3600
 
 class TencentASRConnector(BaseTranscriptionConnector):
     PROVIDER_NAME = 'tencent_asr'
+    DISPLAY_NAME = 'Tencent ASR'
+    DESCRIPTION = 'Tencent Cloud speech recognition, authenticated with a SecretId and SecretKey.'
     SUPPORTS_TASK_RESUME = True
     CAPABILITIES = {TranscriptionCapability.DIARIZATION,
                     TranscriptionCapability.TIMESTAMPS, TranscriptionCapability.HOTWORDS}
@@ -53,10 +56,24 @@ class TencentASRConnector(BaseTranscriptionConnector):
         if not (0 < self.poll_interval <= self.poll_timeout <= 10800):
             raise ConfigurationError('Tencent requires 0 < poll_interval <= timeout <= 10800 seconds')
         self.hotword_id = self.config.get('hotword_id', '').strip()
+        self.voiceprint_ids = self._voiceprint_ids(self.config.get('voiceprint_ids'))
         self.default_diarize = self.config.get('diarize', True)
         self.staging_prefix = (self.config.get('staging_prefix') or 'tencent-asr').strip('/')
         if not self.staging_prefix or '..' in self.staging_prefix.split('/'):
             raise ConfigurationError('Tencent staging prefix must be a nonempty object prefix without ..')
+
+    @staticmethod
+    def _voiceprint_ids(value):
+        """The voiceprint IDs of the option: trimmed, without empty entries
+        and repeats, in the order given. The option is a comma-separated
+        string (the admin form and stored profiles) or a list of strings."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = value.split(',')
+        if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+            raise ConfigurationError('Tencent voiceprint IDs must be a comma-separated string or a list of strings')
+        return list(dict.fromkeys(item.strip() for item in value if item.strip()))
 
     def _headers(self, action, body, timestamp):
         date = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d')
@@ -113,6 +130,9 @@ class TencentASRConnector(BaseTranscriptionConnector):
         model = request.model if request.model in MODELS else self.model
         params = {'EngineModelType': model, 'ChannelNum': 1, 'ResTextFormat': 3,
                   'SpeakerDiarization': int(request.diarize or model == MODELS[0])}
+        if request.diarize and model == '16k_zh_en_meeting' and self.voiceprint_ids:
+            params['SpeakerDiarization'] = 3
+            params['SpeakerRoles'] = [{'VoicePrintId': value} for value in self.voiceprint_ids]
         words = []
         if request.hotwords:
             given = list(dict.fromkeys(w.strip() for w in request.hotwords.split(',') if w.strip()))
@@ -185,7 +205,8 @@ class TencentASRConnector(BaseTranscriptionConnector):
     def transcribe(self, request):
         params = self._parameters(request)
         saved = request.provider_task or {}
-        with httpx.Client(timeout=httpx.Timeout(60, connect=15), follow_redirects=False) as client:
+        # A file up to INLINE_LIMIT goes out base64-encoded in the request body (#795).
+        with httpx.Client(timeout=upload_timeout(connect=15.0), follow_redirects=False) as client:
             task_id = saved.get('task_id')
             if saved.get('submitting') and not task_id:
                 # A retry of a job whose submission had no clear outcome:
@@ -275,7 +296,12 @@ class TencentASRConnector(BaseTranscriptionConnector):
                 continue
             speaker_id = item.get('SpeakerId')
             speaker = f'SPEAKER_{speaker_id:02d}' if diarize and isinstance(speaker_id, int) and speaker_id >= 0 else None
+            matched = (diarize and model == '16k_zh_en_meeting'
+                       and item.get('SpeakerVoicePrintId') in self.voiceprint_ids)
+            # A role name that is not a name (empty, a diarization label)
+            # leaves the segment with its anonymous label.
             segments.append(TranscriptionSegment(text=text, speaker=speaker,
+                            identified_speaker=provider_speaker_name(item.get('SpeakerRoleName')) if matched else None,
                             start_time=item['StartMs'] / 1000 if item.get('StartMs') is not None else None,
                             end_time=item['EndMs'] / 1000 if item.get('EndMs') is not None else None))
         return TranscriptionResponse(
@@ -289,7 +315,23 @@ class TencentASRConnector(BaseTranscriptionConnector):
 
     @classmethod
     def get_config_schema(cls):
-        return {'type': 'object', 'required': ['secret_id', 'secret_key'], 'properties': {
-            'secret_id': {'type': 'string'}, 'secret_key': {'type': 'string', 'writeOnly': True},
-            'model': {'type': 'string', 'enum': list(MODELS), 'default': MODELS[0]},
-            'hotword_id': {'type': 'string'}, 'timeout': {'type': 'number', 'default': 1800}}}
+        return {
+            'type': 'object',
+            'required': ['secret_id', 'secret_key'],
+            'properties': {
+                'secret_id': {'type': 'string', 'description': 'Tencent SecretId'},
+                'secret_key': {'type': 'string', 'writeOnly': True, 'description': 'Tencent SecretKey'},
+                'model': {'type': 'string', 'enum': list(MODELS), 'default': MODELS[0],
+                          'description': 'Tencent ASR engine model'},
+                'voiceprint_ids': {'type': 'string', 'default': '',
+                                   'description': 'Comma-separated IDs of voiceprints enrolled in the Tencent account. '
+                                                  'For these voices the meeting engine returns the enrolled name. '
+                                                  'Role recognition is billed by Tencent.'},
+                'hotword_id': {'type': 'string', 'default': '', 'description': 'Hotword list id'},
+                'timeout': {'type': 'number', 'default': 1800, 'description': 'Request timeout in seconds'},
+                'poll_interval': {'type': 'number', 'default': 5, 'description': 'Seconds between status polls'},
+                'diarize': {'type': 'boolean', 'default': True, 'description': 'Enable speaker diarization'},
+                'staging_prefix': {'type': 'string', 'default': 'tencent-asr',
+                                   'description': 'Object storage staging prefix'},
+            },
+        }

@@ -12,6 +12,8 @@ import wave
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app
@@ -51,10 +53,10 @@ def _run(tmp_path, was_converted, was_compressed):
     connector = _Connector()
     registry = SimpleNamespace(get_active_connector=lambda: connector)
     with app.app_context(), \
-         patch("src.services.transcription.get_registry", return_value=registry), \
+         patch("src.services.transcription.registry.get_registry", return_value=registry), \
          patch.object(proc, "convert_if_needed", side_effect=convert), \
          patch.object(proc.chunking_service, "needs_chunking", return_value=False), \
-         patch.object(proc, "client", None):
+         patch.object(proc.llm_config, "is_configured", return_value=False):
         result = proc.transcribe_incognito(str(upload), "visit.wav", language="en")
     assert result["error"] is None
     assert connector.sent == [str(derived)]
@@ -67,11 +69,7 @@ def test_compressed_copy_of_a_lossless_upload_is_removed(tmp_path):
     assert upload.exists()          # the upload itself is removed by the route
 
 
-def test_remuxed_copy_is_removed(tmp_path):
-    _, derived = _run(tmp_path, was_converted=False, was_compressed=False)
-    assert not derived.exists()
-
-
-def test_converted_copy_is_removed(tmp_path):
-    _, derived = _run(tmp_path, was_converted=True, was_compressed=False)
+@pytest.mark.parametrize('was_converted', [False, True], ids=['remuxed copy', 'converted copy'])
+def test_derived_copy_is_removed(tmp_path, was_converted):
+    _, derived = _run(tmp_path, was_converted=was_converted, was_compressed=False)
     assert not derived.exists()

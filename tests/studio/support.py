@@ -15,7 +15,7 @@ from flask.testing import FlaskClient
 
 from src.app import app, db
 from src.models import (Folder, Group, GroupMembership, InternalShare, ProcessingJob, Recording, RecordingTag,
-                        SharedRecordingState, User)
+                        SharedRecordingState, SystemSetting, User)
 from src.studio.models import (StudioAdminGrant, StudioAdminProject, StudioChat, StudioDocument, StudioMaterial,
                                StudioMessage, StudioProject, StudioProjectMember, StudioProjectVisit,
                                StudioVoiceReference)
@@ -126,19 +126,25 @@ class World:
 @pytest.fixture
 def world():
     with app.app_context():
+        # Projects are folders, so the site setting Folders is on wherever the add-on runs
+        # (STUDIO.md); a new database has it off.
+        folders = SystemSetting.get_setting('enable_folders', False)
+        SystemSetting.set_setting('enable_folders', 'true', setting_type='boolean')
         made = World()
         try:
             yield made
         finally:
             made.cleanup()
+            SystemSetting.set_setting('enable_folders', 'true' if folders else 'false', setting_type='boolean')
 
 
 def _sharing_modules():
     """Every module that reads ENABLE_INTERNAL_SHARING as a hot-applied setting."""
     found = [sys.modules['src.app']]
     for module in list(sys.modules.values()):
-        names = getattr(module, '__dict__', {}).get('_SYSTEM_SETTING_MAP')
-        if isinstance(names, dict) and 'ENABLE_INTERNAL_SHARING' in names and module not in found:
+        # The names a module serves through system_settings.module_attributes.
+        names = getattr(getattr(module, '__dict__', {}).get('__getattr__'), 'hot_names', ())
+        if 'ENABLE_INTERNAL_SHARING' in names and module not in found:
             found.append(module)
     return found
 

@@ -1,6 +1,7 @@
 """Tag writes in API v1 (mailr spec section 8).
 
-POST needs edit access; PUT sets the tags exactly; a group tag that shares
+POST and PUT follow the rule of the web app (a personal tag of one's own
+needs view access, a group tag the group rule); PUT sets the tags exactly; a group tag that shares
 the recording shares it the same way as the web app, and a scoped token
 needs the share scope for that. GET /tags?name= finds a tag by name.
 
@@ -16,8 +17,6 @@ from datetime import datetime
 from unittest.mock import patch
 
 import pytest
-from flask import g, has_app_context
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,14 +25,9 @@ from src.models import (APIToken, Group, GroupMembership, InternalShare, Recordi
                         SharedRecordingState, Tag, User, Webhook, WebhookDelivery)
 from src.utils.token_auth import hash_token
 
+from tests.support import LoginClient as _Client
+
 app.config["WTF_CSRF_ENABLED"] = False
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        if has_app_context():
-            g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
 
 
 @pytest.fixture
@@ -105,11 +99,21 @@ def _shared_with(world):
         return {(s.shared_with_user_id, s.source_type) for s in InternalShare.query.filter_by(recording_id=world["rec"])}
 
 
-def test_a_view_only_recipient_cannot_add_tags(world):
+def test_a_view_only_recipient_adds_only_their_own_personal_tag(world):
+    # The viewer administers the group, but a group tag needs edit access
+    with app.app_context():
+        db.session.add(GroupMembership(group_id=world["group"], user_id=world["viewer"], role="admin"))
+        db.session.commit()
+    url = f"/api/v1/recordings/{world['rec']}/tags"
     with app.test_client() as c:
-        resp = c.post(f"/api/v1/recordings/{world['rec']}/tags", json={"tag_ids": [world["foreign"]]},
-                      headers=_h(world, "viewer"))
-    assert resp.status_code == 403 and world["foreign"] not in _tags(world)
+        own = c.post(url, json={"tag_ids": [world["foreign"]]}, headers=_h(world, "viewer"))
+        group = c.post(url, json={"tag_ids": [world["team"]]}, headers=_h(world, "viewer"))
+        others = c.post(url, json={"tag_ids": [world["b"]]}, headers=_h(world, "viewer"))
+    assert own.status_code == 200 and [t["id"] for t in own.get_json()["added_tags"]] == [world["foreign"]]
+    assert group.get_json()["added_tags"] == [] and group.get_json()["errors"]
+    assert others.get_json()["added_tags"] == [] and others.get_json()["errors"]
+    assert _tags(world) == [world["a"], world["foreign"]]
+    assert (world["member"], "group_tag") not in _shared_with(world)
 
 
 def test_put_replaces_in_order_and_reports(world):
@@ -196,3 +200,99 @@ def test_find_a_tag_by_name(world):
         found = c.get(f"/api/v1/tags?name=followed UP {world['suffix']}", headers=_h(world, "write")).get_json()["tags"]
         none = c.get("/api/v1/tags?name=nothing-like-this", headers=_h(world, "write")).get_json()["tags"]
     assert [t["id"] for t in found] == [world["a"]] and none == []
+
+
+def test_the_tag_list_shows_the_auto_share_settings(world):
+    with app.test_client() as c:
+        c.put(f"/api/v1/tags/{world['team']}", json={"share_with_group_lead": False}, headers=_h(world, "share"))
+        tags = {t["id"]: t for t in c.get("/api/v1/tags", headers=_h(world, "write")).get_json()["tags"]}
+    team, personal = tags[world["team"]], tags[world["a"]]
+    assert team["group_name"] == f"team-{world['suffix']}"
+    assert team["auto_share_on_apply"] is True and team["share_with_group_lead"] is False
+    assert personal["group_name"] is None and "auto_share_on_apply" in personal
+
+
+def test_v1_tag_persists_processing_defaults_and_retention(world):
+    with app.test_client() as c:
+        created = c.post(
+            "/api/v1/tags",
+            json={
+                "name": f"full-tag-{world['suffix']}",
+                "color": "#10B981",
+                "default_transcription_model": "whisper-large-v3",
+                "default_hotwords": "Speakr, Ambrose",
+                "default_initial_prompt": "Technical architecture review.",
+                "retention_days": 90,
+            },
+            headers=_h(world, "full"),
+        )
+        assert created.status_code == 201
+        body = created.get_json()
+        assert body["default_transcription_model"] == "whisper-large-v3"
+        assert body["default_hotwords"] == "Speakr, Ambrose"
+        assert body["default_initial_prompt"] == "Technical architecture review."
+        assert body["retention_days"] == 90
+        assert body["protect_from_deletion"] is False
+        assert body["is_auto_process"] is False
+
+        tag_id = body["id"]
+        updated = c.put(
+            f"/api/v1/tags/{tag_id}",
+            json={
+                "default_transcription_model": "whisper-medium",
+                "default_hotwords": "UpdatedTerm",
+                "default_initial_prompt": "",
+                "retention_days": -1,
+            },
+            headers=_h(world, "full"),
+        )
+        assert updated.status_code == 200
+        ubody = updated.get_json()["tag"]
+        assert ubody["default_transcription_model"] == "whisper-medium"
+        assert ubody["default_hotwords"] == "UpdatedTerm"
+        assert ubody["default_initial_prompt"] is None
+        assert ubody["retention_days"] == -1
+        assert ubody["protect_from_deletion"] is True
+
+        listed = {t["id"]: t for t in c.get("/api/v1/tags", headers=_h(world, "full")).get_json()["tags"]}
+        assert listed[tag_id]["default_transcription_model"] == "whisper-medium"
+        assert listed[tag_id]["default_hotwords"] == "UpdatedTerm"
+        assert listed[tag_id]["retention_days"] == -1
+        assert listed[tag_id]["protect_from_deletion"] is True
+
+
+def test_v1_tag_is_auto_process_respects_server_flag_and_capabilities(world, monkeypatch):
+    from src.api import tags as tags_mod
+    monkeypatch.setattr(tags_mod, "ENABLE_AUTO_PROCESSING", False)
+    monkeypatch.setenv("ENABLE_AUTO_PROCESSING", "false")
+    monkeypatch.setenv("ENABLE_AUTO_EXPORT", "false")
+
+    with app.test_client() as c:
+        caps = c.get("/api/v1/capabilities", headers=_h(world, "write")).get_json()["features"]
+        assert caps["auto_export"] is False
+        assert caps["auto_processing"] is False
+
+        refused = c.post(
+            "/api/v1/tags",
+            json={"name": f"auto-off-{world['suffix']}", "is_auto_process": True},
+            headers=_h(world, "write"),
+        )
+        assert refused.status_code == 400
+        assert refused.get_json()["code"] == "auto_processing_disabled"
+
+    monkeypatch.setenv("ENABLE_AUTO_PROCESSING", "true")
+    monkeypatch.setenv("ENABLE_AUTO_EXPORT", "true")
+    monkeypatch.setattr(tags_mod, "_ensure_auto_process_folder", lambda tag, user: (True, "/tmp/mock"))
+
+    with app.test_client() as c:
+        caps = c.get("/api/v1/capabilities", headers=_h(world, "write")).get_json()["features"]
+        assert caps["auto_export"] is True
+        assert caps["auto_processing"] is True
+
+        ok = c.post(
+            "/api/v1/tags",
+            json={"name": f"auto-on-{world['suffix']}", "is_auto_process": True},
+            headers=_h(world, "write"),
+        )
+        assert ok.status_code == 201
+        assert ok.get_json()["is_auto_process"] is True

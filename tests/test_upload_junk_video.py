@@ -27,13 +27,9 @@ from src.utils.ffprobe import (
     probe, probe_rejected_input,
 )
 import src.tasks.processing as proc
+from tests.support import needs_ffmpeg_ffprobe as needs_ffmpeg
 
 app.config["WTF_CSRF_ENABLED"] = False
-
-needs_ffmpeg = pytest.mark.skipif(
-    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
-    reason="ffmpeg and ffprobe are not installed",
-)
 
 JUNK = b"This is not a video, only text with a video extension.\n" * 64
 
@@ -257,9 +253,9 @@ def _incognito(user_id, payload, filename):
     with client.session_transaction() as sess:
         sess["_user_id"] = str(user_id)
     with patch("src.api.recordings.ENABLE_INCOGNITO_MODE", True), \
-         patch("src.services.transcription.get_registry", return_value=registry), \
+         patch("src.services.transcription.registry.get_registry", return_value=registry), \
          patch.object(proc, "VIDEO_PASSTHROUGH_ASR", True), \
-         patch.object(proc, "chunking_service", None), patch.object(proc, "client", None):
+         patch.object(proc, "chunking_service", None), patch.object(proc.llm_config, "is_configured", return_value=False):
         resp = client.post("/api/recordings/incognito",
                            data={"file": (io.BytesIO(payload), filename)},
                            content_type="multipart/form-data")

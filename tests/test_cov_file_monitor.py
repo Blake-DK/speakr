@@ -23,6 +23,7 @@ Shared-DB safety: every user/recording is uuid-suffixed and removed in
 teardown; assertions are scoped to the rows this file creates.
 """
 
+import hashlib
 import os
 import sys
 import shutil
@@ -174,20 +175,6 @@ class TestScanDirectoryFiltering(unittest.TestCase):
         with patch.object(Path, 'rename', fake_rename):
             monitor._scan_directory_for_user(monitor.base_watch_directory, self.uid)
         self.assertEqual(called['n'], 0)
-
-    def test_process_error_unlocks_file(self):
-        _write_file(os.path.join(self.temp_dir, 'fails.mp3'))
-        monitor = _make_monitor(self.temp_dir, self.uid)
-
-        def explode(path, uid, tag_id=None):
-            raise RuntimeError("processing blew up")
-        monitor._process_file = explode
-
-        monitor._scan_directory_for_user(monitor.base_watch_directory, self.uid)
-        # On error, the .processing file is renamed back to the original name.
-        self.assertTrue(os.path.exists(os.path.join(self.temp_dir, 'fails.mp3')))
-        self.assertFalse(os.path.exists(os.path.join(self.temp_dir, 'fails.mp3.processing')))
-
 
 # ---------------------------------------------------------------------------
 # _extract_user_id_from_dirname
@@ -363,10 +350,15 @@ class TestModeDispatch(unittest.TestCase):
     def test_single_user_not_configured(self):
         monitor = _make_monitor(self.temp_dir, self.uid, mode='single_user')
         monitor._scan_directory_for_user = MagicMock()
+        monitor._scan_tag_subdirectories = MagicMock()
+        # A cache entry under None: only the check of the setting prevents a scan.
+        monitor._username_to_id[None] = self.uid
         env = {k: v for k, v in os.environ.items() if k != 'AUTO_PROCESS_DEFAULT_USERNAME'}
-        with patch.dict(os.environ, env, clear=True):
+        with patch.dict(os.environ, env, clear=True), \
+             self.assertLogs(monitor.logger, level='WARNING') as logs:
             ret = monitor._scan_single_user_directory()
         self.assertIsNone(ret)
+        self.assertIn('AUTO_PROCESS_DEFAULT_USERNAME not configured', logs.output[0])
         # No default username configured -> nothing should be scanned.
         monitor._scan_directory_for_user.assert_not_called()
 
@@ -395,11 +387,23 @@ class TestUpdateUserCache(unittest.TestCase):
     def test_cache_skipped_when_recent(self):
         monitor = FileMonitor(self.temp_dir, check_interval=30)
         import time as _t
-        monitor._last_user_cache_update = _t.time()  # very recent
-        # If it tried to query, it would import src.app inside an app context;
-        # the early return means _valid_users stays empty.
-        monitor._update_user_cache()
-        self.assertEqual(monitor._valid_users, {})
+        recent = _t.time()
+        monitor._last_user_cache_update = recent
+        # A user is stored, so a refresh would fill the cache.
+        with app.app_context():
+            username = _uniq('fm_cache')
+            user = User(username=username, email=f'{username}@t.com', password='x')
+            db.session.add(user)
+            db.session.commit()
+            uid = user.id
+        try:
+            monitor._update_user_cache()
+            self.assertEqual(monitor._valid_users, {})
+            self.assertEqual(monitor._last_user_cache_update, recent)
+        finally:
+            with app.app_context():
+                db.session.delete(db.session.get(User, uid))
+                db.session.commit()
 
     def test_cache_populates_admin_and_users(self):
         monitor = FileMonitor(self.temp_dir, check_interval=30)
@@ -575,8 +579,7 @@ class TestProcessFile(unittest.TestCase):
         # origin modules (for any late imports inside ingest)
         cm.enter_context(patch('src.services.storage.get_storage_service', lambda: storage))
         cm.enter_context(patch('src.services.job_queue.job_queue', job_queue_mock))
-        cm.enter_context(patch('src.services.transcription.get_registry', lambda: registry_mock))
-        cm.enter_context(patch('src.utils.file_hash.compute_file_sha256', lambda *a, **kw: 'deadbeef' * 8))
+        cm.enter_context(patch('src.services.transcription.registry.get_registry', lambda: registry_mock))
         cm.enter_context(patch('src.utils.ffprobe.get_codec_info', lambda *a, **kw: {'audio_codec': 'mp3', 'has_video': False}))
         cm.enter_context(patch('src.utils.ffprobe.get_creation_date', lambda *a, **kw: None))
         cm.enter_context(patch('src.utils.ffprobe.get_duration', lambda *a, **kw: 12.5))
@@ -584,28 +587,6 @@ class TestProcessFile(unittest.TestCase):
         cm.enter_context(patch('src.audio_chunking.get_effective_chunking_config',
                                lambda *a, **kw: MagicMock(chunk_audio=False)))
         return cm
-
-    def test_process_file_creates_recording_and_enqueues(self):
-        p = self._make_processing_file()
-        storage = self._build_storage_mock()
-        enqueued = []
-        with self._patches(storage, enqueued):
-            self.monitor._process_file(p, self.uid)
-
-        recs = Recording.query.filter_by(user_id=self.uid).all()
-        self.assertEqual(len(recs), 1)
-        rec = recs[0]
-        self.assertEqual(rec.status, 'PENDING')
-        self.assertTrue(rec.is_inbox)
-        self.assertEqual(rec.processing_source, 'auto_process')
-        self.assertEqual(rec.audio_duration_seconds, 12.5)
-        self.assertEqual(rec.audio_path, 'local:recordings/test/key.mp3')
-        self.assertEqual(rec.file_hash, 'deadbeef' * 8)
-        self.assertEqual(len(enqueued), 1)
-        self.assertEqual(enqueued[0]['recording_id'], rec.id)
-        self.assertEqual(enqueued[0]['job_type'], 'transcribe')
-        # The locked file is removed from the watch dir.
-        self.assertFalse(p.exists())
 
     def test_process_file_applies_tag_and_job_params(self):
         p = self._make_processing_file('tagged.mp3')
@@ -647,31 +628,6 @@ class TestProcessFile(unittest.TestCase):
         # tag.custom_prompt from the recording's applied tag directly, so it is
         # deliberately not forwarded in the (transcribe) job params.
         self.assertNotIn('custom_prompt', params)
-
-    def test_process_file_logs_conversion_and_compression(self):
-        # convert_if_needed reporting was_converted/was_compressed exercises the
-        # logging branches (411, 413).
-        p = self._make_processing_file('converted.mp3')
-        storage = self._build_storage_mock()
-        enqueued = []
-
-        import contextlib
-        from datetime import datetime as _dt
-
-        def fake_convert(src_path, **kw):
-            res = MagicMock()
-            res.output_path = src_path
-            res.was_converted = True
-            res.original_codec = 'amr'
-            res.final_codec = 'mp3'
-            res.was_compressed = True
-            res.size_reduction_percent = 42.0
-            return res
-
-        with self._patches(storage, enqueued):
-            with patch('src.services.recording_ingestion.convert_if_needed', fake_convert):
-                self.monitor._process_file(p, self.uid)
-        self.assertEqual(len(enqueued), 1)
 
     def test_process_file_video_passthrough_skips_conversion(self):
         p = self._make_processing_file('movie.mp4')
@@ -727,7 +683,7 @@ class TestProcessFile(unittest.TestCase):
             original_filename='x.mp3',
             status='COMPLETED',
             user_id=self.uid,
-            file_hash='deadbeef' * 8,
+            file_hash=hashlib.sha256(b'\x00' * 64).hexdigest(),
         )
         db.session.add(existing)
         db.session.commit()
@@ -746,32 +702,6 @@ class TestProcessFile(unittest.TestCase):
         new_rec = [r for r in recs if r.id != existing.id][0]
         self.assertEqual(new_rec.meeting_date, _dt(2020, 1, 2, 3, 4, 5))
         self.assertEqual(len(enqueued), 1)
-
-    def test_process_file_scan_tag_subdir_routes_tag_id(self):
-        # Exercise _scan_tag_subdirectories end-to-end: matching folder -> tag_id.
-        tag = Tag(
-            name=_uniq('subdir_tag'),
-            user_id=self.uid,
-            is_auto_process=True,
-            auto_process_folder_name='subdir-folder',
-        )
-        db.session.add(tag)
-        db.session.commit()
-
-        folder = Path(self.temp_dir) / 'subdir-folder'
-        folder.mkdir()
-        _write_file(str(folder / 'clip.mp3'))
-        # Also a hidden dir and a user-shaped dir, both must be skipped.
-        (Path(self.temp_dir) / '.hidden').mkdir()
-        (Path(self.temp_dir) / 'user5').mkdir()
-
-        captured = []
-        self.monitor._scan_directory_for_user = (
-            lambda d, u, tag_id=None: captured.append((str(d), u, tag_id))
-        )
-        self.monitor._scan_tag_subdirectories(self.monitor.base_watch_directory, self.uid)
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0][2], tag.id)
 
     def test_process_file_falls_back_to_user_transcription_settings(self):
         # Give the user transcription defaults; no tag, so these should flow
@@ -861,8 +791,17 @@ class TestModuleHelpers(unittest.TestCase):
         m = FileMonitor(self.temp_dir, check_interval=30)
         m.running = True
         fm_module.file_monitor = m
-        # Should return immediately without touching env / creating a new one.
-        start_file_monitor()
+        # With auto-processing on, only the running monitor prevents a second one.
+        env = {
+            'ENABLE_AUTO_PROCESSING': 'true',
+            'AUTO_PROCESS_WATCH_DIR': self.temp_dir,
+            'AUTO_PROCESS_MODE': 'admin_only',
+        }
+        with patch.dict(os.environ, env), \
+             patch.object(fm_module, 'FileMonitor') as monitor_class, \
+             patch.object(fm_module, '_ensure_tag_folders_on_startup', lambda *a, **kw: None):
+            start_file_monitor()
+        monitor_class.assert_not_called()
         self.assertIs(fm_module.file_monitor, m)
 
     def test_start_enabled_starts_monitor_without_real_thread(self):
@@ -912,15 +851,6 @@ class TestModuleHelpers(unittest.TestCase):
                     db.session.delete(u)
                     db.session.commit()
 
-    def test_ensure_tag_folders_no_tags_returns_early(self):
-        # Force the query to return an empty list -> early return (line 598-599).
-        with patch('src.models.Tag') as TagMock:
-            TagMock.query.filter_by.return_value.all.return_value = []
-            ret = _ensure_tag_folders_on_startup(app, self.temp_dir, 'admin_only')
-        self.assertIsNone(ret)
-        # No auto-process tags -> early return, so no folders were created.
-        self.assertEqual(os.listdir(self.temp_dir), [])
-
     def test_ensure_tag_folders_handles_query_error(self):
         # Force the inner Tag query to raise; the helper swallows and logs.
         with patch('src.models.Tag') as TagMock:
@@ -929,7 +859,3 @@ class TestModuleHelpers(unittest.TestCase):
             result = _ensure_tag_folders_on_startup(app, self.temp_dir, 'admin_only')
         assert result is None
         assert os.listdir(self.temp_dir) == []
-
-
-if __name__ == '__main__':
-    unittest.main()

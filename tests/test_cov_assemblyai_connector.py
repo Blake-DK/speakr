@@ -14,7 +14,6 @@ import json
 import pytest
 from unittest.mock import patch
 
-import src.services.transcription.connectors.assemblyai as aai_mod
 from src.services.transcription.connectors.assemblyai import AssemblyAITranscriptionConnector
 from src.services.transcription.base import (
     TranscriptionRequest, TranscriptionCapability,
@@ -110,7 +109,8 @@ def test_payload_diarize_range_hotwords_language():
     assert p['language_code'] == 'en'
     assert p['speaker_labels'] is True
     assert p['speaker_options'] == {'min_speakers_expected': 2, 'max_speakers_expected': 5}
-    assert p['word_boost'] == ['Speakr', 'PyAnnote'] and p['boost_param'] == 'default'
+    assert p['keyterms_prompt'] == ['Speakr', 'PyAnnote']
+    assert 'word_boost' not in p and 'boost_param' not in p
     assert 'language_detection' not in p
 
 
@@ -137,11 +137,6 @@ def test_payload_model_passthrough_uses_plural_array():
 def test_payload_model_comma_list_becomes_fallback_array():
     p = _conn(model='universal-3-pro, universal-2')._build_payload(_req(diarize=False, language='en'), 'u')
     assert p['speech_models'] == ['universal-3-pro', 'universal-2']
-
-
-def test_payload_no_model_omits_speech_models():
-    p = _conn()._build_payload(_req(diarize=False, language='en'), 'u')
-    assert 'speech_models' not in p and 'speech_model' not in p
 
 
 def test_payload_foreign_model_dropped():

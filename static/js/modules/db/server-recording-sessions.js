@@ -32,10 +32,18 @@ function csrfToken() {
 
 /** Persist the active session id so we can resume after refresh. */
 function rememberActiveSession(sessionId, mimeType) {
+    let ownerId = null;
+    try {
+        const el = typeof document !== 'undefined' && document.getElementById ? document.getElementById('app') : null;
+        ownerId = (el && el.dataset && el.dataset.currentUserId) || null;
+    } catch (_) { ownerId = null; }
     try {
         localStorage.setItem(PENDING_KEY, JSON.stringify({
             session_id: sessionId,
             mime_type: mimeType,
+            // The account that opened it; another account signing in on
+            // this browser forgets the pointer (#650).
+            owner_id: ownerId,
             stamped_at: Date.now(),
         }));
     } catch (_) { /* private mode: best-effort */ }
@@ -119,6 +127,32 @@ export async function uploadChunk(sessionId, chunkIndex, blob) {
 }
 
 /**
+ * After a reload: send the parts of the recording that are still in this
+ * browser and not on the server. The session had ended, or the server could
+ * not be reached, when they were recorded.
+ *
+ * `local` is the crash-recovery copy (recording-persistence.js). Its chunk
+ * `index` counts from 0; serverStartIndex is the number the first of them has
+ * on the server. Only parts that follow the last one on the server without a
+ * gap are sent. Throws when a part cannot be sent; the copy is not changed.
+ * Returns the number of parts on the server and the bytes added.
+ */
+export async function sendWaitingParts(sessionId, local, chunkCount) {
+    let count = chunkCount || 0;
+    let bytes = 0;
+    if (!local || local.serverSessionId !== sessionId || !Array.isArray(local.chunks)) return { chunkCount: count, bytes };
+    const first = local.serverStartIndex || 1;
+    for (const chunk of [...local.chunks].sort((a, b) => a.index - b.index)) {
+        const number = first + chunk.index;
+        if (number !== count + 1) continue;
+        await uploadChunk(sessionId, number, new Blob([chunk.data], { type: local.mimeType || 'audio/webm' }));
+        count = number;
+        bytes += chunk.size || 0;
+    }
+    return { chunkCount: count, bytes };
+}
+
+/**
  * GET /upload/session/{id}  →  status payload from the server.
  */
 export async function getSessionStatus(sessionId) {
@@ -175,6 +209,29 @@ export async function abortSession(sessionId) {
     throw new Error(body?.error || t('errors.recordingAbortFailed', { status: resp.status }, `Abort failed (HTTP ${resp.status})`));
 }
 
+/**
+ * Remove a session whose recording reached the server another way: in one
+ * piece through POST /upload after finalize failed, offline at Stop (#650).
+ * DELETE as abortSession, but the remembered pointer is forgotten only when
+ * it still names this session: the upload may finish while the next
+ * recording, with a session of its own, is under way.
+ */
+export async function discardSession(sessionId) {
+    if (!sessionId) return { ok: true };
+    const remembered = getRememberedSession();
+    const resp = await fetch(`${SESSION_BASE}/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: { 'X-CSRFToken': csrfToken() },
+    });
+    if (resp.status === 204 || resp.status === 404) {
+        if (remembered && remembered.session_id === sessionId) forgetActiveSession();
+        return { ok: true };
+    }
+    const body = await safeJson(resp);
+    throw new Error(body?.error || t('errors.recordingAbortFailed', { status: resp.status }, `Abort failed (HTTP ${resp.status})`));
+}
+
 async function safeJson(resp) {
     try { return await resp.json(); } catch (_) { return null; }
 }
@@ -185,13 +242,16 @@ async function safeJson(resp) {
  *
  * Returns a queue helper that callers (audio composable's
  * MediaRecorder.ondataavailable) push blobs into. Chunks POST in order;
- * failures retry with exponential backoff (1s, 2s, 4s, 8s, 16s, capped
- * at 30s, max 6 attempts) and the queue blocks subsequent chunks until
- * the head succeeds — preserving on-disk ordering on the server.
+ * failures retry with exponential backoff (1s, 2s, 4s, 8s, 16s, then every
+ * 30s) and the queue blocks subsequent chunks until the head succeeds,
+ * which keeps the order on the server. A chunk is never skipped: a recording
+ * assembled without it would lose that audio without a message. After a stop,
+ * drain() gives up once a chunk has failed maxAttempts times, and the caller
+ * uploads the recording another way.
  *
  *  const uploader = createUploader(sessionId);
  *  recorder.ondataavailable = (e) => uploader.enqueue(e.data);
- *  await uploader.drain();      // optional: wait for backlog to clear
+ *  await uploader.drain();      // wait for the backlog; rejects when it cannot be sent
  *  uploader.getBacklog();       // number of pending chunks
  *  uploader.lastError();        // most recent network/server error
  */
@@ -209,9 +269,13 @@ export function createUploader(sessionId, opts = {}) {
     let nextIndex = opts.startIndex && opts.startIndex > 1 ? opts.startIndex : 1;
     let pumpRunning = false;
     let lastErrorObj = null;
-    let drainResolvers = [];
+    let drainWaiters = [];     // [{resolve, reject}]
+    let wake = null;           // ends the current backoff at once
 
-    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const sleep = (ms) => new Promise(r => {
+        const timer = setTimeout(r, ms);
+        wake = () => { clearTimeout(timer); r(); };
+    });
     const backoff = (attempts) => Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempts));
 
     async function pump() {
@@ -249,29 +313,19 @@ export function createUploader(sessionId, opts = {}) {
                         continue;
                     }
 
-                    if (head.attempts >= maxAttempts) {
-                        // Give up on this chunk; surface the error so the
-                        // caller can decide (typically: pause recording and
-                        // surface a banner).
-                        onError({
-                            error: e,
-                            chunkIndex: indexForThis,
-                            droppedFromQueue: true,
-                        });
-                        queue.shift();
-                        nextIndex++;
-                        continue;
-                    }
-
-                    onError({ error: e, chunkIndex: indexForThis, droppedFromQueue: false });
+                    onError({ error: e, chunkIndex: indexForThis });
+                    // The recording has ended and somebody waits: the queue is
+                    // kept, so a later drain() tries again.
+                    if (drainWaiters.length && head.attempts >= maxAttempts) break;
                     await sleep(backoff(head.attempts));
+                    wake = null;
                 }
             }
         } finally {
             pumpRunning = false;
-            const resolvers = drainResolvers;
-            drainResolvers = [];
-            resolvers.forEach(r => r());
+            const waiters = drainWaiters;
+            drainWaiters = [];
+            waiters.forEach(w => (queue.length === 0 ? w.resolve() : w.reject(lastErrorObj)));
         }
     }
 
@@ -283,7 +337,11 @@ export function createUploader(sessionId, opts = {}) {
         },
         drain() {
             if (queue.length === 0 && !pumpRunning) return Promise.resolve();
-            return new Promise(resolve => { drainResolvers.push(resolve); });
+            return new Promise((resolve, reject) => {
+                drainWaiters.push({ resolve, reject });
+                if (wake) wake();
+                pump();
+            });
         },
         getBacklog() { return queue.length; },
         lastError() { return lastErrorObj; },

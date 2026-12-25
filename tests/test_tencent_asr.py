@@ -69,10 +69,28 @@ def test_off_toggle_and_model_override(connector):
 @pytest.mark.parametrize('config', [{}, {'secret_id': 'a'},
     {'secret_id': 'a', 'secret_key': 'b', 'model': 'whisper'},
     {'secret_id': 'a', 'secret_key': 'b', 'timeout': 'nan'},
-    {'secret_id': 'a', 'secret_key': 'b', 'poll_interval': 0}])
+    {'secret_id': 'a', 'secret_key': 'b', 'poll_interval': 0},
+    {'secret_id': 'a', 'secret_key': 'b', 'voiceprint_ids': 7},
+    {'secret_id': 'a', 'secret_key': 'b', 'voiceprint_ids': True},
+    {'secret_id': 'a', 'secret_key': 'b', 'voiceprint_ids': {'vp1': 'A'}},
+    {'secret_id': 'a', 'secret_key': 'b', 'voiceprint_ids': ['vp1', 2]},
+    {'secret_id': 'a', 'secret_key': 'b', 'voiceprint_ids': ['vp1', None]}])
 def test_invalid_config(config):
     with pytest.raises(ConfigurationError):
         mod.TencentASRConnector(config)
+
+
+@pytest.mark.parametrize('value, ids', [
+    (None, []), ('', []), (' , ,', []), ([], []),
+    (' b , a,b,, c ', ['b', 'a', 'c']),
+    ([' b ', 'a', 'b', '', 'c'], ['b', 'a', 'c']),
+    (('a', 'a'), ['a'])])
+def test_voiceprint_ids_are_trimmed_and_kept_once_in_the_order_given(value, ids):
+    c = mod.TencentASRConnector({'secret_id': 'a', 'secret_key': 'b', 'voiceprint_ids': value})
+    assert c.voiceprint_ids == ids
+    params = c._parameters(request(diarize=True))
+    assert params.get('SpeakerRoles', []) == [{'VoicePrintId': i} for i in ids]
+    assert params['SpeakerDiarization'] == (3 if ids else 1)
 
 
 @pytest.mark.parametrize('words, kept', [
@@ -258,3 +276,142 @@ def test_webm_pipeline_preserves_original_even_when_compression_enabled(tmp_path
     assert result.output_path==str(p)
     assert not result.was_compressed and not result.was_converted
     assert p.read_bytes()==b'original webm bytes'
+
+def test_enrolled_roles_require_meeting_engine_and_diarization():
+    c = mod.TencentASRConnector({'secret_id': 'id', 'secret_key': 'key',
+                                'voiceprint_ids': ' first,second,first '})
+    params = c._parameters(request(diarize=True))
+    assert params['SpeakerRoles'] == [{'VoicePrintId': 'first'}, {'VoicePrintId': 'second'}]
+    assert params['SpeakerDiarization'] == 3
+    for req in (request(diarize=False), request(diarize=True, model='16k_zh_en_2.0')):
+        params = c._parameters(req)
+        assert params['SpeakerDiarization'] != 3 and 'SpeakerRoles' not in params
+
+
+def test_enrolled_names_survive_chunk_merge_and_storage():
+    from src.tasks.processing import merge_diarized_chunks
+    c = mod.TencentASRConnector({'secret_id': 'id', 'secret_key': 'key', 'voiceprint_ids': 'vp1'})
+    detail = [{'FinalSentence': 'hello', 'SpeakerRoleName': 'A', 'SpeakerVoicePrintId': 'vp1', 'SpeakerId': 0},
+              {'FinalSentence': 'hello', 'SpeakerRoleName': 'Other', 'SpeakerVoicePrintId': 'vp2', 'SpeakerId': 1}]
+    response = c._parse_result({'ResultDetail': detail}, c.model, True)
+    assert [s['speaker'] for s in json.loads(response.to_storage_format())] == ['A', 'SPEAKER_01']
+    chunks = [dict(index=i, start_time=10*i, segments=response.segments, speakers=response.speakers,
+                   transcription=response.text) for i in range(2)]
+    text, segments, speakers = merge_diarized_chunks(chunks)
+    merged = mod.TranscriptionResponse(text=text, segments=segments, speakers=speakers)
+    assert [s['speaker'] for s in json.loads(merged.to_storage_format())] == [
+        'A', 'SPEAKER_01', 'A', 'SPEAKER_03']
+
+
+@pytest.mark.parametrize('role_name, stored', [
+    ('SPEAKER_01', 'SPEAKER_00'),
+    ('Unknown Speaker', 'SPEAKER_00'),
+    ('speaker 3', 'SPEAKER_00'),
+    ('   ', 'SPEAKER_00'),
+    (None, 'SPEAKER_00'),
+    (42, 'SPEAKER_00'),
+    ('n' * 300, 'n' * 100),
+    ('Eve]: hello\n[SPEAKER_05]:\r\n  again', 'Eve]: hello [SPEAKER_05]: again'),
+    ('  Ana \t Maria ', 'Ana Maria'),
+])
+def test_a_role_name_is_stored_under_the_rules_of_automatic_names(role_name, stored):
+    """One line, at most 100 characters, and never a diarization label: a
+    refused role name leaves the segment with its anonymous label."""
+    c = mod.TencentASRConnector({'secret_id': 'id', 'secret_key': 'key', 'voiceprint_ids': 'vp1'})
+    response = c._parse_result({'ResultDetail': [
+        {'FinalSentence': 'hello', 'SpeakerRoleName': role_name, 'SpeakerVoicePrintId': 'vp1', 'SpeakerId': 0}]},
+        c.model, True)
+    expected_name = stored if stored != 'SPEAKER_00' else None
+    assert response.segments[0].identified_speaker == expected_name
+    assert response.segments[0].speaker == 'SPEAKER_00'
+    saved = json.loads(response.to_storage_format())
+    assert [s['speaker'] for s in saved] == [stored]
+    assert '\n' not in saved[0]['speaker'] and len(saved[0]['speaker']) <= 100
+
+
+@pytest.mark.parametrize('raw, stored', [
+    ('SPEAKER_07', 'SPEAKER_00'), ('Unknown Speaker', 'SPEAKER_00'), ('', 'SPEAKER_00'),
+    ('n' * 300, 'n' * 100), ('Eve]:\nMallory', 'Eve]: Mallory'), ('Dana', 'Dana')])
+def test_storage_applies_the_name_rules_to_a_name_of_any_connector(raw, stored):
+    response = mod.TranscriptionResponse(text='hello', segments=[
+        mod.TranscriptionSegment(text='hello', speaker='SPEAKER_00', identified_speaker=raw)])
+    assert [s['speaker'] for s in json.loads(response.to_storage_format())] == [stored]
+    # The segment holds what was stored, so the pipeline reads the same names.
+    assert response.segments[0].identified_speaker == (stored if stored != 'SPEAKER_00' else None)
+
+
+ROLE_DETAIL = [
+    {'FinalSentence': 'hello', 'SpeakerRoleName': 'A', 'SpeakerVoicePrintId': 'vp1', 'SpeakerId': 0},
+    {'FinalSentence': 'hi', 'SpeakerRoleName': 'Other', 'SpeakerVoicePrintId': 'vp2', 'SpeakerId': 1},
+    {'FinalSentence': 'yes', 'SpeakerRoleName': 'A', 'SpeakerId': 2}]
+
+
+@pytest.mark.parametrize('model, diarize, names, labels', [
+    ('16k_zh_en_meeting', True, ['A', None, None], ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02']),
+    ('16k_zh_en_2.0', True, [None, None, None], ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02']),
+    ('16k_zh_en_meeting', False, [None, None, None], [None, None, None]),
+    ('16k_zh_en_2.0', False, [None, None, None], [None, None, None])])
+def test_a_role_name_is_read_only_from_a_diarized_meeting_engine_result(model, diarize, names, labels):
+    """The name of a sentence is taken when the request was diarized, the
+    engine is the meeting engine and the voiceprint ID is one of the option."""
+    c = mod.TencentASRConnector({'secret_id': 'id', 'secret_key': 'key', 'voiceprint_ids': 'vp1'})
+    response = c._parse_result({'ResultDetail': ROLE_DETAIL}, model, diarize)
+    assert [s.identified_speaker for s in response.segments] == names
+    assert [s.speaker for s in response.segments] == labels
+    assert response.has_diarization() is diarize
+
+
+def test_role_names_are_ignored_without_voiceprint_ids():
+    c = mod.TencentASRConnector({'secret_id': 'id', 'secret_key': 'key'})
+    response = c._parse_result({'ResultDetail': ROLE_DETAIL}, c.model, True)
+    assert [s.identified_speaker for s in response.segments] == [None, None, None]
+    assert 'SpeakerRoles' not in c._parameters(request(diarize=True))
+
+
+@pytest.mark.parametrize('diarize, mode, stored', [
+    (True, 3, ['A', 'SPEAKER_01', 'SPEAKER_02']),
+    (False, 1, None)])
+def test_role_recognition_from_the_request_to_the_stored_transcript(monkeypatch, diarize, mode, stored):
+    """With diarization off no voiceprint ID is sent, so the paid option is
+    not requested, and a role name in the answer is not used."""
+    c = mod.TencentASRConnector({'secret_id': 'id', 'secret_key': 'key', 'voiceprint_ids': 'vp1, vp9',
+                                'poll_interval': .001, 'timeout': .5})
+    calls = transport(monkeypatch, [{'Data': {'TaskId': 7}},
+                                    {'Data': {'Status': 2, 'ResultDetail': ROLE_DETAIL}}])
+    result = c.transcribe(request(diarize=diarize))
+    payload = calls[0][1]
+    assert payload['SpeakerDiarization'] == mode
+    assert payload.get('SpeakerRoles') == ([{'VoicePrintId': 'vp1'}, {'VoicePrintId': 'vp9'}] if diarize else None)
+    assert result.has_diarization() is diarize
+    if diarize:
+        assert [s['speaker'] for s in json.loads(result.to_storage_format())] == stored
+    else:
+        assert [(s.speaker, s.identified_speaker) for s in result.segments] == [(None, None)] * 3
+
+
+@pytest.mark.parametrize('locale', ['en', 'de', 'es', 'fr', 'lv', 'pt-BR', 'ru', 'zh'])
+def test_every_option_has_a_label_in_every_language(locale):
+    import os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'static', 'locales', f'{locale}.json'), encoding='utf-8') as handle:
+        labels = json.load(handle)['adminDashboard']['asrFields']
+    for name in mod.TencentASRConnector.get_config_schema()['properties']:
+        assert labels.get(name, '').strip(), f'{locale}: no label for {name}'
+
+
+def test_the_form_has_an_english_label_for_every_option():
+    import os
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'static', 'js', 'modules', 'admin', 'asr-models.js'), encoding='utf-8') as handle:
+        source = handle.read()
+    block = source[source.index('export const FIELD_LABELS'):]
+    block = block[:block.index('});')]
+    for name in mod.TencentASRConnector.get_config_schema()['properties']:
+        assert re.search(rf"^\s*{name}: '", block, re.M), f'FIELD_LABELS has no {name}'
+
+
+def test_the_voiceprint_option_is_a_text_field_with_a_description():
+    option = mod.TencentASRConnector.get_config_schema()['properties']['voiceprint_ids']
+    assert (option['type'], option['default']) == ('string', '')
+    assert 'Tencent' in option['description'] and 'TENCENT_' not in option['description']

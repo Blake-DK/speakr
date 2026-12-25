@@ -4,10 +4,9 @@ name: Docker Build and Publish
 # multi-arch images to Docker Hub when a GitHub Release is published, on public
 # runners with auditable build logs and provenance attestation. Building images
 # on public CI rather than a private runner lets anyone verify exactly how a
-# published image was produced and from which commit. The Forgejo
-# docker-publish workflow is kept as a manual fallback only (workflow_dispatch),
-# so the same tag is never published twice. To hand CD back to Forgejo, restore
-# its `push: tags` trigger and comment out the `release` trigger below.
+# published image was produced and from which commit. Forgejo runs the test
+# suite only; publishing happens here, including manual `workflow_dispatch`
+# runs, so no other workflow publishes the same tag.
 on:
   release:
     types: [published]
@@ -24,51 +23,36 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  # A release whose VERSION file does not match its tag would report the
+  # previous version in the footer, the API and the asset URLs (#645), so
+  # nothing is built for it.
+  version-check:
     runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: speakr
-          POSTGRES_PASSWORD: speakr
-          POSTGRES_DB: speakr_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U speakr"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-
-      - name: Install ffmpeg (needed by stitch / ffprobe tests)
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      - name: Install dependencies
-        run: pip install --require-hashes --no-deps -r requirements.lock -r requirements-dev.lock
-
-      - name: Run full test suite (gates the release)
+      - name: VERSION matches the release tag
+        if: github.event_name == 'release'
         env:
-          # App tests run on an isolated SQLite DB (conftest.py);
-          # test_postgres_migrations reads TEST_DATABASE_URI for real PG.
-          TEST_DATABASE_URI: postgresql://speakr:speakr@localhost:5432/speakr_test
-        run: pytest tests/ -q --cov=src --cov-report=term-missing --cov-fail-under=60
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          file="$(tr -d '[:space:]' < VERSION)"
+          if [ "$file" != "$TAG" ]; then
+            echo "::error file=VERSION::VERSION reads $file, but the release tag is $TAG"
+            exit 1
+          fi
+          echo "VERSION and tag are both $TAG"
 
+  # The Python suite is not run here: the release commit passed it on its
+  # ci/ branch (test.yml), which ship.sh waits for before master is moved.
   smoke-lite:
-    # Build the lite image for amd64 into the local daemon and open every page
-    # of it in a browser (tests/e2e/test_browser_smoke.py) before anything is
-    # pushed. The build jobs below wait for this job, so a broken image is
-    # never published. It shares the GitHub Actions build cache with them.
-    needs: test
+    needs: version-check
+    # Build the lite image for amd64 into the local daemon and open its pages
+    # in a browser (tests/e2e/test_image_smoke.py) before anything is pushed.
+    # The build jobs below wait for this job, so a broken image is never
+    # published. The same check runs for every ci/ branch (image-smoke in
+    # test.yml), so a failure is found before a release is tagged. It shares
+    # the GitHub Actions build cache with the build jobs.
     runs-on: ubuntu-latest
 
     steps:
@@ -103,6 +87,12 @@ jobs:
           for i in $(seq 1 90); do curl -fs -o /dev/null http://127.0.0.1:8899/login && break; sleep 2; done
           curl -fs -o /dev/null http://127.0.0.1:8899/login
 
+      # The package and the model of the local speaker embeddings are part
+      # of the image: the file has the pinned SHA-256, the model loads and
+      # the bundled test clip gives an embedding.
+      - name: Speaker model of the image
+        run: docker exec speakr-smoke python scripts/check_speaker_model.py
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -117,14 +107,14 @@ jobs:
         env:
           SPEAKR_BROWSER_SMOKE: '1'
           SPEAKR_BASE_URL: http://127.0.0.1:8899
-        run: pytest tests/e2e/test_browser_smoke.py -q -p no:cacheprovider --noconftest -rs
+        run: pytest tests/e2e/test_image_smoke.py -q -p no:cacheprovider --noconftest -rs
 
       - name: Container log
         if: always()
         run: docker logs speakr-smoke 2>&1 | tail -n 200 || true
 
   build:
-    needs: [test, smoke-lite]
+    needs: smoke-lite
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -152,7 +142,7 @@ jobs:
       # Login to Docker Hub
       - name: Log into registry ${{ env.REGISTRY }}
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -187,7 +177,7 @@ jobs:
             PRODUCTION=1
 
   build-lite:
-    needs: [test, smoke-lite]
+    needs: smoke-lite
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -213,7 +203,7 @@ jobs:
       # Login to Docker Hub
       - name: Log into registry ${{ env.REGISTRY }}
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.DOCKERHUB_USERNAME }}

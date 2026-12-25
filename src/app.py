@@ -1,82 +1,75 @@
 # Speakr - Audio Transcription and Summarization App
+if __name__ == '__main__':
+    # Started as a script (python src/app.py). The file is loaded once, as the
+    # module src.app. Left to run on as __main__, it would be loaded a second
+    # time as soon as another module imports src.app: a second application
+    # object, a second run of the startup steps and two logger names (app and
+    # src.app) in one log.
+    import argparse as _argparse
+    import os as _os
+    import sys as _sys
+    _parser = _argparse.ArgumentParser()
+    _parser.add_argument('--debug', action='store_true', help='Run in debug mode')
+    _args = _parser.parse_args()
+    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from src.app import main as _main
+    _main(debug=_args.debug)
+    raise SystemExit(0)
+
 import os
 import sys
-from flask import Flask, render_template, request, jsonify, send_file, redirect, url_for, flash, Response, make_response, session
-from urllib.parse import urlparse, urljoin, quote
-from email.utils import encode_rfc2231
-from markupsafe import Markup
-from flask_sqlalchemy import SQLAlchemy
+from flask import Flask, request, jsonify, send_file, redirect, url_for, flash, session, current_app, abort
+from urllib.parse import urlparse
 from datetime import datetime, timedelta
-from openai import OpenAI # Keep using the OpenAI library
-import json
-from werkzeug.utils import secure_filename
 from werkzeug.exceptions import RequestEntityTooLarge
-from sqlalchemy import select
-from sqlalchemy.orm import joinedload
-import threading
+from werkzeug.routing import IntegerConverter
+from src.utils.request_body import DB_INT_MAX
 from dotenv import load_dotenv # Import load_dotenv
-import httpx 
 import re
-import subprocess
 import mimetypes
-import bleach
 
 # Add common audio MIME type mappings that might be missing
 from src.utils.mime import SPEAKR_MEDIA_TYPES
 for _media_type, _media_ext in SPEAKR_MEDIA_TYPES:
     mimetypes.add_type(_media_type, _media_ext)
-from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask_login import LoginManager, current_user, login_required
 from flask_bcrypt import Bcrypt
-from flask_wtf import FlaskForm
 from flask_wtf.csrf import CSRFProtect, CSRFError
-from wtforms import StringField, PasswordField, SubmitField, BooleanField
-from wtforms.validators import DataRequired, Length, Email, EqualTo, ValidationError
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-import ast
 import logging
-import secrets
-import time
-from src.audio_chunking import AudioChunkingService, ChunkProcessingError, ChunkingNotSupportedError
 from src.utils.localization import api_error, format_number, translate
 
 # Optional imports for embedding functionality
 try:
-    import numpy as np
-    from sentence_transformers import SentenceTransformer
-    from sklearn.metrics.pairwise import cosine_similarity
+    from sentence_transformers import SentenceTransformer  # noqa: F401
     EMBEDDINGS_AVAILABLE = True
-except ImportError as e:
+except ImportError:
     EMBEDDINGS_AVAILABLE = False
-    # Create dummy classes to prevent import errors
-    class SentenceTransformer:
-        def __init__(self, *args, **kwargs):
-            pass
-        def encode(self, *args, **kwargs):
-            return []
-    
-    np = None
-    cosine_similarity = None
 
 # Load environment variables from .env file
 load_dotenv()
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_AUTO_DELETION": ("enable_auto_deletion", "ENABLE_AUTO_DELETION", False),
-    "GLOBAL_RETENTION_DAYS": ("global_retention_days", "GLOBAL_RETENTION_DAYS", 0),
-    "DELETION_MODE": ("deletion_mode", "DELETION_MODE", "full_recording"),
-    "USERS_CAN_DELETE": ("users_can_delete", "USERS_CAN_DELETE", True),
-    "ENABLE_INTERNAL_SHARING": ("enable_internal_sharing", "ENABLE_INTERNAL_SHARING", False),
-    "SHOW_USERNAMES_IN_UI": ("show_usernames_in_ui", "SHOW_USERNAMES_IN_UI", False),
-    "ENABLE_PUBLIC_SHARING": ("enable_public_sharing", "ENABLE_PUBLIC_SHARING", True),
-    "VIDEO_RETENTION": ("video_retention", "VIDEO_RETENTION", False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.config import settings_spec
+from src.utils import system_settings
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_AUTO_DELETION',
+    'GLOBAL_RETENTION_DAYS',
+    'DELETION_MODE',
+    'ENABLE_INTERNAL_SHARING',
+    'SHOW_USERNAMES_IN_UI',
+    'ENABLE_PUBLIC_SHARING',
+    'VIDEO_RETENTION',
+    'DISABLE_BROWSER_RECORDING',
+)
 
 # Early check for Inquire Mode configuration (needed for startup message)
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
+ENABLE_INQUIRE_MODE = settings_spec.ENABLE_INQUIRE_MODE.read()
 
 # Auto-deletion and retention configuration
 
@@ -90,21 +83,13 @@ ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 
 
 # Log embedding status on startup. Two paths can power Inquire mode: a local
 # sentence-transformers model (full image) or an OpenAI-compatible HTTP
-# provider (works in the lite image too, as long as scikit-learn is present
-# for cosine similarity, which it is in both images).
+# provider (works in the lite image too).
 _inquire_uses_api = bool(os.environ.get('EMBEDDING_BASE_URL', '').strip())
-try:
-    from sklearn.metrics.pairwise import cosine_similarity as _has_sklearn  # noqa: F401
-    _SKLEARN_AVAILABLE = True
-except ImportError:
-    _SKLEARN_AVAILABLE = False
 
 if ENABLE_INQUIRE_MODE and EMBEDDINGS_AVAILABLE:
     print("✅ Inquire Mode: Full semantic search enabled (local embedding model)")
-elif ENABLE_INQUIRE_MODE and _inquire_uses_api and _SKLEARN_AVAILABLE:
+elif ENABLE_INQUIRE_MODE and _inquire_uses_api:
     print("✅ Inquire Mode: Full semantic search enabled (API embedding provider)")
-elif ENABLE_INQUIRE_MODE and _inquire_uses_api and not _SKLEARN_AVAILABLE:
-    print("⚠️  Inquire Mode: Basic text search only (scikit-learn missing, cannot rank API embeddings)")
 elif ENABLE_INQUIRE_MODE and not EMBEDDINGS_AVAILABLE:
     print("⚠️  Inquire Mode: Basic text search only (embedding dependencies not available)")
     print("   To enable semantic search, install sentence-transformers locally OR set EMBEDDING_BASE_URL to use an OpenAI-compatible API.")
@@ -121,7 +106,8 @@ else:
     print("ℹ️  Auto-deletion: Disabled (set ENABLE_AUTO_DELETION=true to enable)")
 
 # Log deletion permissions
-if _self.USERS_CAN_DELETE:
+from src.services.recording_deletion import users_can_delete as _users_can_delete  # noqa: E402
+if _users_can_delete():
     print("ℹ️  User deletion: Enabled (all users can delete their recordings)")
 else:
     print("🔒 User deletion: Restricted (only admins can delete recordings)")
@@ -149,7 +135,9 @@ else:
 log_level = os.environ.get('LOG_LEVEL', 'INFO').upper()
 handler = logging.StreamHandler(sys.stdout)
 handler.setLevel(log_level)
-formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# File names are taken out of tracebacks above DEBUG (#620).
+from src.utils.log_filters import FileNamesOutOfTracebacks as _LogFormatter
+formatter = _LogFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 handler.setFormatter(formatter)
 
 # Get the root logger and clear any existing handlers to avoid duplicates
@@ -197,217 +185,31 @@ limiter = Limiter(
 # Utility functions (JSON parsing, markdown, datetime, security) have been extracted
 # to src/utils/ and imported at the top of this file
 
-def has_recording_access(recording, user, require_edit=False, require_reshare=False):
-    """
-    Check if a user has access to a recording.
-
-    Args:
-        recording: Recording object to check access for
-        user: User object (typically current_user)
-        require_edit: If True, check for edit permission (default: False for view-only)
-        require_reshare: If True, check for reshare permission (default: False)
-
-    Returns:
-        Boolean indicating if user has the required access level
-    """
-    # Owner always has full access
-    if recording.user_id == user.id:
-        return True
-    from src.studio.admin_owner import on_recording as _studio_as_owner  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
-    if _studio_as_owner(user, recording):  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
-        return True
-
-    # If internal sharing is not enabled, only owner has access
-    if not _self.ENABLE_INTERNAL_SHARING:
-        return False
-
-    # Check for shared access
-    share = InternalShare.query.filter_by(
-        recording_id=recording.id,
-        shared_with_user_id=user.id
-    ).first()
-
-    if not share:
-        return False
-
-    # If edit permission is required, check for it
-    if require_edit:
-        # First check if share directly grants edit permission
-        if share.can_edit:
-            pass  # Has direct edit permission
-        else:
-            # Check if user is a group admin for any group tag on this recording
-            # This grants edit permission even if share.can_edit is False
-            is_group_admin_for_recording = db.session.query(GroupMembership).join(
-                Tag, Tag.group_id == GroupMembership.group_id
-            ).join(
-                RecordingTag, RecordingTag.tag_id == Tag.id
-            ).filter(
-                RecordingTag.recording_id == recording.id,
-                GroupMembership.user_id == user.id,
-                GroupMembership.role == 'admin',
-                Tag.group_id.isnot(None),
-                db.or_(Tag.auto_share_on_apply == True, Tag.share_with_group_lead == True)
-            ).first()
-
-            if not is_group_admin_for_recording:
-                return False
-
-    # If reshare permission is required, check for it
-    if require_reshare and not share.can_reshare:
-        return False
-
-    # User has at least view access
-    return True
-
-
-def editable_recording_ids(recordings, user, share_map):
-    """has_recording_access(..., require_edit=True) for a page of recordings.
-
-    share_map is {recording_id: InternalShare} of the user's shares for these
-    recordings. Returns the ids the user may edit, with one query in all for
-    the group-admin rule instead of one per row (D#483).
-    """
-    editable = {r.id for r in recordings if r.user_id == user.id}
-    from src.studio.admin_owner import on_recording as _studio_as_owner  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
-    editable |= {r.id for r in recordings if _studio_as_owner(user, r)}  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
-    if not _self.ENABLE_INTERNAL_SHARING:
-        return editable
-    needs_admin = []
-    for recording in recordings:
-        share = share_map.get(recording.id)
-        if recording.id in editable or not share:
-            continue
-        if share.can_edit:
-            editable.add(recording.id)
-        else:
-            needs_admin.append(recording.id)
-    if needs_admin:
-        editable.update(rid for (rid,) in db.session.query(RecordingTag.recording_id).join(
-            Tag, RecordingTag.tag_id == Tag.id
-        ).join(
-            GroupMembership, Tag.group_id == GroupMembership.group_id
-        ).filter(
-            RecordingTag.recording_id.in_(needs_admin),
-            GroupMembership.user_id == user.id,
-            GroupMembership.role == 'admin',
-            Tag.group_id.isnot(None),
-            db.or_(Tag.auto_share_on_apply == True, Tag.share_with_group_lead == True)
-        ).distinct())
-    return editable
-
-
-def get_user_recording_status(recording, user):
-    """
-    Get the inbox and highlighted status for a recording from a user's perspective.
-
-    For owners: Returns status from Recording model
-    For shared recipients: Returns status from SharedRecordingState (creates default if not exists)
-
-    Args:
-        recording: Recording object
-        user: User object (typically current_user)
-
-    Returns:
-        Tuple of (is_inbox, is_highlighted)
-    """
-    # Owner uses the Recording model's global fields
-    if recording.user_id == user.id:
-        return (recording.is_inbox, recording.is_highlighted)
-
-    # Shared recipient uses SharedRecordingState
-    state = SharedRecordingState.query.filter_by(
-        recording_id=recording.id,
-        user_id=user.id
-    ).first()
-
-    if state:
-        return (state.is_inbox, state.is_highlighted)
-    else:
-        # Return defaults if no state exists yet (inbox=True, highlighted=False)
-        return (True, False)
-
-
-def set_user_recording_status(recording, user, is_inbox=None, is_highlighted=None, commit=True):
-    """
-    Set the inbox and/or highlighted status for a recording from a user's perspective.
-
-    For owners: Updates Recording model
-    For shared recipients: Updates or creates SharedRecordingState
-
-    Args:
-        recording: Recording object
-        user: User object (typically current_user)
-        is_inbox: Boolean or None (None means don't change)
-        is_highlighted: Boolean or None (None means don't change)
-        commit: False leaves the commit to the caller (the API v1 PATCH routes)
-
-    Returns:
-        Tuple of (is_inbox, is_highlighted) after update
-    """
-    # Owner updates the Recording model's global fields
-    if recording.user_id == user.id:
-        if is_inbox is not None:
-            recording.is_inbox = is_inbox
-        if is_highlighted is not None:
-            recording.is_highlighted = is_highlighted
-        if commit:
-            db.session.commit()
-        return (recording.is_inbox, recording.is_highlighted)
-
-    # Shared recipient uses SharedRecordingState
-    state = SharedRecordingState.query.filter_by(
-        recording_id=recording.id,
-        user_id=user.id
-    ).first()
-
-    if not state:
-        # Create new state with defaults
-        state = SharedRecordingState(
-            recording_id=recording.id,
-            user_id=user.id,
-            is_inbox=True,
-            is_highlighted=False
-        )
-        db.session.add(state)
-
-    # Update the requested fields
-    if is_inbox is not None:
-        state.is_inbox = is_inbox
-    if is_highlighted is not None:
-        state.is_highlighted = is_highlighted
-
-    if commit:
-        db.session.commit()
-    return (state.is_inbox, state.is_highlighted)
-
-
-def enrich_recording_dict_with_user_status(recording_dict, recording, user):
-    """
-    Enrich a recording dictionary with per-user status (inbox, highlighted).
-
-    This should be called after recording.to_dict() or recording.to_list_dict()
-    to replace the owner's status with the current user's per-user status.
-
-    Args:
-        recording_dict: Dictionary from recording.to_dict() or recording.to_list_dict()
-        recording: Recording object
-        user: User object (typically current_user)
-
-    Returns:
-        The enriched recording_dict (modified in place, but also returned for convenience)
-    """
-    user_inbox, user_highlighted = get_user_recording_status(recording, user)
-    recording_dict['is_inbox'] = user_inbox
-    recording_dict['is_highlighted'] = user_highlighted
-    from src.services.recording_state import get_user_archived
-    recording_dict['is_archived'] = get_user_archived(recording, user)
-    return recording_dict
+# Who may do what with a recording: src/services/recording_access.py
+from src.services.recording_access import is_owner  # noqa: E402,F401
+from src.services.recording_state import enrich_recording_dict_with_user_status, get_user_recording_status, set_user_recording_status  # noqa: E402,F401
 
 
 app = Flask(__name__, 
             template_folder='../templates',
             static_folder='../static')
+
+
+class _DbIdConverter(IntegerConverter):
+    """<int:...> for the ids in the app's routes: at most DB_INT_MAX, the
+    largest value of an Integer column, unless a rule says otherwise. A
+    larger id names no row, so the URL matches no route and answers 404 at
+    routing, before a lookup by it can overflow into a 500 (#664, #676,
+    #677)."""
+
+    def __init__(self, map, *args, **kwargs):
+        if not args:
+            kwargs.setdefault('max', DB_INT_MAX)
+        super().__init__(map, *args, **kwargs)
+
+
+# Before any blueprint registers, so every <int:...> rule uses it.
+app.url_map.converters['int'] = _DbIdConverter
 # Use environment variables or default paths for Docker compatibility
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('SQLALCHEMY_DATABASE_URI', 'sqlite:////data/instance/transcriptions.db')
 app.config['UPLOAD_FOLDER'] = os.environ.get('UPLOAD_FOLDER', '/data/uploads')
@@ -419,15 +221,20 @@ app.config['UPLOAD_FOLDER'] = os.environ.get('UPLOAD_FOLDER', '/data/uploads')
 # max-age=0 forces a cheap conditional revalidation (304 unless changed).
 app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 
+# Connection pool sized for the request and job threads of a process (#667):
+# DB_POOL_SIZE, DB_MAX_OVERFLOW, DB_POOL_TIMEOUT (src/utils/db_pool.py).
+from src.utils.db_pool import pool_options as _pool_options
+_engine_options = _pool_options(os.environ, app.config['SQLALCHEMY_DATABASE_URI'])
 # SQLite concurrency settings for multi-worker job queue
 if 'sqlite' in app.config['SQLALCHEMY_DATABASE_URI']:
-    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    _engine_options.update({
         'connect_args': {
             'timeout': 30,  # Wait up to 30 seconds for locked database
             'check_same_thread': False  # Allow multi-threaded access
         },
         'pool_pre_ping': True  # Verify connections before use
-    }
+    })
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = _engine_options
 # MAX_CONTENT_LENGTH will be set dynamically after database initialization
 # Set a secret key for session management and CSRF protection.
 
@@ -437,10 +244,12 @@ if 'sqlite' in app.config['SQLALCHEMY_DATABASE_URI']:
 # user_id (instant admin takeover) and mint valid reset tokens. resolve_secret_key
 # refuses the known-bad default and, when nothing is configured, auto-generates
 # a strong per-deployment key and persists it — so a self-hoster who never sets
-# the env var is secure by default instead of silently exploitable. (The key
-# only signs sessions/tokens; it does not encrypt stored data, so a lost key
-# means a one-time re-login, never data loss.)
-from src.utils.security import resolve_secret_key as _resolve_secret_key
+# the env var is secure by default instead of silently exploitable. (The only
+# stored data encrypted with a key derived from it is the calendar connection,
+# so a lost key means signing in and connecting the calendar again, never the
+# loss of a recording.)
+from src.utils.security import (resolve_secret_key as _resolve_secret_key,
+                                secret_key_length_warning as _secret_key_length_warning)
 
 try:
     _secret_key, _secret_key_action = _resolve_secret_key(
@@ -451,6 +260,18 @@ try:
 except ValueError as _sk_exc:
     raise RuntimeError(str(_sk_exc))
 app.config['SECRET_KEY'] = _secret_key
+_secret_key_warning = _secret_key_length_warning(_secret_key, _secret_key_action)
+if _secret_key_warning:
+    app.logger.warning(_secret_key_warning)
+# The file digests of the log are keyed by a value derived from the secret, so
+# that a guessed file name cannot be confirmed from a log line (#620).
+from src.utils.log_filters import configure as _configure_log_labels
+_configure_log_labels(secret_key=_secret_key, private_dirs=[
+    app.config['UPLOAD_FOLDER'],
+    os.environ.get('FILE_STORAGE_STAGING_DIR', ''),
+    os.environ.get('AUTO_PROCESS_WATCH_DIR', '/data/auto-process'),
+    os.environ.get('AUTO_EXPORT_DIR', '/data/exports'),
+])
 if _secret_key_action == 'generated':
     app.logger.warning(
         "SECRET_KEY was not set; generated a strong random key and persisted "
@@ -469,18 +290,36 @@ elif _secret_key_action == 'ephemeral':
 # TRUSTED_PROXY_HOPS is the hop count; TRUSTED_PROXIES, when set, limits the
 # forwarded headers to requests from those peers (#498, #501).
 from src.utils.proxy import TrustedProxyMiddleware, log_proxy_trust
-app.wsgi_app = TrustedProxyMiddleware(app.wsgi_app)
+# Byte ranges seek to their start instead of reading the file up to it (#710).
+from src.utils.file_wrapper import SeekableFileWrapperMiddleware
+app.wsgi_app = TrustedProxyMiddleware(SeekableFileWrapperMiddleware(app.wsgi_app))
 log_proxy_trust()
 
 # --- Secure Session Cookie Configuration ---
 # Default is False so http://localhost / LAN deployments continue to
-# work out of the box. Production HTTPS deployments should set
-# SESSION_COOKIE_SECURE=true so the session cookie is only sent over
-# TLS. Default-on would silently log users out on a fresh HTTP install,
-# which is a worse failure mode for the most common self-hosted setup.
-app.config['SESSION_COOKIE_SECURE'] = (
-    os.environ.get('SESSION_COOKIE_SECURE', 'false').lower() == 'true'
-)
+# work out of the box, with one exception: when SESSION_COOKIE_SECURE
+# is unset and APP_BASE_URL is an https address, the cookie is Secure
+# by default, because that deployment already serves TLS. An explicit
+# SESSION_COOKIE_SECURE (even an empty one) always wins. Default-on
+# without that signal would silently log users out on a fresh HTTP
+# install, which is a worse failure mode for the most common
+# self-hosted setup; HTTPS deployments without an https APP_BASE_URL
+# should still set SESSION_COOKIE_SECURE=true explicitly.
+_session_cookie_secure = os.environ.get('SESSION_COOKIE_SECURE')
+if _session_cookie_secure is None:
+    # Mirror how src.services.email.get_app_base_url() reads
+    # APP_BASE_URL (environment only, fragment stripped) and the
+    # scheme check in
+    # src.services.session_policy.secure_cookie_startup_warning(),
+    # without importing src.services.email at this early point.
+    _app_base_url = (
+        (os.environ.get('APP_BASE_URL') or '').split('#')[0].strip().rstrip('/')
+    )
+    app.config['SESSION_COOKIE_SECURE'] = (
+        bool(_app_base_url) and urlparse(_app_base_url).scheme.lower() == 'https'
+    )
+else:
+    app.config['SESSION_COOKIE_SECURE'] = _session_cookie_secure.lower() == 'true'
 app.config['SESSION_COOKIE_HTTPONLY'] = True  # Still protect against XSS
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'  # CSRF protection
 
@@ -515,6 +354,19 @@ app.config['REMEMBER_COOKIE_DURATION'] = timedelta(days=_remember_days)
 # origins. Override the whole policy via CONTENT_SECURITY_POLICY, or disable
 # the block with SECURITY_HEADERS_ENABLED=false.
 SECURITY_HEADERS_ENABLED = os.environ.get('SECURITY_HEADERS_ENABLED', 'true').lower() == 'true'
+# Disable browser microphone/recording in the frontend. When ON, the app
+# hides the "Record" tab, never calls getUserMedia/getDisplayMedia, and the
+# Permissions-Policy header denies the microphone and screen capture for
+# this origin. The server also refuses new recorder sessions and the quota
+# exemption of in-app recordings (src/api/recording_sessions.py,
+# src/services/recording_ingestion.py).
+# The microphone is ENABLED by default; set the flag to true only when
+# browser recording must be explicitly disabled.
+# Read through src/utils/system_settings.py (key disable_browser_recording,
+# .env DISABLE_BROWSER_RECORDING): it is a hot setting, so a value saved in
+# System Settings applies at the next read and .env applies until then.
+# Also read in src/api/recordings.py (index()) for the data-microphone-disabled
+# attribute on the frontend.
 _DEFAULT_CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
@@ -553,43 +405,31 @@ from src.services.recording_changes import register_change_tracking
 register_change_tracking()
 
 # Import all models from extracted modules
+from src.models import User, SharedRecordingState
+
+# Re-exports kept for tests and scripts that import them from src.app. The
+# repeated name marks each one as a deliberate re-export, so F401 stays clean.
 from src.models import (
-    User, Speaker, Recording, TranscriptChunk, Share, InternalShare,
-    SharedRecordingState, Group, GroupMembership, Tag, RecordingTag,
-    Event, TranscriptTemplate, InquireSession, SystemSetting, PushSubscription,
-    APIToken, NamingTemplate, Folder, SpeakerSnippet, ShareAuditLog,
-    ProcessingJob, TokenUsage, TranscriptionUsage
+    InquireSession as InquireSession,
+    Recording as Recording,
+    TranscriptChunk as TranscriptChunk,
 )
-
-# Import utility functions from extracted modules
-from src.utils import (
-    auto_close_json, safe_json_loads, preprocess_json_escapes, extract_json_object,
-    md_to_html, sanitize_html, password_check,
-    add_column_if_not_exists, is_safe_url
-)
-
-# Import service layer functions
 from src.services.embeddings import (
-    get_embedding_model, generate_embeddings,
-    serialize_embedding, deserialize_embedding, get_accessible_recording_ids,
-    process_recording_chunks, basic_text_search_chunks, semantic_search_chunks
+    deserialize_embedding as deserialize_embedding,
+    generate_embeddings as generate_embeddings,
+    process_recording_chunks as process_recording_chunks,
+    serialize_embedding as serialize_embedding,
 )
-from src.transcript_chunking import chunk_transcription
-from src.services.llm import (
-    is_gpt5_model, is_using_openai_api, call_llm_completion, format_api_error_message
+from src.transcript_chunking import chunk_transcription as chunk_transcription
+from src.utils import (
+    extract_json_object as extract_json_object,
+    preprocess_json_escapes as preprocess_json_escapes,
+    safe_json_loads as safe_json_loads,
 )
-from src.services.document import process_markdown_to_docx
-from src.services.retention import (
-    is_recording_exempt_from_deletion, get_retention_days_for_recording, process_auto_deletion
-)
-from src.services.calendar import generate_ics_content, escape_ical_text
 
-# Import background task functions
-from src.tasks.processing import (
-    generate_title_task, generate_summary_only_task, extract_events_from_transcript,
-    extract_audio_from_video, transcribe_audio_task, transcribe_with_connector,
-    transcribe_chunks_with_connector, transcribe_incognito
-)
+# The task module is loaded at startup, as before, so an import error in it
+# fails the start instead of the first job a worker picks up.
+import src.tasks.processing  # noqa: F401,E402
 
 # Import configuration helpers
 from src.config.version import get_version
@@ -613,6 +453,59 @@ if os.environ.get("RATELIMIT_STORAGE_URI"):
     app.config.setdefault("RATELIMIT_STORAGE_URI", os.environ["RATELIMIT_STORAGE_URI"])
     app.config.setdefault("RATELIMIT_IN_MEMORY_FALLBACK_ENABLED", True)
 limiter.init_app(app)
+
+
+def _gunicorn_worker_count():
+    """The number of gunicorn workers, as far as this process can tell;
+    None when it is not running under gunicorn or the number is not known.
+
+    gunicorn does not publish it. A worker is forked from the master and
+    shares its command line, so --workers/-w is read from sys.argv, then
+    from GUNICORN_CMD_ARGS, then from WEB_CONCURRENCY (gunicorn's own
+    default). A gunicorn.conf.py that sets workers is not read: None."""
+    import shlex
+    if 'gunicorn' not in os.path.basename(sys.argv[0] if sys.argv else ''):
+        return None
+    for args in (sys.argv[1:], shlex.split(os.environ.get('GUNICORN_CMD_ARGS', ''))):
+        for i, arg in enumerate(args):
+            value = None
+            if arg in ('-w', '--workers') and i + 1 < len(args):
+                value = args[i + 1]
+            elif arg.startswith('--workers='):
+                value = arg.split('=', 1)[1]
+            elif arg.startswith('-w') and arg[2:].isdigit():
+                value = arg[2:]
+            if value is not None and value.strip().isdigit():
+                return int(value)
+    concurrency = os.environ.get('WEB_CONCURRENCY', '')
+    return int(concurrency) if concurrency.strip().isdigit() else None
+
+
+def _log_rate_limit_storage():
+    """One log line at startup, once per process (each gunicorn worker
+    imports the app), when the limits count in this process's memory
+    (#678): a WARNING when more than one worker is known to run, since
+    every limit is then in effect multiplied by their number; an INFO when
+    the number of workers cannot be told."""
+    if not _RATELIMIT_ENABLED or app.config.get('RATELIMIT_STORAGE_URI'):
+        return
+    workers = _gunicorn_worker_count()
+    if workers is not None and workers > 1:
+        app.logger.warning(
+            "Rate limits are counted in the memory of each of the %d gunicorn workers, so each limit "
+            "allows up to %d times its number. Set RATELIMIT_STORAGE_URI (for example redis://...) "
+            "to count them in one place.", workers, workers)
+    elif workers is None and 'gunicorn' in os.path.basename(sys.argv[0] if sys.argv else ''):
+        app.logger.info(
+            "Rate limits are counted in this process's memory; with several gunicorn workers each "
+            "limit allows that many times its number. RATELIMIT_STORAGE_URI counts them in one place.")
+
+
+_log_rate_limit_storage()
+
+# LDAP sign-in: whether it is on, and a warning for each unsafe setting
+from src.auth.ldap_signin import log_startup as _log_ldap_startup
+_log_ldap_startup(app.logger)
 
 
 from flask_limiter.errors import RateLimitExceeded as _RateLimitExceeded
@@ -692,23 +585,6 @@ def exempt_status_endpoints():
             return True
     return False
 
-csrf = CSRFProtect(app)
-
-# Disable Flask-WTF's automatic CSRF check so we can run our own
-# token-aware version below. The replacement still calls csrf.protect()
-# for browser/session requests; the bypass only fires when a valid
-# API token is presented via header (never query string).
-#
-# GHSA-x4q4-3ww4-h329 (Irina Iarlykanova): the previous
-# ``csrf_exempt_for_api_tokens`` hook called ``csrf.exempt(view_func)``
-# from a request handler. That mutates Flask-WTF's process-global
-# ``_exempt_views`` set permanently, so any cross-origin request with
-# ``?token=anything`` would silently disable CSRF on the targeted
-# endpoint for the rest of the worker's lifetime, allowing follow-up
-# CSRF attacks. Replaced with a per-request decision below.
-app.config['WTF_CSRF_CHECK_DEFAULT'] = False
-
-
 @app.before_request
 def record_last_active():
     """Note the time of this use of the signed-in account (admin user list).
@@ -738,9 +614,11 @@ def refuse_query_token_writes():
     and a clear error, before the CSRF check and before any view runs. A
     browser session takes precedence over a token, as in Flask-Login.
     """
-    if not request.endpoint or request.endpoint == 'static' or session.get('_user_id'):
+    if not request.endpoint or request.endpoint == 'static':
         return
-    from src.utils.token_auth import query_token_disabled, query_token_refused
+    from src.utils.token_auth import query_token_disabled, query_token_refused, signed_in_by_session
+    if signed_in_by_session():
+        return
     if query_token_disabled():
         # api_query_tokens_enabled is off (privacy review A4).
         resp = jsonify(api_error('query_token_disabled'))
@@ -754,65 +632,80 @@ def refuse_query_token_writes():
         return resp
 
 
-@app.before_request
-def csrf_token_aware_check():
-    """Per-request CSRF check that allows valid header-only API tokens
-    to bypass CSRF, without ever mutating Flask-WTF's exemption set.
+class TokenAwareCSRFProtect(CSRFProtect):
+    """Flask-WTF's CSRF protection, with a per-request bypass for valid
+    header-only API tokens.
 
-    The check honours all the registration-time exemptions Flask-WTF
-    already knows about (``csrf.exempt(blueprint)`` and
-    ``csrf.exempt(view_func)`` called at module load time), and only
-    skips CSRF for the specific request currently being handled.
+    Flask-WTF's own before_request hook (WTF_CSRF_CHECK_DEFAULT, on) runs
+    the check, so CSRF protection does not depend on a hook of this
+    application (#690). Only the two decisions below are changed.
 
-    Tokens are accepted only from the Authorization, X-API-Token, and
-    API-Token headers. The query-string token is intentionally NOT
-    honoured here because a Simple Cross-Origin Request can carry one
-    without triggering CORS preflight, which is exactly the attack
-    vector in GHSA-x4q4-3ww4-h329.
+    GHSA-x4q4-3ww4-h329 (Irina Iarlykanova): an earlier hook called
+    ``csrf.exempt(view_func)`` from a request handler, which mutated
+    Flask-WTF's process-global ``_exempt_views`` set for the rest of the
+    worker's lifetime, so any cross-origin request with ``?token=anything``
+    disabled CSRF on its endpoint. The bypass is a per-request decision
+    and never changes the exemption sets.
     """
-    if not app.config.get('WTF_CSRF_ENABLED', True):
-        return
-    if request.method not in app.config.get(
-        'WTF_CSRF_METHODS', {'POST', 'PUT', 'PATCH', 'DELETE'}
-    ):
-        return
-    if not request.endpoint:
-        return
 
-    # Blueprint-level registration-time exemptions (e.g. api_v1_bp).
-    # Note that csrf._exempt_blueprints holds Blueprint OBJECTS, so we
-    # resolve the request's blueprint name through app.blueprints, the
-    # same way Flask-WTF's own protect() hook does.
-    #
-    # These exemptions exist for token clients. A request that carries a
-    # browser session or remember-me cookie is signed in by that cookie,
-    # so it still needs a CSRF token here, which the web UI sends (#478).
-    if app.blueprints.get(request.blueprint) in csrf._exempt_blueprints:
-        remember_cookie = app.config.get('REMEMBER_COOKIE_NAME', 'remember_token')
-        if not session.get('_user_id') and remember_cookie not in request.cookies:
+    def _is_exempt(self):
+        """The registration-time exemptions (``csrf.exempt(view)`` and
+        ``csrf.exempt(blueprint)`` at import time).
+
+        The exempt blueprints (api_v1_bp, webhooks_bp) exist for token
+        clients. A request that carries a browser session or remember-me
+        cookie is signed in by that cookie, so it still needs a CSRF token,
+        which the web UI sends (#478).
+        """
+        view = current_app.view_functions.get(request.endpoint)
+        if view is not None and f"{view.__module__}.{view.__name__}" in self._exempt_views:
+            return True
+        if current_app.blueprints.get(request.blueprint) in self._exempt_blueprints:
+            remember_cookie = current_app.config.get('REMEMBER_COOKIE_NAME', 'remember_token')
+            from src.utils.token_auth import signed_in_by_session
+            return not signed_in_by_session() and remember_cookie not in request.cookies
+        return False
+
+    def protect(self, apply_exemptions=False):
+        """Flask-WTF's check, skipped for a valid API token in a header.
+
+        Tokens are accepted only from the Authorization, X-API-Token and
+        API-Token headers. The query-string token is never honoured here,
+        because a Simple Cross-Origin Request can carry one without a CORS
+        preflight (GHSA-x4q4-3ww4-h329).
+        """
+        if apply_exemptions and (not request.endpoint or self._is_exempt()):
+            return
+        if request.method not in current_app.config['WTF_CSRF_METHODS']:
             return
 
-    # View-level registration-time exemptions (e.g. share_target).
-    # Flask-WTF identifies exempt views by f"{__module__}.{__name__}";
-    # match that exactly so any view registered via csrf.exempt() at
-    # import time is honoured here.
-    view = app.view_functions.get(request.endpoint)
-    if view is not None:
-        dest = f"{view.__module__}.{view.__name__}"
-        if dest in csrf._exempt_views:
+        # A valid header API token comes from a programmatic client, and
+        # CSRF does not apply. The token is validated against the DB.
+        from src.utils.token_auth import (extract_token_from_request, load_user_from_token_headers_only,
+                                          signed_in_by_session)
+        if load_user_from_token_headers_only() is not None:
             return
 
-    # If a valid header API token is presented, this request is from a
-    # programmatic client and CSRF does not apply. The token is validated
-    # against the DB by load_user_from_token_headers_only().
-    from src.utils.token_auth import load_user_from_token_headers_only
-    if load_user_from_token_headers_only() is not None:
-        return
+        # A token in a header that is not valid (unknown, expired or revoked)
+        # comes from a programmatic client, which needs to hear that its
+        # credentials failed: 401, not a CSRF 400 (#672). The request is
+        # refused either way, so no check is skipped. A browser session keeps
+        # the CSRF check, and a request without any credentials (a login or
+        # register form among them) still gets it too.
+        if extract_token_from_request(headers_only=True) and not signed_in_by_session():
+            resp = jsonify(api_error('authentication_required'))
+            resp.status_code = 401
+            resp.headers['WWW-Authenticate'] = 'Bearer error="invalid_token"'
+            abort(resp)
 
-    # Otherwise, fall through to the standard CSRF check. If validation
-    # fails, csrf.protect() raises a CSRFError which Flask-WTF's error
-    # handler turns into a 400 response.
-    csrf.protect()
+        # The standard check. A failure raises CSRFError, which
+        # handle_csrf_error below turns into a 400 response.
+        super().protect(apply_exemptions=False)
+
+
+# Registered here, so its before_request hook runs after record_last_active
+# and refuse_query_token_writes, as the check of this application did.
+csrf = TokenAwareCSRFProtect(app)
 
 
 @app.before_request
@@ -823,14 +716,24 @@ def enforce_token_scopes():
     unchanged. A scoped token must come from a header, may only reach routes
     marked with require_scope, and must hold every scope the route needs.
     A refused request therefore has no side effect and fires no webhook.
+
+    A scope in EXPLICIT_SCOPES (voice, #705) is the exception for full tokens:
+    a full token does not include it and is refused on a route that needs it.
     """
     if not request.endpoint or request.endpoint == 'static':
         return
-    if session.get('_user_id'):
+    from src.utils.token_auth import resolve_request_token, scope_error_response, signed_in_by_session
+    if signed_in_by_session():
         return  # a browser session takes precedence over a token, as in Flask-Login
-    from src.utils.token_auth import resolve_request_token, scope_error_response
     api_token, via_query = resolve_request_token()
-    if api_token is None or api_token.scope_set is None:
+    if api_token is None:
+        return
+    if api_token.scope_set is None:
+        from src.models.api_token import EXPLICIT_SCOPES
+        full_view = app.view_functions.get(request.endpoint)
+        explicit = (getattr(full_view, '_required_scopes', None) or frozenset()) & EXPLICIT_SCOPES
+        if explicit:
+            return scope_error_response(explicit, api_token)
         return
     if via_query:
         resp = jsonify({'error': translate('server.apiError.scoped_token_header_only'),
@@ -906,7 +809,8 @@ def handle_csrf_error(error):
         # sign anyone out.
         if request.endpoint == 'auth.logout' and same_origin:
             from flask_login import logout_user
-            from src.api.auth import signed_out_redirect
+            from src.api.auth import revoke_sessions_on_logout, signed_out_redirect
+            revoke_sessions_on_logout()
             logout_user()
             return signed_out_redirect()
         # Any other form with an expired or missing token: back to the page
@@ -947,6 +851,25 @@ _app_version = get_version()
 @app.context_processor
 def inject_app_version():
     return {'app_version': _app_version}
+
+# js_module_url() and js_module_preload() for the templates: the entry files
+# of the JavaScript bundle (static/dist, scripts/build_js.sh) when it is
+# built, else the source modules under static/js (#725).
+from src.utils import js_bundle as _js_bundle
+_js_bundle.init_app(app, _app_version)
+# Versioned static files (?v=<app version>) of a built release are kept by
+# the browser for 30 days; STATIC_IMMUTABLE_CACHE=false: not registered.
+# Registered after js_bundle's hook, so it runs before it, and the one-year
+# header of a hashed bundle file is set last.
+from src.utils import static_cache as _static_cache
+_static_cache.init_app(app)
+
+from src.utils.assistant_limits import MAX_QUESTION_CHARS as _max_question_chars
+
+@app.context_processor
+def inject_assistant_limits():
+    """The longest question the chat routes accept, for the composer's maxlength (#634)."""
+    return {'max_question_chars': _max_question_chars}
 
 from src.utils.i18n_bootstrap import i18n_bootstrap as _i18n_bootstrap
 
@@ -990,7 +913,7 @@ def inject_ui_themes():
     from src.utils.localization import translate
 
     def static_url(path):
-        return url_for('static', filename=path) if has_request_context() else '/static/' + path
+        return url_for('static', filename=path, v=_app_version) if has_request_context() else '/static/' + path
 
     available = ui_themes.available_themes()
     signed_in = has_request_context() and current_user.is_authenticated
@@ -1008,6 +931,18 @@ def inject_ui_themes():
 
 
 @app.context_processor
+def inject_loading_overlay_text():
+    """Text of the full-page loading overlay (includes/loading_overlay.html),
+    which is drawn before the page's scripts and their translations load."""
+    from src.utils.localization import translate
+    return {'loading_overlay_text': {
+        'loading': translate('common.loading'),
+        'stalled': translate('server.loadingOverlay.stalled'),
+        'reload': translate('server.loadingOverlay.reload'),
+    }}
+
+
+@app.context_processor
 def inject_assistant_name():
     """The assistant's name (src/utils/assistant_name.py) for the templates,
     and for scripts through includes/i18n_bootstrap.html
@@ -1018,6 +953,13 @@ def inject_assistant_name():
     user = current_user if has_request_context() and current_user.is_authenticated else None
     name = assistant_name_of(user)
     return {'assistant_name': name, 'assistant_initial': assistant_initial(name)}
+
+
+@app.context_processor
+def inject_recording_status():
+    """The status sets (src/models/recording_status.py) for the server-rendered templates."""
+    from src.models import recording_status
+    return {'recording_status': recording_status}
 
 
 @app.context_processor
@@ -1033,10 +975,9 @@ def inject_help_center_link():
     Admins hosting their own FAQ/tutorial page set HELP_CENTER_URL (and
     optionally HELP_CENTER_LABEL) to surface it prominently for users.
     """
-    from src.models import SystemSetting
     return {
-        'help_center_url': (SystemSetting.get_setting('help_center_url', os.environ.get('HELP_CENTER_URL', '')) or '').strip(),
-        'help_center_label': (SystemSetting.get_setting('help_center_label', os.environ.get('HELP_CENTER_LABEL', '')) or '').strip(),
+        'help_center_url': system_settings.get('help_center_url') or '',
+        'help_center_label': system_settings.get('help_center_label') or '',
     }
 
 @app.context_processor
@@ -1044,6 +985,12 @@ def inject_registration_flag():
     """The login page offers the register link only when /register accepts (#479)."""
     from src.api.auth import registration_enabled
     return {'registration_enabled': registration_enabled()}
+
+@app.context_processor
+def inject_ui_languages():
+    """The interface languages, for the selects that list them."""
+    from src.utils.localization import UI_LANGUAGES
+    return {'ui_languages': UI_LANGUAGES}
 
 @app.context_processor
 def inject_output_languages():
@@ -1088,7 +1035,7 @@ os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
 # Ensure upload and instance directories exist
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-# Assuming the instance folder is handled correctly by Flask or created by setup.sh
+# Assuming the instance folder is handled correctly by Flask or created by the container entrypoint
 # os.makedirs(os.path.dirname(app.config['SQLALCHEMY_DATABASE_URI'].replace('sqlite:///', '/')), exist_ok=True)
 
 
@@ -1163,6 +1110,7 @@ from src.api.auth import auth_bp, init_auth_extensions
 from src.api.tokens import tokens_bp, init_tokens_helpers
 from src.api.shares import shares_bp, init_shares_helpers
 from src.api.recordings import recordings_bp, init_recordings_helpers
+from src.api.attachments import attachments_bp
 from src.api.tags import tags_bp, init_tags_helpers
 from src.api.folders import folders_bp, init_folders_helpers
 from src.api.groups import groups_bp, init_groups_helpers
@@ -1177,9 +1125,13 @@ from src.api.events import events_bp, init_events_helpers
 from src.api.system import system_bp, init_system_helpers
 from src.api.push_notifications import push_bp
 from src.api.notifications import notifications_bp
+# Registers the session hook that raises a notice for every internal share
+import src.services.notice_conditions  # noqa: F401,E402
 from src.api.api_v1 import api_v1_bp, init_api_v1_helpers
 from src.api.recording_sessions import recording_sessions_bp
 from src.api.webhooks import webhooks_bp
+from src.api.meeting_bots import meeting_bots_bp
+from src.api.meeting_calendar import meeting_calendar_bp
 
 # Database initialization (extracted to src/init_db.py)
 from src.init_db import initialize_database
@@ -1187,34 +1139,44 @@ with app.app_context():
     from src.models.system import register_system_setting_cache_invalidation
     register_system_setting_cache_invalidation()
     initialize_database(app)
+    # One-time migration of the legacy transcription-model settings into the
+    # asr_config_json document. Best effort: a failure must not stop startup.
+    try:
+        from src.services import asr_config as _asr_config
+        from src.services.transcription import get_registry as _get_registry
+        # The migration reads the environment connector. An environment
+        # without one is reported once, by initialize_config() below.
+        with _get_registry().failures_reported_by_caller():
+            _asr_config.ensure_migrated()
+    except Exception as _asr_migration_error:  # noqa: BLE001
+        app.logger.warning('ASR configuration migration failed: %s', _asr_migration_error)
 
 # Application configuration (extracted to src/config/app_config.py)
 from src.config.app_config import initialize_config
-client, chunking_service, version = initialize_config(app)
+chunking_service, version = initialize_config(app)
 
 # Initialize blueprint helpers (inject extensions and utility functions)
 init_auth_extensions(bcrypt, csrf, limiter)
 init_tokens_helpers(bcrypt, csrf, limiter)
-init_shares_helpers(has_recording_access, limiter)
-from src.services import audit as _audit_log
-_audit_log.init_access_check(has_recording_access)
-init_recordings_helpers(has_recording_access=has_recording_access, editable_recording_ids=editable_recording_ids, get_user_recording_status=get_user_recording_status, set_user_recording_status=set_user_recording_status, enrich_recording_dict_with_user_status=enrich_recording_dict_with_user_status, bcrypt=bcrypt, csrf=csrf, limiter=limiter, chunking_service=chunking_service)
-init_tags_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_folders_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_groups_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_admin_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_speakers_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_inquire_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_templates_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_events_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter)
-init_system_helpers(has_recording_access=has_recording_access, bcrypt=bcrypt, csrf=csrf, limiter=limiter, chunking_service=chunking_service)
-init_api_v1_helpers(has_recording_access=has_recording_access, get_user_recording_status=get_user_recording_status, set_user_recording_status=set_user_recording_status, enrich_recording_dict_with_user_status=enrich_recording_dict_with_user_status, bcrypt=bcrypt, csrf=csrf, limiter=limiter, chunking_service=chunking_service)
+init_shares_helpers(limiter)
+init_recordings_helpers(get_user_recording_status=get_user_recording_status, set_user_recording_status=set_user_recording_status, enrich_recording_dict_with_user_status=enrich_recording_dict_with_user_status, bcrypt=bcrypt, csrf=csrf, limiter=limiter, chunking_service=chunking_service)
+init_tags_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_folders_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_groups_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_admin_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_speakers_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_inquire_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_templates_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_events_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter)
+init_system_helpers(bcrypt=bcrypt, csrf=csrf, limiter=limiter, chunking_service=chunking_service)
+init_api_v1_helpers(get_user_recording_status=get_user_recording_status, set_user_recording_status=set_user_recording_status, enrich_recording_dict_with_user_status=enrich_recording_dict_with_user_status, bcrypt=bcrypt, csrf=csrf, limiter=limiter, chunking_service=chunking_service)
 
 # Register blueprints
 app.register_blueprint(auth_bp)
 app.register_blueprint(tokens_bp)
 app.register_blueprint(shares_bp)
 app.register_blueprint(recordings_bp)
+app.register_blueprint(attachments_bp)
 app.register_blueprint(tags_bp)
 app.register_blueprint(folders_bp)
 app.register_blueprint(groups_bp)
@@ -1245,6 +1207,16 @@ app.register_blueprint(recording_sessions_bp)
 app.register_blueprint(webhooks_bp)
 csrf.exempt(webhooks_bp)
 
+# Meeting bots: the SPA routes keep CSRF. The provider's webhook carries no
+# session and is checked by its signature instead, so only it is exempted.
+app.register_blueprint(meeting_bots_bp)
+from src.api.meeting_bots import meeting_bot_webhook as _meeting_bot_webhook_view
+csrf.exempt(_meeting_bot_webhook_view)
+
+# Meeting calendar: the SPA routes keep CSRF; the two GET routes of the
+# Microsoft sign-in change no data but the pending sign-in of the session.
+app.register_blueprint(meeting_calendar_bp)
+
 # PWA Web Share Target (issue #285): the native share sheet cannot round-trip
 # a CSRF token, so the share-target endpoint is exempted. Authentication still
 # happens via the session cookie carried by the browser; @login_required
@@ -1260,12 +1232,14 @@ app.register_blueprint(studio_bp)
 # that it changes with every image (src/studio/asset_version.py).
 from src.studio.asset_version import asset_version as _studio_asset_version
 _app_version = _studio_asset_version(app.static_folder, _app_version)
+# js_module_url and static_cache compare with this copy of it.
+app.extensions['speakr_js_version'] = _app_version
 # --- end studio add-on ---
 
 # File monitor and scheduler initialization functions below
 
 # Startup functions (extracted to src/config/startup.py)
-from src.config.startup import initialize_file_monitor, get_file_monitor_functions, initialize_auto_deletion_scheduler, run_startup_tasks
+from src.config.startup import run_startup_tasks
 
 # Run startup tasks
 run_startup_tasks(app)
@@ -1283,6 +1257,18 @@ from src.services.incognito_temp import cleanup_stale as _cleanup_incognito_temp
 with app.app_context():
     _cleanup_incognito_temp()
 
+# --- Response compression ---------------------------------------------------
+# Flask runs after_request callbacks in reverse registration order. This hook
+# is registered before the four header hooks below (no-crawl, static release,
+# query-token deprecation, security headers), so it runs after them and sees
+# their headers. It is registered after js_bundle's immutable_bundle_headers
+# (js_bundle.init_app above), so it runs before that hook: the Cache-Control
+# of a hashed bundle file is set on the already compressed response, which is
+# fine, since that hook only sets Cache-Control and this one only reads
+# no-transform, which a view sets. RESPONSE_COMPRESSION=false: not registered.
+from src.utils import response_compression as _response_compression
+_response_compression.init_app(app)
+
 # --- No-Crawl System: HTTP Headers ---
 @app.after_request
 def add_no_crawl_headers(response):
@@ -1291,6 +1277,17 @@ def add_no_crawl_headers(response):
     This provides defense-in-depth alongside robots.txt and meta tags.
     """
     response.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive, nosnippet, noimageindex'
+    return response
+
+
+@app.after_request
+def add_static_release_header(response):
+    """Name the release of each static file (#712). The service worker
+    answers a transient error for an unversioned module with its cached copy
+    only when that copy carries the release of the worker and of the page,
+    so a page never runs files of two releases."""
+    if request.endpoint == 'static':
+        response.headers['X-Speakr-Version'] = _app_version
     return response
 
 
@@ -1314,11 +1311,19 @@ def add_security_headers(response):
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
-    # Deny sensors the app never uses; allow mic + screen capture (recording).
-    response.headers.setdefault(
-        'Permissions-Policy',
-        'geolocation=(), camera=(), microphone=(self), display-capture=(self), interest-cohort=()'
-    )
+    # Deny sensors the app never uses; allow mic + screen capture
+    # (recording) unless browser recording is disabled, in which case the
+    # microphone and screen capture are denied for this origin too.
+    if _self.DISABLE_BROWSER_RECORDING:
+        response.headers.setdefault(
+            'Permissions-Policy',
+            'geolocation=(), camera=(), microphone=(), display-capture=(), interest-cohort=()'
+        )
+    else:
+        response.headers.setdefault(
+            'Permissions-Policy',
+            'geolocation=(), camera=(), microphone=(self), display-capture=(self), interest-cohort=()'
+        )
     if CONTENT_SECURITY_POLICY:
         response.headers.setdefault('Content-Security-Policy', CONTENT_SECURITY_POLICY)
     # HSTS only over HTTPS (request.is_secure reflects X-Forwarded-Proto via ProxyFix).
@@ -1332,7 +1337,26 @@ def robots_txt():
     """Serve robots.txt to instruct crawlers not to index the site."""
     return send_file(os.path.join(app.static_folder, 'robots.txt'), mimetype='text/plain')
 
+# --- Third-party notices ------------------------------------------------------
+@app.route('/third-party-notices')
+@login_required
+def third_party_notices():
+    """The notices of the third-party components, as plain text.
+
+    The file is THIRD-PARTY-NOTICES.md of the installed release (in an image,
+    /app/THIRD-PARTY-NOTICES.md), so the list matches the components in use.
+    The About tab of the account page links to it.
+    """
+    path = os.path.join(os.path.dirname(app.root_path), 'THIRD-PARTY-NOTICES.md')
+    if not os.path.isfile(path):
+        abort(404)
+    return send_file(path, mimetype='text/plain')
+
+
 # --- Service worker -----------------------------------------------------------
+FIREFOX_DIRECT_PAGES_LINE = b'self.SPEAKR_FIREFOX_DIRECT_PAGES = true;\n'
+
+
 @app.route('/sw.js')
 def service_worker():
     """Serve static/sw.js from the root, so that its scope is the whole app.
@@ -1341,19 +1365,26 @@ def service_worker():
     /static/sw.js it controlled no page. No Service-Worker-Allowed header is
     needed for a file at the root. The browser's update check must see a new
     release at once, so the file is revalidated on every request.
+
+    With the system setting firefox_direct_pages, a line that sets the flag is
+    sent before the file. The bytes and the ETag then differ, so browsers
+    install the changed worker without a new release.
     """
-    response = send_file(os.path.join(app.static_folder, 'sw.js'), mimetype='text/javascript', max_age=0)
+    path = os.path.join(app.static_folder, 'sw.js')
+    if system_settings.get('firefox_direct_pages'):
+        with open(path, 'rb') as f:
+            response = app.response_class(FIREFOX_DIRECT_PAGES_LINE + f.read(), mimetype='text/javascript')
+        response.add_etag()
+        response = response.make_conditional(request)
+    else:
+        response = send_file(path, mimetype='text/javascript', max_age=0)
     response.headers['Cache-Control'] = 'no-cache'
     return response
 
 
-if __name__ == '__main__':
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--debug', action='store_true', help='Run in debug mode')
-    args = parser.parse_args()
+def main(debug=False):
+    """The development server, for python src/app.py (see the top of this file).
 
-    # Consider using waitress or gunicorn for production
-    # waitress-serve --host 0.0.0.0 --port 8899 app:app
-    # For development:
-    app.run(host='0.0.0.0', port=8899, debug=args.debug)
+    Production runs gunicorn with src.app:app.
+    """
+    app.run(host='0.0.0.0', port=8899, debug=debug)

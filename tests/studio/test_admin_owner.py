@@ -7,8 +7,10 @@ import json
 
 import pytest
 
-from src.app import app, db, has_recording_access
+from src.app import app, db
 from src.models import AuditEvent, InternalShare, Recording, SharedRecordingState
+from src.services import recording_access
+from src.services.recording_access import EDIT, SHARE_USER, VIEW, can
 from src.studio import access, admin_owner
 from src.studio.models import StudioProject
 from tests.studio.support import World, sharing_on  # noqa: F401
@@ -80,6 +82,24 @@ def test_the_rule(world, off):
     assert not admin_owner.acts_as_owner(plain, 12345)
 
 
+def test_every_effect_of_speakrs_table_is_decided_here():
+    """An effect a new Speakr release adds is refused to an administrator until it is put in one of the two lists."""
+    assert admin_owner.OWNERS_EFFECTS | admin_owner.OWNERS_ALONE == set(recording_access.EFFECTS)
+    assert not admin_owner.OWNERS_EFFECTS & admin_owner.OWNERS_ALONE
+
+
+def test_the_two_lists_are_what_speakrs_access_rule_answers(world, people):
+    rec = db.session.get(Recording, people['loose'])
+    admin = _user(people['admin'])
+    needs_facts = {recording_access.CHANGE_LINK, recording_access.CHANGE_SHARE, recording_access.LOWER_SHARE,
+                   recording_access.OWN_JOB}
+    allowed = {effect for effect in set(recording_access.EFFECTS) - needs_facts if can(admin, rec, effect)}
+    assert allowed == admin_owner.OWNERS_EFFECTS
+    rec.user_id = None  # nobody's (#581)
+    assert not any(can(admin, rec, effect) for effect in admin_owner.OWNERS_EFFECTS)
+    db.session.rollback()
+
+
 # --- recordings ----------------------------------------------------------------
 
 def test_who_opens_a_recording_in_no_project(world, people):
@@ -93,14 +113,14 @@ def test_who_opens_a_recording_in_no_project(world, people):
 def test_off_gives_back_todays_behaviour(world, people, off):
     assert _get(world, people['admin'], f"/api/recordings/{people['loose']}").status_code == 404
     rec = db.session.get(Recording, people['loose'])
-    assert not has_recording_access(rec, _user(people['admin']))
+    assert not any(can(_user(people['admin']), rec, effect) for effect in admin_owner.OWNERS_EFFECTS)
 
 
 def test_the_admin_may_edit_as_the_owner_and_the_recipient_may_not(world, people):
     rec = db.session.get(Recording, people['loose'])
-    assert has_recording_access(rec, _user(people['admin']), require_edit=True, require_reshare=True)
-    assert not has_recording_access(rec, _user(people['recipient']), require_edit=True)
-    assert not has_recording_access(rec, _user(people['stranger']))
+    assert can(_user(people['admin']), rec, EDIT) and can(_user(people['admin']), rec, SHARE_USER)
+    assert not can(_user(people['recipient']), rec, EDIT)
+    assert not can(_user(people['stranger']), rec, VIEW)
     response = world.client(people['admin']).post('/save', json={'id': people['loose'], 'title': 'Retitled by the admin'})
     assert response.status_code == 200, response.get_data(as_text=True)
     db.session.expire_all()
@@ -162,7 +182,6 @@ def test_speakers_and_public_links_stay_the_owners(world, people):
     client = world.client(people['admin'])
     response = client.post(f"/recording/{people['loose']}/update_speakers", json={'speaker_map': {'SPEAKER_00': 'X'}})
     assert response.status_code == 403
-    assert client.post(f"/recording/{people['loose']}/auto_identify_speakers", json={}).status_code == 403
     https = {'X-Forwarded-Proto': 'https'}
     response = client.post(f"/api/recording/{people['loose']}/share", json={'share_summary': True}, headers=https)
     assert response.status_code in (403, 404)
@@ -178,7 +197,7 @@ def test_the_admin_shares_inside_the_site_as_the_owner(world, people):
 
 
 def test_tags_and_folders_stay_the_owners(world, people):
-    from src.api.folders import folder_assign_error
+    from src.services.folder_assign import folder_assign_error
     from src.models import Folder
     admin_folder = Folder(user_id=people['admin'], name='Admin folder')
     db.session.add(admin_folder)

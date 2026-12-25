@@ -15,6 +15,7 @@ import httpx
 from typing import Dict, Any, Set, List, Optional
 
 from src.utils.mime import guess_media_type
+from src.utils.media_input import MEDIA_INPUT
 
 from ..base import (
     BaseTranscriptionConnector,
@@ -23,11 +24,16 @@ from ..base import (
     TranscriptionResponse,
     TranscriptionSegment,
     ConnectorSpecifications,
+    PROBE_TIMEOUT_SECONDS,
+    ProbeResult,
+    probe_failure,
+    probe_result_from_response,
+    upload_timeout,
 )
 from ..exceptions import TranscriptionError, ConfigurationError, ProviderError
 from src.utils.error_body import summarize_error_body
 
-from src.utils.error_text import describe_body, log_failure
+from src.utils.error_text import log_failure
 logger = logging.getLogger(__name__)
 
 
@@ -43,6 +49,8 @@ class VibeVoiceTranscriptionConnector(BaseTranscriptionConnector):
         TranscriptionCapability.HOTWORDS,
     }
     PROVIDER_NAME = "vibevoice"
+    DISPLAY_NAME = "VibeVoice"
+    DESCRIPTION = "Microsoft VibeVoice ASR served by vLLM through its OpenAI-compatible API."
 
     # VibeVoice handles up to ~60 minutes per request; use app-level chunking beyond that
     SPECIFICATIONS = ConnectorSpecifications(
@@ -78,7 +86,8 @@ class VibeVoiceTranscriptionConnector(BaseTranscriptionConnector):
         self.client = httpx.Client(
             base_url=self.base_url,
             headers=headers,
-            timeout=httpx.Timeout(60.0, read=3600.0, write=300.0),
+            # The audio goes out base64-encoded in one request body (#795).
+            timeout=upload_timeout(read=3600.0),
             verify=True,
         )
 
@@ -106,7 +115,7 @@ class VibeVoiceTranscriptionConnector(BaseTranscriptionConnector):
                     tmp.write(audio_bytes)
                 result = subprocess.run(
                     ['ffprobe', '-v', 'quiet', '-show_entries', 'format=duration',
-                     '-of', 'default=noprint_wrappers=1:nokey=1', tmp_path],
+                     '-of', 'default=noprint_wrappers=1:nokey=1', *MEDIA_INPUT, tmp_path],
                     capture_output=True, text=True, timeout=10
                 )
                 if result.returncode == 0 and result.stdout.strip():
@@ -207,7 +216,10 @@ class VibeVoiceTranscriptionConnector(BaseTranscriptionConnector):
             result = response.json()
 
             # Extract the content from the chat completion response
-            content = result.get('choices', [{}])[0].get('message', {}).get('content', '')
+            # An empty or null list of choices is an empty answer, not a crash.
+            choices = (result.get('choices') if isinstance(result, dict) else None) or [{}]
+            message = (choices[0] or {}).get('message') or {}
+            content = message.get('content') or ''
             if not content:
                 raise TranscriptionError("VibeVoice returned empty content")
 
@@ -356,6 +368,20 @@ class VibeVoiceTranscriptionConnector(BaseTranscriptionConnector):
         except Exception:
             return False
 
+    def probe(self) -> ProbeResult:
+        headers = {}
+        if self.config.get('api_key'):
+            headers['Authorization'] = f"Bearer {self.config['api_key']}"
+        try:
+            response = httpx.get(
+                f'{self.base_url}/v1/models',
+                headers=headers,
+                timeout=PROBE_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as error:
+            return probe_failure(error)
+        return probe_result_from_response(response)
+
     @classmethod
     def get_config_schema(cls) -> Dict[str, Any]:
         """Return JSON schema for configuration."""
@@ -374,6 +400,7 @@ class VibeVoiceTranscriptionConnector(BaseTranscriptionConnector):
                 },
                 "api_key": {
                     "type": "string",
+                    "writeOnly": True,
                     "default": "",
                     "description": "API key for vLLM server (if required)"
                 }

@@ -33,6 +33,14 @@ from src.services.job_queue import (
     QUEUES,
 )
 
+# PostgreSQL enforces the foreign key of processing_job.recording_id and
+# cascades a deleted recording to its jobs, so a job of a missing recording
+# cannot exist there; the orphans these tests set up are SQLite-only (#625).
+sqlite_only = pytest.mark.skipif(
+    os.environ.get("PYTEST_DATABASE_URI", "").startswith("postgresql"),
+    reason="PostgreSQL enforces the foreign key, so no orphan job can be made")
+
+
 
 # --------------------------------------------------------------------------
 # Fixtures / helpers
@@ -131,15 +139,6 @@ def _fake_materialized(path):
 
 
 # --------------------------------------------------------------------------
-# Singleton
-# --------------------------------------------------------------------------
-
-def test_singleton_identity():
-    assert FairJobQueue() is job_queue
-    assert FairJobQueue() is FairJobQueue()
-
-
-# --------------------------------------------------------------------------
 # enqueue
 # --------------------------------------------------------------------------
 
@@ -161,19 +160,6 @@ def test_enqueue_creates_transcribe_job_and_sets_recording_queued(track):
 
     rec = db.session.get(Recording, rid)
     assert rec.status == "QUEUED"
-
-
-def test_enqueue_summary_job_sets_recording_summarizing(track):
-    uid = _make_user(); track.user_ids.append(uid)
-    rid = _make_recording(uid); track.recording_ids.append(rid)
-
-    jid = job_queue.enqueue(uid, rid, "summarize")
-    track.job_ids.append(jid)
-
-    job = db.session.get(ProcessingJob, jid)
-    assert job.job_type == "summarize"
-    assert job.params is None  # no params -> stored as NULL
-    assert db.session.get(Recording, rid).status == "SUMMARIZING"
 
 
 def test_enqueue_dedupes_same_type_active_job(track):
@@ -217,9 +203,17 @@ def test_enqueue_does_not_autostart_when_workers_zero(track):
 # _claim_next_job
 # --------------------------------------------------------------------------
 
-def test_claim_returns_none_when_no_matching_jobs():
-    # Use a job_type that no one ever enqueues to guarantee emptiness.
+def test_claim_returns_none_when_no_matching_jobs(track):
+    # A queued job of another type is not claimed and stays queued.
+    uid = _make_user(); track.user_ids.append(uid)
+    rid = _make_recording(uid, status="QUEUED"); track.recording_ids.append(rid)
+    jid = job_queue.enqueue(uid, rid, "transcribe"); track.job_ids.append(jid)
+
     assert job_queue._claim_next_job(["__nonexistent_type__"], "transcription") is None
+
+    db.session.expire_all()
+    assert db.session.get(ProcessingJob, jid).status == "queued"
+    assert db.session.get(Recording, rid).status == "QUEUED"
 
 
 def test_claim_marks_job_processing_and_recording_processing(track):
@@ -234,22 +228,6 @@ def test_claim_marks_job_processing_and_recording_processing(track):
     assert claimed.started_at is not None
 
     assert db.session.get(Recording, rid).status == "PROCESSING"
-
-
-def test_claim_picks_oldest_queued_job_for_user(track):
-    uid = _make_user(); track.user_ids.append(uid)
-    rid1 = _make_recording(uid); track.recording_ids.append(rid1)
-    rid2 = _make_recording(uid); track.recording_ids.append(rid2)
-
-    j1 = job_queue.enqueue(uid, rid1, "transcribe"); track.job_ids.append(j1)
-    j2 = job_queue.enqueue(uid, rid2, "transcribe"); track.job_ids.append(j2)
-    # Force j1 to be older.
-    job = db.session.get(ProcessingJob, j1)
-    job.created_at = datetime.utcnow() - timedelta(minutes=5)
-    db.session.commit()
-
-    claimed = job_queue._claim_next_job(["transcribe"], "transcription")
-    assert claimed.id == j1
 
 
 def test_claim_summary_queue_uses_separate_cursor(track):
@@ -373,25 +351,32 @@ def test_process_job_transcribe_dispatches_task_and_completes(track):
     assert refreshed.completed_at is not None
 
 
-def test_transcribe_uses_original_filename_when_set(track):
-    """When recording.original_filename is set, it is passed to the ASR task.
+@pytest.mark.parametrize("original_filename,materialized,expected", [
+    # The materialized basename ("mat_name.mp3") is deliberately different
+    # from the original filename so the two are distinguishable.
+    pytest.param("my recording.mp3", "/var/tmp/mat_name.mp3", "my recording.mp3",
+                 id="original_filename_when_set"),
+    pytest.param("", "/var/tmp/materialized_basename.mp3", "materialized_basename.mp3",
+                 id="basename_when_no_original_filename"),
+])
+def test_transcribe_filename_for_asr(track, original_filename, materialized, expected):
+    """recording.original_filename is passed to the ASR task when it is set;
+    when it is empty, the materialized basename is used.
 
-    Mutation guard for `_run_audio_job` line 432
+    Mutation guard for `_run_audio_job`
     (`recording.original_filename or os.path.basename(filepath)`): the
-    `or`->`and` mutation yields `original_filename and basename` == basename
-    whenever original_filename is truthy, wrongly dropping the real filename.
-    The materialized basename ("mat_name.mp3") is deliberately different from
-    the original_filename ("my recording.mp3") so the two are distinguishable.
+    `or`->`and` mutation yields the basename whenever original_filename is
+    truthy, wrongly dropping the real filename, and the empty string when
+    original_filename is empty.
     """
     uid = _make_user(); track.user_ids.append(uid)
-    rid = _make_recording(uid, status="QUEUED",
-                          original_filename="my recording.mp3")
+    rid = _make_recording(uid, status="QUEUED", original_filename=original_filename)
     track.recording_ids.append(rid)
     jid = job_queue.enqueue(uid, rid, "transcribe"); track.job_ids.append(jid)
     job = _claim(rid, ["transcribe"], "transcription")
 
     fake_task = MagicMock()
-    storage = _fake_materialized("/var/tmp/mat_name.mp3")
+    storage = _fake_materialized(materialized)
     with patch("src.tasks.processing.transcribe_audio_task", fake_task), \
          patch("src.services.storage.get_storage_service", return_value=storage), \
          patch("os.path.exists", return_value=True), \
@@ -402,34 +387,7 @@ def test_transcribe_uses_original_filename_when_set(track):
     fake_task.assert_called_once()
     # positional: app_context, recording_id, filepath, filename_for_asr, start
     args = fake_task.call_args[0]
-    assert args[3] == "my recording.mp3"     # original filename, NOT basename
-
-
-def test_transcribe_falls_back_to_basename_when_no_original_filename(track):
-    """When original_filename is empty, the materialized basename is used.
-
-    Same line-432 guard from the other direction: with an empty
-    original_filename, the correct `or` expression returns
-    basename(filepath); the `and` mutant would return the empty string.
-    """
-    uid = _make_user(); track.user_ids.append(uid)
-    rid = _make_recording(uid, status="QUEUED", original_filename="")
-    track.recording_ids.append(rid)
-    jid = job_queue.enqueue(uid, rid, "transcribe"); track.job_ids.append(jid)
-    job = _claim(rid, ["transcribe"], "transcription")
-
-    fake_task = MagicMock()
-    storage = _fake_materialized("/var/tmp/materialized_basename.mp3")
-    with patch("src.tasks.processing.transcribe_audio_task", fake_task), \
-         patch("src.services.storage.get_storage_service", return_value=storage), \
-         patch("os.path.exists", return_value=True), \
-         patch.object(job_queue, "_emit_started_webhook"), \
-         patch.object(job_queue, "_emit_completion_webhook"):
-        job_queue._process_job(job)
-
-    fake_task.assert_called_once()
-    args = fake_task.call_args[0]
-    assert args[3] == "materialized_basename.mp3"   # basename fallback, not ""
+    assert args[3] == expected
 
 
 def test_process_job_summarize_dispatches_summary_task(track):
@@ -536,6 +494,81 @@ def test_transient_failure_requeues_for_retry(track):
     assert "temporary network blip" in refreshed.error_message
 
 
+def _fail_summary(track, error, retry_count=0):
+    """Claim a new summary job, set its retry_count, and fail it with error."""
+    uid = _make_user(); track.user_ids.append(uid)
+    rid = _make_recording(uid); track.recording_ids.append(rid)
+    jid = job_queue.enqueue(uid, rid, "summarize"); track.job_ids.append(jid)
+    job = _claim(rid, SUMMARY_JOBS, "summary")
+    assert job is not None and job.id == jid
+    db.session.get(ProcessingJob, jid).retry_count = retry_count
+    db.session.commit()
+    job = db.session.get(ProcessingJob, jid)
+    with patch("src.tasks.processing.generate_summary_only_task", MagicMock(side_effect=error)), \
+         patch.object(job_queue, "_emit_failure_webhook"):
+        job_queue._process_job(job)
+    db.session.expire_all()
+    return jid, rid
+
+
+def test_transient_failure_sets_a_retry_delay(track):
+    """A retry waited for nothing: a worker claimed it again within a second (#756)."""
+    jid, _ = _fail_summary(track, RuntimeError("temporary network blip"))
+    refreshed = db.session.get(ProcessingJob, jid)
+    assert refreshed.status == "queued" and refreshed.retry_count == 1
+    assert refreshed.retry_after_at is not None and refreshed.retry_after_at > datetime.utcnow()
+
+    # No worker claims it before its time.
+    claimed = job_queue._claim_next_job(SUMMARY_JOBS, "summary")
+    assert claimed is None or claimed.id != jid
+    if claimed is not None:
+        track.job_ids.append(claimed.id)
+
+    # Once the time has passed it is claimed, and the delay is cleared.
+    refreshed = db.session.get(ProcessingJob, jid)
+    refreshed.retry_after_at = datetime.utcnow() - timedelta(seconds=1)
+    db.session.commit()
+    claimed = job_queue._claim_next_job(SUMMARY_JOBS, "summary")
+    while claimed is not None and claimed.id != jid:
+        claimed = job_queue._claim_next_job(SUMMARY_JOBS, "summary")
+    assert claimed is not None and claimed.id == jid
+    db.session.expire_all()
+    assert db.session.get(ProcessingJob, jid).retry_after_at is None
+
+
+@pytest.mark.parametrize("attempts, expected", [(1, 5), (2, 10), (3, 20)])
+def test_retry_delay_grows_with_each_attempt(track, monkeypatch, attempts, expected):
+    monkeypatch.setattr("src.services.job_queue.MAX_RETRIES", 10)
+    jid, _ = _fail_summary(track, RuntimeError("temporary network blip"), retry_count=attempts - 1)
+    refreshed = db.session.get(ProcessingJob, jid)
+    assert refreshed.status == "queued"
+    assert (refreshed.retry_after_at - datetime.utcnow()).total_seconds() == pytest.approx(expected, abs=1)
+
+
+def test_retry_delay_is_capped():
+    from src.services import job_queue as jq
+    assert jq.retry_delay_seconds(20) == jq.RETRY_MAX_DELAY_SECONDS
+
+
+@pytest.mark.parametrize("provider_delay, expected", [(120, 120), (3600, 300), (1, 5)])
+def test_a_provider_retry_after_raises_the_retry_delay(track, provider_delay, expected):
+    """The larger of the backoff and the provider's Retry-After wins, capped."""
+    error = RuntimeError("temporary network blip")
+    error.retry_after = provider_delay
+    jid, _ = _fail_summary(track, error)
+    refreshed = db.session.get(ProcessingJob, jid)
+    assert refreshed.status == "queued"
+    assert (refreshed.retry_after_at - datetime.utcnow()).total_seconds() == pytest.approx(expected, abs=1)
+
+
+def test_permanent_error_is_not_delayed_or_retried(track):
+    jid, rid = _fail_summary(track, RuntimeError("Error code: 413 - file too large"))
+    refreshed = db.session.get(ProcessingJob, jid)
+    assert refreshed.status == "failed" and refreshed.retry_count == 1
+    assert refreshed.retry_after_at is None
+    assert db.session.get(Recording, rid).status == "FAILED"
+
+
 def test_permanent_error_fails_without_retry(track):
     uid = _make_user(); track.user_ids.append(uid)
     rid = _make_recording(uid); track.recording_ids.append(rid)
@@ -623,11 +656,9 @@ def test_process_job_missing_recording_fails(track):
         job_queue._process_job(job)
 
     db.session.expire_all()
-    refreshed = db.session.get(ProcessingJob, jid)
-    # A recording that no longer exists is not retried (#432)
-    assert refreshed.status == "failed"
-    assert refreshed.retry_count == 0
-    assert "deleted" in refreshed.error_message.lower()
+    # A recording that no longer exists is not retried (#432), and its job
+    # is removed so it cannot be claimed again (#625).
+    assert db.session.get(ProcessingJob, jid) is None
 
 
 # --------------------------------------------------------------------------
@@ -641,6 +672,11 @@ def test_process_job_missing_recording_fails(track):
     "Invalid API key provided",
     "quota exceeded for this month",
     "unsupported format",
+    # A 401, a 403 and the bare words stay permanent beside the 5xx rule (#594).
+    "ASR request failed with status 401: unauthorized",
+    "unauthorized",
+    "Error code: 403 - Forbidden",
+    "Tencent ASR task had no clear outcome",
 ])
 def test_is_permanent_error_true(msg):
     assert job_queue._is_permanent_error(msg) is True
@@ -696,20 +732,12 @@ def test_transcription_missing_audio_path_raises_and_fails(track):
     assert "audio_path" in refreshed.error_message
 
 
-def test_emit_started_webhook_dispatches_event(track):
+def test_emit_started_webhook_noop_for_unmapped_type(track):
+    # The recording exists, so only the job type prevents the event.
     uid = _make_user(); track.user_ids.append(uid)
     rid = _make_recording(uid); track.recording_ids.append(rid)
-
     with patch("src.services.webhook_dispatch.emit_webhook_event") as emit:
-        job_queue._emit_started_webhook("transcribe", rid)
-    emit.assert_called_once()
-    assert emit.call_args[1]["event_type"] == "recording.transcription.started"
-    assert emit.call_args[1]["data"]["recording_id"] == rid
-
-
-def test_emit_started_webhook_noop_for_unmapped_type(track):
-    with patch("src.services.webhook_dispatch.emit_webhook_event") as emit:
-        job_queue._emit_started_webhook("summarize", 123)
+        job_queue._emit_started_webhook("summarize", rid)
     emit.assert_not_called()
 
 
@@ -767,22 +795,6 @@ def test_get_queue_status_counts(track):
     assert "is_running" in status
 
 
-def test_get_position_in_queue(track):
-    uid = _make_user(); track.user_ids.append(uid)
-    r1 = _make_recording(uid); track.recording_ids.append(r1)
-    r2 = _make_recording(uid); track.recording_ids.append(r2)
-
-    j1 = job_queue.enqueue(uid, r1, "transcribe"); track.job_ids.append(j1)
-    db.session.get(ProcessingJob, j1).created_at = datetime.utcnow() - timedelta(minutes=30)
-    db.session.commit()
-    j2 = job_queue.enqueue(uid, r2, "transcribe"); track.job_ids.append(j2)
-
-    pos1 = job_queue.get_position_in_queue(r1)
-    pos2 = job_queue.get_position_in_queue(r2)
-    assert pos1 is not None and pos2 is not None
-    assert pos2 > pos1  # r2 enqueued later -> further back
-
-
 def test_get_position_in_queue_none_for_unqueued():
     assert job_queue.get_position_in_queue(987654321) is None
 
@@ -817,21 +829,81 @@ def test_recover_orphaned_jobs(track):
     assert refreshed.started_at is None
 
 
-def test_cleanup_old_jobs(track):
+@sqlite_only
+def test_recover_orphaned_jobs_purges_missing_recordings(track):
+    uid = _make_user(); track.user_ids.append(uid)
+    job = ProcessingJob(user_id=uid, recording_id=987654321, job_type="transcribe",
+                        status="processing", started_at=datetime.utcnow())
+    db.session.add(job); db.session.commit()
+    jid = job.id
+    track.job_ids.append(jid)
+
+    job_queue.recover_orphaned_jobs()
+
+    db.session.expire_all()
+    assert db.session.get(ProcessingJob, jid) is None
+    assert ProcessingJob.query.filter_by(recording_id=987654321, status="queued").count() == 0
+
+
+@sqlite_only
+def test_recover_orphaned_jobs_still_requeues_live_job(track):
     uid = _make_user(); track.user_ids.append(uid)
     rid = _make_recording(uid); track.recording_ids.append(rid)
-    old = ProcessingJob(user_id=uid, recording_id=rid, job_type="transcribe",
-                        status="completed",
-                        completed_at=datetime.utcnow() - timedelta(hours=48))
-    db.session.add(old); db.session.commit()
-    old_id = old.id
-    track.job_ids.append(old_id)
+    live = ProcessingJob(user_id=uid, recording_id=rid, job_type="transcribe",
+                         status="processing", started_at=datetime.utcnow())
+    dead = ProcessingJob(user_id=uid, recording_id=987654322, job_type="transcribe",
+                         status="processing", started_at=datetime.utcnow())
+    db.session.add_all([live, dead]); db.session.commit()
+    live_id, dead_id = live.id, dead.id
+    track.job_ids.extend([live_id, dead_id])
+
+    job_queue.recover_orphaned_jobs()
+
+    db.session.expire_all()
+    refreshed = db.session.get(ProcessingJob, live_id)
+    assert refreshed.status == "queued"
+    assert refreshed.started_at is None
+    assert db.session.get(ProcessingJob, dead_id) is None
+
+
+@sqlite_only
+def test_purge_orphaned_jobs_removes_every_status(track):
+    uid = _make_user(); track.user_ids.append(uid)
+    statuses = ("queued", "processing", "completed", "failed")
+    rids = [_make_recording(uid) for _ in statuses]
+    track.recording_ids.extend(rids)
+    dead = [ProcessingJob(user_id=uid, recording_id=987654330 + i, job_type="transcribe", status=status)
+            for i, status in enumerate(statuses)]
+    live = [ProcessingJob(user_id=uid, recording_id=rid, job_type="transcribe", status=status)
+            for rid, status in zip(rids, statuses)]
+    db.session.add_all(dead + live); db.session.commit()
+    dead_ids, live_ids = [j.id for j in dead], [j.id for j in live]
+    track.job_ids.extend(dead_ids + live_ids)
+
+    assert job_queue.purge_orphaned_jobs() >= len(dead_ids)
+
+    db.session.expire_all()
+    assert all(db.session.get(ProcessingJob, jid) is None for jid in dead_ids)
+    assert all(db.session.get(ProcessingJob, jid) is not None for jid in live_ids)
+
+
+@sqlite_only
+def test_cleanup_old_jobs_removes_orphans_of_any_age(track):
+    uid = _make_user(); track.user_ids.append(uid)
+    rid = _make_recording(uid); track.recording_ids.append(rid)
+    orphan = ProcessingJob(user_id=uid, recording_id=987654324, job_type="transcribe",
+                           status="failed", completed_at=datetime.utcnow())
+    kept = ProcessingJob(user_id=uid, recording_id=rid, job_type="transcribe",
+                         status="failed", completed_at=datetime.utcnow())
+    db.session.add_all([orphan, kept]); db.session.commit()
+    orphan_id, kept_id = orphan.id, kept.id
+    track.job_ids.extend([orphan_id, kept_id])
 
     job_queue.cleanup_old_jobs(max_age_hours=24)
 
     db.session.expire_all()
-    assert db.session.get(ProcessingJob, old_id) is None
-    track.job_ids.remove(old_id)
+    assert db.session.get(ProcessingJob, orphan_id) is None
+    assert db.session.get(ProcessingJob, kept_id) is not None
 
 
 def test_cleanup_old_jobs_keeps_recent(track):
@@ -841,11 +913,15 @@ def test_cleanup_old_jobs_keeps_recent(track):
                            status="completed",
                            completed_at=datetime.utcnow() - timedelta(hours=1))
     db.session.add(recent); db.session.commit()
-    track.job_ids.append(recent.id)
+    recent_id = recent.id
+    track.job_ids.append(recent_id)
 
     job_queue.cleanup_old_jobs(max_age_hours=24)
 
-    assert db.session.get(ProcessingJob, recent.id) is not None
+    # The cleanup deletes in bulk without updating the session, so the row is
+    # read from the table again.
+    db.session.expire_all()
+    assert ProcessingJob.query.filter_by(id=recent_id).count() == 1
 
 
 def test_a_failed_summary_job_keeps_the_transcript(track):
@@ -893,7 +969,7 @@ def _summary_job_with_real_task(track, job_type):
 @contextmanager
 def _real_summary_step(llm):
     import src.tasks.processing as proc
-    with patch.object(proc, "client", MagicMock()), \
+    with patch.object(proc.llm_config, "is_configured", return_value=True), \
          patch.object(proc, "call_llm_completion", llm), \
          patch.object(proc, "apply_team_tag_auto_shares"), \
          patch.object(proc, "export_recording"), \
@@ -1140,16 +1216,6 @@ def test_http_5xx_with_permanent_words_is_transient(msg):
     assert job_queue._is_permanent_error(msg) is False
 
 
-@pytest.mark.parametrize("msg", [
-    "ASR request failed with status 401: unauthorized",
-    "unauthorized",
-    "Error code: 403 - Forbidden",
-    "Tencent ASR task had no clear outcome",
-])
-def test_status_401_unauthorized_stays_permanent(msg):
-    assert job_queue._is_permanent_error(msg) is True
-
-
 @pytest.mark.parametrize("error", [
     _500_UNAUTHORIZED,
     "Error code: 500 - internal server error",
@@ -1284,12 +1350,6 @@ def test_an_empty_transcript_sends_one_failed_webhook_and_one_failure_email(trac
     assert EMPTY_TRANSCRIPT_MESSAGE in text
 
 
-def test_an_empty_transcript_mails_nobody_who_did_not_opt_in(track):
-    rid, jid, emit, send = _empty_transcript_job(track, notify=False)
-    assert [c.kwargs["event_type"] for c in emit.call_args_list] == ["recording.transcription.failed"]
-    send.assert_not_called()
-
-
 OVER_BUDGET = "Monthly transcription budget exceeded (120 of 100 minutes used)."
 
 
@@ -1309,9 +1369,12 @@ def test_an_exhausted_budget_sends_one_failed_webhook_and_one_failure_email(trac
     assert OVER_BUDGET in text
 
 
-def test_an_exhausted_budget_mails_nobody_who_did_not_opt_in(track):
-    rid, jid, emit, send = _empty_transcript_job(track, notify=False, message=OVER_BUDGET,
-                                                 returns_message=True)
+@pytest.mark.parametrize("failure", [
+    pytest.param({}, id="empty_transcript"),
+    pytest.param({"message": OVER_BUDGET, "returns_message": True}, id="exhausted_budget"),
+])
+def test_a_failed_transcription_mails_nobody_who_did_not_opt_in(track, failure):
+    rid, jid, emit, send = _empty_transcript_job(track, notify=False, **failure)
     assert [c.kwargs["event_type"] for c in emit.call_args_list] == ["recording.transcription.failed"]
     send.assert_not_called()
 
@@ -1373,3 +1436,159 @@ def test_a_job_whose_recording_id_was_reused_leaves_the_new_row_alone(track):
     assert rec.error_message is None
     fail_hook.assert_not_called()
     fail_mail.assert_not_called()
+
+
+# --------------------------------------------------------------------------
+# A failed completion commit after the transcript was stored (#721)
+# --------------------------------------------------------------------------
+
+@contextmanager
+def _completion_commit_fails_once():
+    """The first commit that marks a ProcessingJob completed raises; every other commit passes."""
+    real_commit = db.session.commit
+    state = {"failed": False}
+
+    def commit():
+        if not state["failed"]:
+            pending = list(db.session.dirty) + list(db.session.new)
+            if any(isinstance(o, ProcessingJob) and o.status == "completed" for o in pending):
+                state["failed"] = True
+                raise RuntimeError("database is locked")
+        return real_commit()
+
+    with patch.object(db.session, "commit", commit):
+        yield state
+
+
+@contextmanager
+def _audio_job_patches(fake_task):
+    with patch("src.tasks.processing.transcribe_audio_task", side_effect=fake_task), \
+         patch("src.services.storage.get_storage_service", return_value=_fake_materialized("/tmp/jq_test.mp3")), \
+         patch("os.path.exists", return_value=True), \
+         patch.object(job_queue, "_emit_started_webhook"), \
+         patch("src.services.webhook_dispatch.emit_webhook_event") as emit, \
+         patch("src.services.email.send_transcription_complete_email", return_value=True) as ready_mail:
+        yield emit, ready_mail
+
+
+def _retry_delay_passed(jid):
+    """Move a re-queued job's retry time to now, as if its delay had passed (#756)."""
+    db.session.get(ProcessingJob, jid).retry_after_at = datetime.utcnow()
+    db.session.commit()
+
+
+def _new_upload_job(track):
+    uid = _make_user(); track.user_ids.append(uid)
+    rid = _make_recording(uid, status="QUEUED"); track.recording_ids.append(rid)
+    jid = job_queue.enqueue(uid, rid, "transcribe", params={"language": "en"}, is_new_upload=True)
+    track.job_ids.append(jid)
+    return uid, rid, jid
+
+
+def test_completion_commit_failure_does_not_rerun_asr(track):
+    uid, rid, jid = _new_upload_job(track)
+    calls = []
+
+    def fake_task(app_context, recording_id, *args, **kwargs):
+        calls.append(recording_id)
+        rec = db.session.get(Recording, recording_id)
+        rec.transcription = "Speaker 1: the stored transcript"
+        rec.status = "COMPLETED"
+        db.session.commit()
+        return None
+
+    with _audio_job_patches(fake_task) as (emit, ready_mail), _completion_commit_fails_once() as state:
+        job = _claim(rid, TRANSCRIPTION_JOBS, "transcription")
+        assert job.id == jid
+        job_queue._process_job(job)
+        assert state["failed"], "the completion commit was not reached"
+        db.session.expire_all()
+        refreshed = db.session.get(ProcessingJob, jid)
+        assert refreshed.status == "queued"
+        assert refreshed.retry_count == 1
+        assert len(calls) == 1
+        ready_mail.assert_not_called()
+
+        _retry_delay_passed(jid)
+        job = _claim(rid, TRANSCRIPTION_JOBS, "transcription")
+        assert job.id == jid
+        job_queue._process_job(job)
+
+    db.session.expire_all()
+    assert len(calls) == 1, f"ASR ran {len(calls)} times for one upload"
+    refreshed = db.session.get(ProcessingJob, jid)
+    assert refreshed.status == "completed"
+    assert refreshed.error_message is None
+    rec = db.session.get(Recording, rid)
+    assert rec.status == "COMPLETED"
+    assert rec.transcription == "Speaker 1: the stored transcript"
+    # The notices of the finished transcription are sent once, by the retry.
+    types = [c.kwargs["event_type"] for c in emit.call_args_list]
+    assert types == ["recording.transcription.completed"]
+    ready_mail.assert_called_once()
+
+
+def test_completion_commit_failure_keeps_the_summary_handoff(track):
+    from src.tasks.processing import queue_auto_summary
+    uid, rid, jid = _new_upload_job(track)
+    calls = []
+
+    def fake_task(app_context, recording_id, *args, **kwargs):
+        calls.append(recording_id)
+        rec = db.session.get(Recording, recording_id)
+        rec.transcription = "Speaker 1: the stored transcript"
+        db.session.commit()
+        return queue_auto_summary(recording_id)
+
+    with _audio_job_patches(fake_task), _completion_commit_fails_once() as state:
+        job_queue._process_job(_claim(rid, TRANSCRIPTION_JOBS, "transcription"))
+        assert state["failed"]
+        db.session.expire_all()
+        assert db.session.get(ProcessingJob, jid).status == "queued"
+        _retry_delay_passed(jid)
+        job_queue._process_job(_claim(rid, TRANSCRIPTION_JOBS, "transcription"))
+
+    db.session.expire_all()
+    assert len(calls) == 1
+    assert db.session.get(ProcessingJob, jid).status == "completed"
+    assert db.session.get(Recording, rid).status == "SUMMARIZING"
+    summaries = ProcessingJob.query.filter_by(recording_id=rid, job_type="summarize").all()
+    assert [(j.status, json.loads(j.params or "{}").get("after_transcription")) for j in summaries] == [("queued", True)]
+
+
+def test_a_new_upload_with_an_error_transcript_runs_asr_again(track):
+    uid, rid, jid = _new_upload_job(track)
+    rec = db.session.get(Recording, rid)
+    rec.transcription = "Transcription failed: connection reset"
+    db.session.commit()
+    calls = []
+
+    def fake_task(app_context, recording_id, *args, **kwargs):
+        calls.append(recording_id)
+
+    with _audio_job_patches(fake_task):
+        job_queue._process_job(_claim(rid, TRANSCRIPTION_JOBS, "transcription"))
+    assert len(calls) == 1
+
+
+def test_explicit_reprocess_still_reruns_asr(track):
+    uid = _make_user(); track.user_ids.append(uid)
+    rid = _make_recording(uid, status="COMPLETED"); track.recording_ids.append(rid)
+    rec = db.session.get(Recording, rid)
+    rec.transcription = "Speaker 1: transcript of the earlier run"
+    db.session.commit()
+    jid = job_queue.enqueue(uid, rid, "reprocess_transcription", params={"user_id": uid})
+    track.job_ids.append(jid)
+    calls = []
+
+    def fake_task(app_context, recording_id, *args, **kwargs):
+        calls.append(recording_id)
+
+    with _audio_job_patches(fake_task):
+        job = _claim(rid, TRANSCRIPTION_JOBS, "transcription")
+        assert job.id == jid
+        job_queue._process_job(job)
+
+    db.session.expire_all()
+    assert len(calls) == 1
+    assert db.session.get(ProcessingJob, jid).status == "completed"

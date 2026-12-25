@@ -2,8 +2,12 @@
 # (v<upstream version>-studio.<n>, for example v0.11.0-studio.1):
 #
 #   ghcr.io/<owner>/speakr-studio        the app: upstream's lite image built from
-#                                        this repository + Dockerfile.studio
+#                                        a copy of this repository with the name
+#                                        written in, + Dockerfile.studio
 #   ghcr.io/<owner>/speakr-whisper-arc   the Intel Arc transcription service (whisper/)
+#
+# On a pull request that touches the image, the app's image is built and tested
+# and not published.
 #
 # GitHub-hosted runners only. Never point a job of this public repository at a
 # self-hosted runner: a pull request could then run code on that machine.
@@ -14,6 +18,17 @@ on:
   push:
     tags:
       - 'v*-studio.*'
+  pull_request:
+    paths:
+      - 'Dockerfile*'
+      - '.dockerignore'
+      - 'requirements*'
+      - 'scripts/**'
+      - 'src/studio/**'
+      - 'static/**'
+      - 'templates/**'
+      - 'tests/studio/**'
+      - '.github/workflows/studio-publish.yml'
   workflow_dispatch:
 
 permissions:
@@ -48,8 +63,17 @@ jobs:
           echo "image=ghcr.io/${owner}/speakr-studio" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Build upstream's lite image from this repository
-        run: docker build --build-arg PRODUCTION=1 --build-arg LIGHTWEIGHT=1 -t speakr-base:lite .
+      # ScriptBot instead of Speakr, in a copy of the repository. Before the build,
+      # because upstream's Dockerfile bundles the page scripts under names made from
+      # their content (src/studio/rebrand.py).
+      - name: Write the name into a copy of this repository
+        run: |
+          mkdir "$RUNNER_TEMP/context"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/context"
+          python3 -I src/studio/rebrand.py "$RUNNER_TEMP/context"
+
+      - name: Build upstream's lite image from that copy
+        run: docker build --build-arg PRODUCTION=1 --build-arg LIGHTWEIGHT=1 -t speakr-base:lite "$RUNNER_TEMP/context"
 
       - name: Build the studio image on top
         run: |
@@ -74,22 +98,35 @@ jobs:
         if: always()
         run: docker logs studio-smoke 2>&1 | tail -n 200 || true
 
+      # The image has no pip, so pytest comes from outside.
+      - name: Get pytest for the tests inside the image
+        run: |
+          python3 -m pip install -q --disable-pip-version-check --target "$RUNNER_TEMP/pytest" \
+            --python-version 3.11 --only-binary=:all: pytest==9.2.0
+
+      - name: The image has no shell but sh, and no way to install packages
+        run: |
+          docker run --rm --entrypoint sh speakr-studio:ci -c \
+            'for tool in bash apt apt-get pip pip3; do if command -v "$tool"; then exit 1; fi; done'
+
       # Upstream's test workflow runs tests/studio without the add-on's own
       # packages (requirements-studio.txt), so the slide deck tests skip there.
       # Here they run inside the image, where python-pptx is installed.
       - name: Studio tests inside the image
         run: |
-          docker run --rm -v "$PWD":/repo -w /repo -e PYTHONDONTWRITEBYTECODE=1 --entrypoint sh speakr-studio:ci -c \
-            'pip install -q --disable-pip-version-check pytest==9.2.0 && python -c "import pptx" && python -m pytest tests/studio -q -p no:cacheprovider -rs'
+          docker run --rm -v "$PWD":/repo -v "$RUNNER_TEMP/pytest":/pytest:ro -w /repo \
+            -e PYTHONPATH=/app:/pytest -e PYTHONDONTWRITEBYTECODE=1 --entrypoint sh speakr-studio:ci -c \
+            'python -c "import pptx" && python -m pytest tests/studio -q -p no:cacheprovider -rs'
 
       # What the image serves: the name ScriptBot, no Speakr, no link to GitHub but
       # the licence's (src/studio/rebrand.py). Run in /app, against the app's files as
-      # the build rewrote them, not the checkout's; tests/ is mounted there.
+      # they are in the image, not the checkout's; tests/ is mounted there.
       - name: Served text says ScriptBot (inside the image)
         run: |
-          docker run --rm -v "$PWD/tests":/app/tests:ro -w /app -e PYTHONDONTWRITEBYTECODE=1 -e STUDIO_SERVED_CHECK=1 \
-            --entrypoint sh speakr-studio:ci -c \
-            'pip install -q --disable-pip-version-check pytest==9.2.0 && python -m pytest tests/studio/test_served_name.py tests/studio/test_asset_version.py -q -p no:cacheprovider -rs'
+          docker run --rm -v "$PWD/tests":/app/tests:ro -v "$RUNNER_TEMP/pytest":/pytest:ro -w /app \
+            -e PYTHONPATH=/app:/pytest -e PYTHONDONTWRITEBYTECODE=1 -e STUDIO_SERVED_CHECK=1 \
+            --entrypoint python speakr-studio:ci \
+            -m pytest tests/studio/test_served_name.py tests/studio/test_asset_version.py -q -p no:cacheprovider -rs
 
       # The app runs as a user without a writable home. A PDF rendered that way
       # must find the image's font cache valid and print nothing; a stale cache
@@ -102,6 +139,7 @@ jobs:
           if [ -n "$out" ]; then printf '%s\n' "$out"; exit 1; fi
 
       - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
@@ -109,6 +147,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push
+        if: github.event_name != 'pull_request'
         run: |
           image="${{ steps.meta.outputs.image }}"
           version="${{ steps.meta.outputs.version }}"
@@ -120,6 +159,7 @@ jobs:
           fi
 
   whisper-arc:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read

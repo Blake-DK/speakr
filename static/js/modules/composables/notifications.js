@@ -18,11 +18,21 @@ export function useNotifications(state, utils) {
 
     const notifications = ref([]);
     const unreadCount = ref(0);
+    // The notices the list has; the menu shows its section only when > 0.
+    const activeCount = ref(0);
     const isNotificationsOpen = ref(false);
     let pollTimer = null;
 
     const csrf = () =>
         document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+
+    // Every endpoint answers with both counts; this is the one place they
+    // are taken over. An empty list closes the section.
+    const applyCounts = (data) => {
+        unreadCount.value = data.unread_count || 0;
+        activeCount.value = data.active_count || 0;
+        if (activeCount.value === 0) isNotificationsOpen.value = false;
+    };
 
     // Failures here are silent by design: a notification panel that cannot
     // reach the server should not raise an error banner over whatever the
@@ -30,8 +40,7 @@ export function useNotifications(state, utils) {
     const refreshCount = async () => {
         try {
             const response = await fetch('/api/notifications/count');
-            const data = await readJsonResponse(response, t);
-            unreadCount.value = data.unread_count || 0;
+            applyCounts(await readJsonResponse(response, t));
         } catch (e) {
             /* leave the last known count in place */
         }
@@ -42,7 +51,7 @@ export function useNotifications(state, utils) {
             const response = await fetch('/api/notifications');
             const data = await readJsonResponse(response, t);
             notifications.value = data.notifications || [];
-            unreadCount.value = data.unread_count || 0;
+            applyCounts(data);
         } catch (e) {
             notifications.value = [];
         }
@@ -54,11 +63,22 @@ export function useNotifications(state, utils) {
         return t(notification.message_key, notification.params || {});
     };
 
-    const toggleNotifications = async () => {
-        isNotificationsOpen.value = !isNotificationsOpen.value;
-        if (!isNotificationsOpen.value) return;
+    const LEVEL_ICONS = {
+        error: 'fa-circle-exclamation text-red-500',
+        warning: 'fa-triangle-exclamation text-amber-500',
+    };
+    /** The icon of a notice's level. */
+    const notificationIcon = (notification) =>
+        LEVEL_ICONS[notification && notification.level] || 'fa-circle-info text-[var(--text-accent)]';
 
+    const toggleNotifications = async () => {
+        if (isNotificationsOpen.value) {
+            isNotificationsOpen.value = false;
+            return;
+        }
+        // Loaded before the list opens, so it never opens empty.
         await loadNotifications();
+        isNotificationsOpen.value = notifications.value.length > 0;
         // Opening the panel is what counts as having seen them.
         if (unreadCount.value > 0) markAllRead();
     };
@@ -70,8 +90,7 @@ export function useNotifications(state, utils) {
                 headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
                 body: JSON.stringify({}),
             });
-            const data = await readJsonResponse(response, t);
-            unreadCount.value = data.unread_count || 0;
+            applyCounts(await readJsonResponse(response, t));
             notifications.value = notifications.value.map(n => ({ ...n, read: true }));
         } catch (e) {
             /* the badge corrects itself on the next poll */
@@ -86,16 +105,29 @@ export function useNotifications(state, utils) {
             });
             const data = await readJsonResponse(response, t);
             notifications.value = notifications.value.filter(n => n.id !== id);
-            unreadCount.value = data.unread_count || 0;
+            applyCounts(data);
         } catch (e) {
             /* leave it on screen rather than lying about having cleared it */
         }
     };
 
+    let visibilityHandler = null;
+
+    const pollIfVisible = () => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        refreshCount();
+    };
+
     const startNotificationPolling = () => {
         if (pollTimer) return;
         refreshCount();
-        pollTimer = setInterval(refreshCount, POLL_INTERVAL_MS);
+        pollTimer = setInterval(pollIfVisible, POLL_INTERVAL_MS);
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            visibilityHandler = () => {
+                if (!document.hidden) refreshCount();
+            };
+            document.addEventListener('visibilitychange', visibilityHandler);
+        }
     };
 
     const stopNotificationPolling = () => {
@@ -103,11 +135,15 @@ export function useNotifications(state, utils) {
             clearInterval(pollTimer);
             pollTimer = null;
         }
+        if (visibilityHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', visibilityHandler);
+            visibilityHandler = null;
+        }
     };
 
     return {
-        notifications, unreadCount, isNotificationsOpen,
-        notificationText, toggleNotifications, loadNotifications,
+        notifications, unreadCount, activeCount, isNotificationsOpen,
+        notificationText, notificationIcon, toggleNotifications, loadNotifications,
         markAllRead, dismissNotification,
         startNotificationPolling, stopNotificationPolling,
     };

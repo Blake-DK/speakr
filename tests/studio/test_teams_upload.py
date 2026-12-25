@@ -104,16 +104,14 @@ def _transcribe(recording_id, path, speech_to_text):
     with patch('src.services.transcription.get_connector', return_value=speech_to_text), \
          patch.object(proc, 'is_video_file', return_value=False), \
          patch.object(proc, 'convert_if_needed', return_value=MagicMock(was_converted=False)), \
-         patch.object(proc, 'client', MagicMock()), \
          patch.object(proc, 'ENABLE_INQUIRE_MODE', False), \
          patch.object(proc, 'generate_title_task') as title, \
-         patch.object(proc, 'generate_summary_only_task') as summary, \
          patch.object(proc, 'chunking_service') as chunker:
         chunker.needs_chunking.return_value = False
         chunker.get_audio_duration.return_value = 60.0
         proc.transcribe_with_connector(app.app_context(), recording_id, path, 'Meeting.mp3', time.time(),
                                        mime_type='audio/mpeg')
-    return title, summary
+    return title
 
 
 def test_the_job_uses_the_teams_transcript_once_and_summarises_once(world, tmp_path):
@@ -128,16 +126,19 @@ def test_the_job_uses_the_teams_transcript_once_and_summarises_once(world, tmp_p
         handle.write(b'\x00' * 1024)
     speech_to_text = MagicMock()
     try:
-        title, summary = _transcribe(recording_id, path, speech_to_text)
+        title = _transcribe(recording_id, path, speech_to_text)
     finally:
         os.remove(path)
         # The job records the minutes as usage; that row would keep the test's user (PostgreSQL).
         from src.models import TranscriptionUsage
         db.session.rollback()
+        summaries = ProcessingJob.query.filter_by(recording_id=recording_id, job_type='summarize').count()
         TranscriptionUsage.query.filter_by(user_id=owner).delete(synchronize_session=False)
         db.session.commit()
     speech_to_text.transcribe.assert_not_called()
-    assert title.call_count == 1 and summary.call_count == 1
+    # The title in this job, the summary as a job of its own.
+    assert title.call_count == 1 and title.call_args.kwargs['will_auto_summarize'] is True
+    assert summaries == 1
     db.session.expire_all()
     stored = json.loads(db.session.get(Recording, recording_id).transcription)
     # Names as Teams wrote them, digits too (no SPEAKER_NN).

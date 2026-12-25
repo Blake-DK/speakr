@@ -15,14 +15,9 @@ When speakers are merged:
 
 import json
 
-import numpy as np
 from src.database import db
 from src.models import Speaker, SpeakerSnippet
-from src.services.speaker_embedding_matcher import (
-    serialize_embedding,
-    deserialize_embedding,
-    calculate_confidence
-)
+from src.utils.search import text_equals
 
 
 def merge_speakers(target_id, source_ids, user_id):
@@ -69,11 +64,12 @@ def merge_speakers(target_id, source_ids, user_id):
     # people had instead of averaging them into one vector.
     _merge_voice_samples(target, sources)
 
-    # Transfer snippets
-    for source in sources:
-        SpeakerSnippet.query.filter_by(speaker_id=source.id).update(
-            {'speaker_id': target_id}
-        )
+    # Transfer snippets in one batch query
+    valid_source_ids = [source.id for source in sources]
+    if valid_source_ids:
+        SpeakerSnippet.query.filter(
+            SpeakerSnippet.speaker_id.in_(valid_source_ids)
+        ).update({'speaker_id': target_id}, synchronize_session=False)
 
     # Combine usage statistics
     for source in sources:
@@ -93,7 +89,7 @@ def merge_speakers(target_id, source_ids, user_id):
             try:
                 combined_history.sort(key=lambda x: x.get('timestamp', ''))
                 target.embeddings_history = combined_history[-10:]
-            except:
+            except (TypeError, AttributeError):
                 # If sorting fails, just concatenate and truncate
                 target.embeddings_history = (target_history + source_history)[-10:]
 
@@ -139,11 +135,10 @@ def rename_speaker_in_recordings(user_id, old_name, new_name, speaker_id=None, n
     """
     from src.models import Recording, TranscriptChunk
 
-    old_key = old_name.strip().lower()
     chunks_updated = 0
     for chunk in TranscriptChunk.query.filter(
             TranscriptChunk.user_id == user_id,
-            db.func.lower(db.func.trim(TranscriptChunk.speaker_name)) == old_key).all():
+            text_equals(db.func.trim(TranscriptChunk.speaker_name), old_name.strip())).all():
         chunk.speaker_name = new_name
         chunks_updated += 1
 
@@ -159,7 +154,8 @@ def rename_speaker_in_recordings(user_id, old_name, new_name, speaker_id=None, n
                     p = new_name if _same_name(p, old_name) else p
                     if not any(_same_name(p, m) for m in merged):
                         merged.append(p)
-                recording.participants = ', '.join(merged)
+                from src.utils.speaker_labels import join_participants
+                recording.participants = join_participants(merged)
                 fields.add('participants')
 
         if recording.transcription:
@@ -182,7 +178,7 @@ def rename_speaker_in_recordings(user_id, old_name, new_name, speaker_id=None, n
                             segment['speaker_id'] = new_speaker_id
                             hit = True
                 if hit:
-                    recording.transcription = json.dumps(segments)
+                    recording.transcription = json.dumps(segments, ensure_ascii=False)
                     fields.add('transcription')
 
         # The label map records which name each diarization label shows;
@@ -227,48 +223,12 @@ def _merge_voice_samples(target, sources):
     from src.services.voice_profiles import _materialize_legacy
     for speaker in [target] + list(sources):
         _materialize_legacy(speaker)
-    for source in sources:
-        SpeakerVoiceSample.query.filter_by(speaker_id=source.id).update({'speaker_id': target.id})
+    src_ids = [source.id for source in sources]
+    if src_ids:
+        SpeakerVoiceSample.query.filter(
+            SpeakerVoiceSample.speaker_id.in_(src_ids)
+        ).update({'speaker_id': target.id}, synchronize_session=False)
     db.session.flush()
-
-
-def _combine_embeddings(target, sources):
-    """
-    Combine embeddings from multiple speakers using weighted average.
-
-    Weight is based on embedding_count (more samples = more weight).
-
-    Args:
-        target: Target Speaker instance
-        sources: List of source Speaker instances
-    """
-    all_embeddings = []
-    all_counts = []
-
-    # Add target's embedding if it exists
-    if target.average_embedding:
-        all_embeddings.append(deserialize_embedding(target.average_embedding))
-        all_counts.append(target.embedding_count or 1)
-
-    # Add all source embeddings
-    for source in sources:
-        if source.average_embedding:
-            all_embeddings.append(deserialize_embedding(source.average_embedding))
-            all_counts.append(source.embedding_count or 1)
-
-    if not all_embeddings:
-        # No embeddings to combine
-        return
-
-    # Calculate weighted average
-    total_count = sum(all_counts)
-    weights = [c / total_count for c in all_counts]
-
-    combined_emb = np.average(all_embeddings, axis=0, weights=weights)
-
-    # Update target
-    target.average_embedding = serialize_embedding(combined_emb)
-    target.embedding_count = total_count
 
 
 def preview_merge(target_id, source_ids, user_id):
@@ -306,13 +266,15 @@ def preview_merge(target_id, source_ids, user_id):
     # Calculate combined statistics
     combined_use_count = target.use_count
     combined_embedding_count = target.embedding_count or 0
-    total_snippets = SpeakerSnippet.query.filter_by(speaker_id=target_id).count()
+    all_speaker_ids = [target_id] + [source.id for source in sources]
+    total_snippets = SpeakerSnippet.query.filter(
+        SpeakerSnippet.speaker_id.in_(all_speaker_ids)
+    ).count()
 
     source_names = []
     for source in sources:
         combined_use_count += source.use_count
         combined_embedding_count += (source.embedding_count or 0)
-        total_snippets += SpeakerSnippet.query.filter_by(speaker_id=source.id).count()
         source_names.append(source.name)
 
     return {

@@ -21,7 +21,7 @@ Both features work independently of domain restrictions—you can use email veri
 
 ### Required Environment Variables
 
-Set these variables in your `.env` file (see `config/env.email.example` for a complete template):
+Set these variables in your `.env` file (see section 16 of the reference, `config/env.example`; `config/env.email.example` is a merge-only supplement with the same settings):
 
 ```bash
 # Enable email features
@@ -36,6 +36,9 @@ SMTP_PASSWORD=your-app-password
 SMTP_USE_TLS=true
 SMTP_FROM_ADDRESS=noreply@yourdomain.com
 SMTP_FROM_NAME=Speakr
+
+# The address users reach Speakr on; required for reset and verification mail
+APP_BASE_URL=https://speakr.example.com
 ```
 
 Restart Speakr after updating environment variables.
@@ -54,7 +57,7 @@ Restart Speakr after updating environment variables.
 | `SMTP_USE_SSL` | `false` | Use SSL encryption (port 465) |
 | `SMTP_FROM_ADDRESS` | `noreply@yourdomain.com` | Email address shown in "From" field |
 | `SMTP_FROM_NAME` | `Speakr` | Display name shown alongside from address |
-| `APP_BASE_URL` | (none) | External URL of this instance, used for all links in email; recommended whenever SMTP is configured |
+| `APP_BASE_URL` | (none) | External URL of this instance, used for all links in email; required for password-reset and verification mail |
 
 ### Processing Notifications
 
@@ -79,13 +82,17 @@ path:
 APP_BASE_URL=https://speakr.example.com
 ```
 
-Links in verification and password-reset mail are built from this address.
-Without it, the host is taken from the request, and a request for a reset link
-can carry a forged `Host` or `X-Forwarded-Host` header that points the emailed
-link at another site. A warning is logged when such a link is sent without
-`APP_BASE_URL`. Notification mail is sent from a background worker, which has no
-request to look at, so without this variable a notification is sent without a
-link to the recording.
+Links in verification and password-reset mail are built from this address,
+never from the request: a request for a reset link can carry a forged `Host` or
+`X-Forwarded-Host` header. Without `APP_BASE_URL`, Speakr sends no
+password-reset and no verification mail. The page for a forgotten password still
+answers as usual, so it does not reveal which addresses have an account. When SMTP
+is configured and `APP_BASE_URL` is not set, an error is logged at startup and
+every administrator sees a notice. With strict verification
+(`REQUIRE_EMAIL_VERIFICATION=true`) this matters most: new accounts cannot be
+verified, so they cannot sign in until `APP_BASE_URL` is set. Notification mail
+is sent from a background worker, which has no request to look at, so without
+this variable a notification is sent without a link to the recording.
 
 Note that each recording sends its own message, so a bulk upload of fifty files
 produces fifty emails. The setting is most useful for long recordings the user
@@ -213,6 +220,8 @@ SMTP_PASSWORD=your-password
 - **Password reset links**: Valid for 1 hour
 
 Users can request new links if their tokens expire.
+
+Each link works once. A newer email replaces the link of an earlier one. Only a SHA-256 hash of the token in a link is stored in the database, so a copy of the database holds no working link. Links sent by v0.11.4 or earlier stop working on the upgrade to v0.11.5, and a new link can be requested.
 
 ## Migration Behavior
 

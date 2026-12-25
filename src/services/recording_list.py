@@ -13,17 +13,31 @@ lists.
 from sqlalchemy import case, func
 from sqlalchemy.orm import defer, joinedload, selectinload, with_expression
 
+from src.services.recording_access import is_owner, shares_of
 from src.database import db
 from src.models import (
-    Folder, GroupMembership, InternalShare, Recording, RecordingTag, Share, SharedRecordingState, Tag, User,
+    Folder, GroupMembership, InternalShare, Recording, RecordingAttachment, RecordingTag, Share,
+    SharedRecordingState, Tag, User,
 )
+from src.models.recording import copy_span_fields, resolved_span
+from src.utils import system_settings
 
 # Long columns the list payload never reads. Nothing on the list path may
 # touch them: a deferred column read later costs one query per row.
 _LIST_DEFERRED = (
-    Recording.transcription, Recording.summary, Recording.error_message, Recording.speaker_embeddings,
-    Recording.speaker_label_map, Recording.prompt_variables, Recording.resolved_hotwords,
-    Recording.resolved_initial_prompt,
+    Recording.transcription, Recording.summary, Recording.transcription_translation,
+    Recording.error_message, Recording.speaker_embeddings, Recording.speaker_label_map,
+    Recording.prompt_variables, Recording.resolved_hotwords, Recording.resolved_initial_prompt,
+    Recording.summary_prompt_used, Recording.summary_prompt_source_name,
+)
+
+# Heavy columns not read by GET /api/v1/recordings or /api/v1/recordings/changes.
+# error_message stays loaded because failed rows include it in the API v1 payload.
+_API_V1_LIST_DEFERRED = (
+    Recording.transcription, Recording.summary, Recording.transcription_translation,
+    Recording.notes, Recording.speaker_embeddings, Recording.speaker_label_map,
+    Recording.prompt_variables, Recording.resolved_hotwords, Recording.resolved_initial_prompt,
+    Recording.summary_prompt_used, Recording.summary_prompt_source_name,
 )
 
 
@@ -61,6 +75,11 @@ def _has_notes_expr():
     return case((func.length(stripped) > 0, 1), else_=0)
 
 
+def deferred_long_columns():
+    """Loader options that leave the long text columns until they are read."""
+    return [defer(column) for column in _LIST_DEFERRED]
+
+
 def list_load_options():
     """Loader options for a page query whose rows go through to_list_dict.
 
@@ -68,11 +87,33 @@ def list_load_options():
     (#508). Where the dialect has no trim with a character set, notes load as
     before and to_list_dict strips them in Python.
     """
-    options = [*_tags_and_folder_options(), *(defer(column) for column in _LIST_DEFERRED)]
+    options = [*_tags_and_folder_options(), *deferred_long_columns()]
     has_notes = _has_notes_expr()
     if has_notes is not None:
         options += [defer(Recording.notes), with_expression(Recording.list_has_notes, has_notes)]
     return options
+
+
+def _non_empty_expr(column):
+    """1 when a text column is non-null and non-empty, else 0."""
+    return case((column.isnot(None) & (column != ''), 1), else_=0)
+
+
+def api_v1_list_load_options():
+    """Loader options for GET /api/v1/recordings and /api/v1/recordings/changes.
+
+    Uses selectinload for folder and tags (avoiding Cartesian row multiplication
+    from joinedload on 1-to-many tag associations), defers all large TEXT/JSON
+    columns, and computes has_transcription / has_summary / has_translation in SQL.
+    """
+    return [
+        selectinload(Recording.folder),
+        selectinload(Recording.tag_associations).joinedload(RecordingTag.tag),
+        *(defer(column) for column in _API_V1_LIST_DEFERRED),
+        with_expression(Recording.list_has_transcription, _non_empty_expr(Recording.transcription)),
+        with_expression(Recording.list_has_summary, _non_empty_expr(Recording.summary)),
+        with_expression(Recording.list_has_translation, _non_empty_expr(Recording.transcription_translation)),
+    ]
 
 
 def full_load_options():
@@ -118,24 +159,25 @@ class RecordingListBatch:
     share_map is {recording_id: InternalShare} of the viewer's shares for the
     page, when the caller has already read it. duplicates=False skips the
     duplicate lookup for a caller that passes its own duplicate_info_map.
+    share_counts=False skips the outgoing share counts for a caller that
+    overwrites them (the detail of a recording the viewer does not own).
     """
 
-    def __init__(self, recordings, viewer, share_map=None, duplicates=True):
+    def __init__(self, recordings, viewer, share_map=None, duplicates=True, share_counts=True):
         self.viewer = viewer
         ids = [r.id for r in recordings]
-        foreign = [r for r in recordings if r.user_id != viewer.id]
+        foreign = [r for r in recordings if not is_owner(r, viewer)]
         foreign_ids = [r.id for r in foreign]
 
         if share_map is None:
-            share_map = {}
-            if foreign_ids:
-                share_map = {s.recording_id: s for s in InternalShare.query.filter(
-                    InternalShare.recording_id.in_(foreign_ids),
-                    InternalShare.shared_with_user_id == viewer.id)}
+            share_map = shares_of(viewer, foreign_ids)
         self.share_map = share_map
 
-        self.shared_with_counts = _counts(InternalShare.recording_id, ids)
-        self.public_share_counts = _counts(Share.recording_id, ids)
+        self.shared_with_counts = _counts(InternalShare.recording_id, ids) if share_counts else {}
+        self.public_share_counts = _counts(Share.recording_id, ids) if share_counts else {}
+        # Files per recording, for the merge dialog (Recording.to_list_dict).
+        self.attachment_counts = (_counts(RecordingAttachment.recording_id, ids)
+                                  if system_settings.get('enable_attachments') else {})
 
         self.states = {}
         if foreign_ids:
@@ -145,10 +187,15 @@ class RecordingListBatch:
         owner_ids = sorted({r.user_id for r in foreign if r.user_id is not None})
         self.owners = {u.id: u for u in User.query.filter(User.id.in_(owner_ids))} if owner_ids else {}
 
-        self._duplicates = self._load_duplicates(recordings) if duplicates else {}
+        # The owner's copies are shown to the owner only (Recording._for_viewer)
+        owned = [r for r in recordings if is_owner(r, viewer)]
+        self._duplicates = self._load_duplicates(owned) if duplicates else {}
 
         member_group_ids = group_ids_of(viewer, recordings)
         self._visible = {r.id: r.get_visible_tags(viewer, member_group_ids) for r in recordings}
+        # What the page shows: on the viewer's own recordings, also the group
+        # tags of groups the viewer is not in (Recording.get_display_tags)
+        self._display = {r.id: r.get_display_tags(viewer, member_group_ids) for r in recordings}
 
         self.tag_counts = _counts(RecordingTag.tag_id,
                                   sorted({t.id for tags in self._visible.values() for t in tags}))
@@ -156,20 +203,20 @@ class RecordingListBatch:
                                      sorted({r.folder_id for r in recordings if r.folder_id is not None}))
 
     def _load_duplicates(self, recordings):
-        # Scoped to each row's owner, as Recording.get_duplicate_info is, so a
-        # shared row lists its owner's copies and never the viewer's.
+        # Scoped to each row's owner, as Recording.get_duplicate_info is.
         pairs = {(r.user_id, r.file_hash) for r in recordings if r.file_hash and r.user_id is not None}
         if not pairs:
             return {}
         rows = db.session.query(Recording.id, Recording.title, Recording.created_at, Recording.user_id,
-                                Recording.file_hash).filter(
+                                Recording.file_hash, Recording.upload_trim_start, Recording.upload_trim_end,
+                                Recording.audio_duration_seconds).filter(
             Recording.user_id.in_(sorted({u for u, _ in pairs})),
             Recording.file_hash.in_(sorted({h for _, h in pairs})),
         ).order_by(Recording.created_at, Recording.id)
         copies = {}
-        for rid, title, created_at, user_id, file_hash in rows:
+        for rid, title, created_at, user_id, file_hash, start, end, duration in rows:
             if (user_id, file_hash) in pairs:
-                copies.setdefault((user_id, file_hash), []).append((rid, title, created_at))
+                copies.setdefault((user_id, file_hash), []).append((rid, title, created_at, start, end, duration))
         return copies
 
     def duplicate_info(self, recording):
@@ -179,6 +226,7 @@ class RecordingListBatch:
         dupes = self._duplicates.get((recording.user_id, recording.file_hash), [])
         if len(dupes) <= 1:
             return None
+        own_span = resolved_span(recording.upload_trim_start, recording.upload_trim_end)
         return {
             'total_copies': len(dupes),
             'copies': [
@@ -187,13 +235,18 @@ class RecordingListBatch:
                     'title': title or f'#{rid}',
                     'created_at': created_at.isoformat() if created_at else None,
                     'is_self': rid == recording.id,
+                    **copy_span_fields(start, end, duration),
+                    'is_same_span': rid == recording.id or resolved_span(start, end) == own_span,
                 }
-                for rid, title, created_at in dupes
+                for rid, title, created_at, start, end, duration in dupes
             ],
         }
 
     def visible_tags(self, recording):
         return self._visible[recording.id]
+
+    def display_tags(self, recording):
+        return self._display[recording.id]
 
     def tag_dict(self, tag):
         return tag.to_dict(recording_count=self.tag_counts.get(tag.id, 0))
@@ -203,21 +256,21 @@ class RecordingListBatch:
 
     def user_status(self, recording):
         """get_user_recording_status for the viewer: (is_inbox, is_highlighted)."""
-        if recording.user_id == self.viewer.id:
+        if is_owner(recording, self.viewer):
             return (recording.is_inbox, recording.is_highlighted)
         state = self.states.get(recording.id)
         return (state.is_inbox, state.is_highlighted) if state else (True, False)
 
     def user_notes(self, recording):
         """Recording.get_user_notes for the viewer."""
-        if recording.user_id == self.viewer.id:
+        if is_owner(recording, self.viewer):
             return recording.notes
         state = self.states.get(recording.id)
         return state.personal_notes if state else None
 
     def user_archived(self, recording):
         """get_user_archived for the viewer."""
-        if recording.user_id == self.viewer.id:
+        if is_owner(recording, self.viewer):
             return bool(recording.is_archived)
         state = self.states.get(recording.id)
         return bool(state and state.is_archived)

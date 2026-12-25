@@ -58,14 +58,14 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
 
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
-from browser_checks import PageProblems, check_common, en, login  # noqa: E402
+from browser_checks import PageProblems, check_common, clear_finished_jobs, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import AUDIO_SECONDS, TITLES, meeting_segments  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 LONG_TITLE, MEETING_TITLE = TITLES
@@ -233,7 +233,7 @@ class Phone:
 
     def set_theme(self, theme):
         """Save a UI theme in the account (the page takes the account's theme on every load)."""
-        response = self.page.request.post(f"{BASE}/api/user/preferences", headers={"X-CSRFToken": self.csrf(), "Content-Type": "application/json"},
+        response = self.page.request.post(f"{BASE}/api/user/preferences", max_retries=2, headers={"X-CSRFToken": self.csrf(), "Content-Type": "application/json"},
                                           data=json.dumps({"ui_theme": theme}))
         assert response.ok, f"could not save the theme {theme}: HTTP {response.status}"
 
@@ -321,7 +321,10 @@ def phone(browser):
     session = Phone(browser)
     if set(session.ids) != set(TITLES):
         session.close()
-        pytest.skip("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+        precondition_unmet("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+    # The layout is measured without rows in the processing queue: a finished
+    # job left by an earlier file adds one to every page
+    clear_finished_jobs(session.page.request, BASE)
     session.store(session.ids[MEETING_TITLE], meeting_segments())
     yield session
     session.close()
@@ -390,8 +393,10 @@ def test_one_top_bar_with_back_title_star_and_more(phone):
     phone.list_in_place()
     menu = phone.open_sheet("[data-phone-menu]", "menu")
     entries = menu.locator("[data-phone-menu-item]").evaluate_all("(els) => els.map((el) => el.dataset.phoneMenuItem)")
-    for entry in ("notifications", "shares", "settings", "scheme", "dark", "signout"):
+    for entry in ("shares", "settings", "scheme", "dark", "signout"):
         assert entry in entries, entries
+    # Notifications are listed only while there are some (none here)
+    assert "notifications" not in entries, entries
     assert menu.locator('a[href="/account"]').count() == 1
     phone.shot("phone-layout-test-menu")
     phone.close_sheet()
@@ -412,6 +417,8 @@ def test_rename_from_actions(phone):
     field.wait_for(state="visible", timeout=WAIT)
     assert page.locator(SHEET).count() == 0
     assert field.input_value() == MEETING_TITLE
+    # The cursor is in the field (#686: the shared title field is found by data-title-input)
+    phone.wait("() => document.activeElement && document.activeElement.matches('input[data-title-input][data-phone-title-input]')")
     # Esc leaves the title as it was
     field.fill("Another title")
     field.press("Escape")
@@ -467,7 +474,8 @@ def test_details_fold_and_the_info_sheet(phone):
     page = phone.page
     recording_id = phone.ids[MEETING_TITLE]
     phone.patches[recording_id] = {"meeting_date": "2026-03-02T10:02:00", "created_at": "2026-03-05T09:15:00",
-                                   "participants": "Dana Whitlock, Marco Ibarra"}
+                                   "participants": "Dana Whitlock, Marco Ibarra",
+                                   "transcript_corrections_applied": 3}
     phone.open(recording_id)
     assert phone.text_of("[data-phone-participants]", "Dana") == "Dana Whitlock, Marco Ibarra"
     toggle = page.locator("[data-phone-details-toggle]")
@@ -488,7 +496,7 @@ def test_details_fold_and_the_info_sheet(phone):
     text = info.inner_text()
     for part in (MEETING_TITLE, en("metadata.meetingDate"), "Mar 2, 2026", en("phone.uploadedLabel"), "Mar 5, 2026",
                  en("metadata.fileName"), "browser-test-", en("metadata.duration"), "1m 30s", en("metadata.fileSize"),
-                 "Dana Whitlock, Marco Ibarra"):
+                 "Dana Whitlock, Marco Ibarra", en("detail.corrections"), "3 automatic corrections applied"):
         assert part in text, f"Info lacks {part!r}: {text}"
     assert info.locator('[data-phone-action="info-meeting-date"]').count() == 1
     assert info.locator('[data-phone-action="info-participants"]').count() == 1
@@ -551,10 +559,11 @@ def test_actions_of_a_recording_shared_without_rights(phone):
     phone.page.locator("[data-phone-shared-in]").wait_for(state="visible", timeout=WAIT)
     names = phone.actions()
     kept = {"inbox", "star", "archive", "tags", "speakers", "edit-transcript", "bubbles", "download-transcript",
-            "translate", "translation-preferences", "stats", "info", "download-audio"}
+            "stats", "info", "download-audio"}
     assert kept <= names, sorted(kept - names)
+    # Translation needs edit rights (translate_transcription), as on the desktop
     gone = {"rename", "regenerate-title", "reprocess-transcription", "regenerate-summary", "reset", "share",
-            "delete-audio", "delete", "folder"}
+            "delete-audio", "delete", "folder", "translate", "translation-preferences"}
     assert not (names & gone), sorted(names & gone)
     assert names - kept <= OPTIONAL, sorted(names - kept)
     phone.check("actions of a shared recording")
@@ -649,7 +658,17 @@ def test_four_fixed_tabs_and_the_sheets_of_the_summary(phone):
     # Speaker stats: a button at the top of the summary opens a sheet
     stats = phone.open_sheet('[data-phone-open="stats"]', "stats")
     assert stats.locator("[data-phone-stats]").is_visible()
-    assert en("stats.perSpeaker") in stats.inner_text()
+    # The four figures and one block per speaker
+    assert stats.locator(".stats-fig").count() == 4 and "SPEAKER_00" in stats.locator(".stats-list").inner_text()
+    figures = stats.locator(".stats-fig").evaluate_all("""(els) => els.map((el) => {
+        const label = el.querySelector('.stats-fig__label'), value = el.querySelector('.stats-fig__value');
+        return { top: Math.round(label.getBoundingClientRect().top), bottom: Math.round(value.getBoundingClientRect().bottom),
+                 lines: Math.round(label.getBoundingClientRect().height / parseFloat(getComputedStyle(label).lineHeight)),
+                 cut: label.scrollWidth > label.clientWidth };
+    })""")
+    assert all(f["lines"] == 1 and not f["cut"] for f in figures), figures
+    for top in {f["top"] for f in figures}:
+        assert len({f["bottom"] for f in figures if f["top"] == top}) == 1, f"the figures of a row are not on one line: {figures}"
     phone.no_sideways_scroll("Speaker stats")
     phone.close_sheet()
     assert page.locator('[data-phone-tab="summary"]').get_attribute("aria-current") == "true"
@@ -726,7 +745,7 @@ def test_stats_and_events_are_at_the_top_of_the_summary_with_and_without_a_summa
         assert place["after"] == 0, (state, place)
         assert page.locator('[data-phone-open="events"] .ph-ib__badge').inner_text().strip() == "2"
         stats = phone.open_sheet('[data-phone-open="stats"]', "stats")
-        assert stats.locator("[data-phone-stats]").is_visible() and en("stats.perSpeaker") in stats.inner_text()
+        assert stats.locator("[data-phone-stats]").is_visible() and stats.locator(".stats-list__row").first.is_visible()
         phone.shot(f"phone-layout-test-summary-{state}-stats")
         phone.close_sheet()
         events = phone.open_sheet('[data-phone-open="events"]', "events")

@@ -494,7 +494,7 @@ html[data-ui-theme="desk"] .recording-group > .desk-row:nth-child(even) { backgr
 html[data-ui-theme="desk"] .desk-row:hover,
 html[data-ui-theme="desk"] .recording-group > .desk-row:nth-child(even):hover { background: var(--row-hover); }
 html[data-ui-theme="desk"] .desk-row.is-active,
-html[data-ui-theme="desk"] .recording-group > .desk-row.is-active:nth-child(even) { background: var(--row-selected); border-inline-start-color: var(--primary); }
+html[data-ui-theme="desk"] .recording-group > .desk-row.is-active:nth-child(even) { background: var(--row-selected); }
 html[data-ui-theme="desk"] .desk-row .col-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 html[data-ui-theme="desk"] .desk-row__title {
     margin: 0;
@@ -711,7 +711,6 @@ html[data-ui-theme="desk"] #leftMainColumn .error-display-container,
 html[data-ui-theme="desk"] #leftMainColumn .flex-1.overflow-y-auto.relative > div.text-center { padding: var(--sp-4); }
 html[data-ui-theme="desk"] #leftMainColumn .speaker-legend { margin: var(--sp-2) var(--sp-3); }
 html[data-ui-theme="desk"] #leftMainColumn .transcription-with-speakers { padding: var(--sp-3); }
-html[data-ui-theme="desk"] #leftMainColumn .processing-indicator-floating { border-radius: var(--r-2); }
 html[data-ui-theme="desk"] #leftMainColumn .transcript-segment { border-radius: 0; padding: 5px var(--sp-3); }
 html[data-ui-theme="desk"] #leftMainColumn .transcript-segment.active-playing-segment {
     background-color: var(--row-selected);
@@ -994,3 +993,17 @@ html[data-ui-theme="desk"] .ph-sheet__head { padding-top: 6px; border-bottom: 1p
 html[data-ui-theme="desk"] .ph-ps__play { border-radius: var(--r-3); }
 html[data-ui-theme="desk"] .ph-acct__avatar { border-radius: var(--r-3); }
 html[data-ui-theme="desk"] .ph-fab { height: 48px; }
+
+/* Selection mode: the rows of this theme have their checkbox at the start,
+   so the master checkboxes are at the start too, before their labels. */
+html[data-ui-theme="desk"] .select-master { flex-direction: row-reverse; padding-inline: 14px var(--sp-3); }
+html[data-ui-theme="desk"] .select-master__all { flex-direction: row-reverse; }
+html[data-ui-theme="desk"] .sidebar .recording-group-header.is-selecting,
+html[data-ui-theme="desk"] .recording-group-header.is-selecting { padding-inline-start: calc(14px + 28px); }
+html[data-ui-theme="desk"] .recording-group-header .recording-group-header__select { inset-inline-start: 14px; inset-inline-end: auto; }
+
+/* Selection mode: the "Select all" row is sticky at the top of the list,
+   and the sticky header of a date group is below that row. */
+html[data-ui-theme="desk"] .select-master { --select-master-bg: var(--surface); }
+html[data-ui-theme="desk"] body .sidebar .recording-group-header.is-selecting,
+html[data-ui-theme="desk"] body .recording-group-header.is-selecting { top: var(--select-master-height); }

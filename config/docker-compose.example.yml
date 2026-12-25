@@ -1,7 +1,8 @@
 services:
   app:
     # Use 'lite' tag for a smaller image (~700MB vs ~4.4GB) without PyTorch
-    # Semantic search in Inquire Mode falls back to text search; all other features work normally
+    # Semantic search in Inquire Mode falls back to text search unless EMBEDDING_BASE_URL
+    # points at an embedding provider; all other features work normally
     image: learnedmachine/speakr:latest
     container_name: speakr
     restart: unless-stopped
@@ -15,34 +16,31 @@ services:
     # 1. Copy this file to your project root:
     #    cp config/docker-compose.example.yml docker-compose.yml
     #
-    # 2. Copy the unified transcription config (RECOMMENDED):
-    #    cp config/env.transcription.example .env
+    # 2. Copy the environment configuration:
+    #    cp config/env.example .env
+    #
+    #    config/env.example is the reference for every setting.
+    #    Provider presets are the recipes in its section 9. The other
+    #    config/env.*.example files are supplements only; do not copy them
+    #    as a .env.
     #
     #    This supports all providers with auto-detection:
     #    - OpenAI GPT-4o with diarization (set TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize)
-    #    - Self-hosted ASR/WhisperX (set ASR_BASE_URL=http://your-asr:9000)
+    #    - Self-hosted ASR/WhisperX (set ASR_BASE_URL=http://your-asr:9000, and ASR_API_KEY
+    #      only when the service requires a key)
     #    - Legacy Whisper (set TRANSCRIPTION_MODEL=whisper-1)
     #
-    #    Legacy config files (still supported):
-    #    - config/env.whisper.example    - Standard Whisper API
-    #    - config/env.whisperx.example   - WhisperX with voice profiles
-    #    - config/env.asr.example        - Basic ASR with diarization
-    #
     # 3. Edit the .env file to add your API keys:
-    #    - TRANSCRIPTION_API_KEY (for OpenAI) or ASR_BASE_URL (for self-hosted)
+    #    - TRANSCRIPTION_API_KEY (for OpenAI), ASR_BASE_URL (for self-hosted), or ASR_API_KEY
+    #      (only when the ASR service requires a key)
     #    - TEXT_MODEL_API_KEY for summaries, titles, and chat (not needed for a local server without a key)
     #
     # 4. Start Speakr:
     #    docker compose up -d
     env_file:
       - .env
-    
-    environment:
-      # Set log level for troubleshooting
-      # Use ERROR for production (minimal logs)
-      # Use INFO for debugging issues (recommended when troubleshooting)
-      # Use DEBUG for detailed development logging
-      - LOG_LEVEL=ERROR
+    # LOG_LEVEL comes from .env (default INFO). Set it there so the same
+    # compose file works for every environment.
 
     # --- Volume Configuration ---
     # Choose ONE of the following volume configurations.
@@ -52,10 +50,14 @@ services:
       - ./instance:/data/instance
       # Optional: Uncomment if using auto-export feature (ENABLE_AUTO_EXPORT=true)
       # - ./exports:/data/exports
-      # Optional: Uncomment if using auto-processing feature (ENABLE_AUTO_PROCESSING=true)
+      # Optional: Uncomment when ENABLE_AUTO_PROCESSING=true. Drop files into
+      # ./auto-process on the host; AUTO_PROCESS_WATCH_DIR must stay at its
+      # default of /data/auto-process.
       # - ./auto-process:/data/auto-process
 
-    # Option 2: Docker-managed volumes.
+    # Option 2: Docker-managed volumes. Comment out the bind mounts above
+    # before uncommenting this block; a service cannot have two `volumes:`
+    # keys. The volumes are declared at the end of this file.
     # volumes:
     #   - speakr-uploads:/data/uploads
     #   - speakr-instance:/data/instance
@@ -63,3 +65,12 @@ services:
     #   # - speakr-exports:/data/exports
     #   # Optional: Uncomment if using auto-processing feature
     #   # - speakr-auto-process:/data/auto-process
+
+# Named volumes used by option 2 above. Compose creates a declared volume the
+# first time a service mounts it, so the unused declarations cost nothing
+# while option 1 is active.
+volumes:
+  speakr-uploads:
+  speakr-instance:
+  speakr-exports:
+  speakr-auto-process:

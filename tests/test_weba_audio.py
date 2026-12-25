@@ -9,10 +9,9 @@ import json
 import logging
 import mimetypes
 import os
-import shutil
+import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,10 +25,8 @@ from src.file_monitor import FileMonitor
 from src.utils.audio_conversion import convert_if_needed
 from src.utils.mime import guess_media_type
 
-from tests.test_upload_conversion_job import _jobs, _local_path, _run_convert_job, _upload, user  # noqa: F401
-
-needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
-                                  reason="ffmpeg/ffprobe not installed")
+from tests.support import needs_ffmpeg_ffprobe as needs_ffmpeg
+from tests.upload_conversion_support import _jobs, _local_path, _run_convert_job, _upload, user  # noqa: F401
 
 
 def _opus_weba(path):
@@ -137,11 +134,15 @@ def test_a_skipped_extension_is_logged_once_at_info(watch, caplog):
     for _ in range(3):
         assert scan() == []
     lines = _skip_lines(caplog)
+    from src.utils.log_filters import loggable_path
     assert sorted(r.getMessage() for r in lines) == sorted([
-        # The file is named by its extension at INFO, by its path at DEBUG (privacy review B2).
-        "Skipping <file .xyz> in the watch folder: the extension '.xyz' is not a supported audio or video type",
-        "Skipping <file> in the watch folder: the extension '(none)' is not a supported audio or video type",
+        # The file is named by a keyed digest at INFO, by its path at DEBUG (privacy review B2, #620).
+        f"Skipping {loggable_path('meeting.xyz')} in the watch folder: the extension '.xyz' is not a supported audio or video type",
+        f"Skipping {loggable_path('noextension')} in the watch folder: the extension '(none)' is not a supported audio or video type",
     ])
+    text = " ".join(r.getMessage() for r in lines)
+    assert "meeting" not in text and "noextension" not in text
+    assert re.search(r"<file [0-9a-f]{10}\.xyz>", text) and re.search(r"<file [0-9a-f]{10}>", text)
     assert all(r.levelno == logging.INFO for r in lines)
 
 

@@ -30,9 +30,16 @@ from src.models import (APIToken, Folder, GroupMembership, InternalShare, Record
                         SharedRecordingState, Tag, User)
 from src.utils.token_auth import hash_token
 
-from tests.test_folder_group_shares import _Client, _client, _shares, team  # noqa: F401  (fixture)
-from tests.test_auto_share_lifecycle import (_can_read, _drop_second_group, _into_folder, _leftover_state,
-                                             _second_group, _state)
+from tests.folder_shares_support import _client, _shares, team  # noqa: F401  (fixture)
+from tests.support import LoginClient as _Client
+from tests.folder_shares_support import (
+    _can_read,
+    _drop_second_group,
+    _into_folder,
+    _leftover_state,
+    _second_group,
+    _state,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -237,7 +244,7 @@ def outsider_recording(team):
 
 @pytest.mark.parametrize("how", HOWS)
 @pytest.mark.parametrize("kind", KINDS)
-def test_regroup_onto_another_users_recording_needs_edit_access(team, tag_on, token_for, outsider_recording,
+def test_regroup_onto_another_users_recording_needs_edit_and_reshare_access(team, tag_on, token_for, outsider_recording,
                                                                 how, kind):
     t = team
     r, share = outsider_recording
@@ -248,8 +255,16 @@ def test_regroup_onto_another_users_recording_needs_edit_access(team, tag_on, to
     assert db.session.get(type(source), source.id).group_id is None
     assert set(_shares(r.id)) == {t["owner"].id}
 
-    # With edit access, the owner outside the group gets no share and the group does
+    # Edit access alone does not do: the regroup shares the recording
     share.can_edit = True
+    db.session.commit()
+    resp = _change(t, source, {"group_id": t["group"].id}, how, token_for, expect=403)
+    assert resp.get_json()["code"] == "recording_share_denied"
+    db.session.expire_all()
+    assert set(_shares(r.id)) == {t["owner"].id}
+
+    # With re-share permission, the owner outside the group gets no share and the group does
+    share.can_reshare = True
     db.session.commit()
     _change(t, source, {"group_id": t["group"].id}, how, token_for)
     shares = _shares(r.id)

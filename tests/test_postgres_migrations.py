@@ -10,11 +10,11 @@ avoid accidentally connecting to and destroying a real application database.
 
 Usage:
     # Local (SQLite in-memory, safe):
-    python tests/test_postgres_migrations.py
+    python -m pytest tests/test_postgres_migrations.py
 
     # Against PostgreSQL (CI or explicit testing):
     TEST_DATABASE_URI=postgresql://user:pass@localhost:5432/testdb \
-        python tests/test_postgres_migrations.py
+        python -m pytest tests/test_postgres_migrations.py
 """
 
 import os
@@ -102,12 +102,16 @@ class TestDatabaseMigrations(unittest.TestCase):
         with self.app.app_context():
             tables = self._get_table_names()
             expected_tables = [
-                'user', 'recording', 'transcript_chunk', 'tag',
+                'user', 'recording', 'recording_attachment', 'transcript_chunk', 'tag',
                 'folder', 'share', 'internal_share', 'system_setting',
                 'speaker', 'processing_job', 'group', 'group_membership',
             ]
             for table in expected_tables:
                 self.assertIn(table, tables, f"Missing table: {table}")
+
+    def test_public_link_attachment_permission(self):
+        with self.app.app_context():
+            self.assertIn('share_attachments', self._get_column_names('share'))
 
     def test_user_migration_columns(self):
         """Verify columns added by migrations exist on the user table."""
@@ -137,6 +141,28 @@ class TestDatabaseMigrations(unittest.TestCase):
             ]
             for col in expected:
                 self.assertIn(col, columns, f"Missing recording column: {col}")
+
+    def test_upload_range_columns_are_added_to_an_existing_database(self):
+        """A database from before the upload range gets its columns at the next start (#699)."""
+        from sqlalchemy import text
+        added = {'recording': ('upload_trim_start', 'upload_trim_end'),
+                 'upload_join_part': ('trim_start', 'trim_end')}
+        with self.app.app_context():
+            for table, names in added.items():
+                for name in names:
+                    self.assertIn(name, self._get_column_names(table))
+            with db.engine.connect() as conn:
+                for table, names in added.items():
+                    for name in names:
+                        conn.execute(text(f'ALTER TABLE "{table}" DROP COLUMN {name}'))
+                conn.commit()
+            for table, names in added.items():
+                for name in names:
+                    self.assertNotIn(name, self._get_column_names(table))
+            initialize_database(self.app)
+            for table, names in added.items():
+                for name in names:
+                    self.assertIn(name, self._get_column_names(table), f"{table}.{name}")
 
     def test_tag_migration_columns(self):
         """Verify columns added by migrations exist on the tag table."""
@@ -183,7 +209,3 @@ class TestDatabaseMigrations(unittest.TestCase):
                 self.assertEqual(engine_name, 'postgresql')
             else:
                 self.assertEqual(engine_name, 'sqlite')
-
-
-if __name__ == '__main__':
-    unittest.main()

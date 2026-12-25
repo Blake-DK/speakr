@@ -105,7 +105,7 @@ class FileMonitor:
             return
         
         # Import Flask components inside function to avoid circular imports
-        from src.app import app, db, User
+        from src.app import app, User
             
         with app.app_context():
             try:
@@ -146,7 +146,7 @@ class FileMonitor:
                     self._scan_single_user_directory()
                     
             except Exception as e:
-                self.logger.error(f"Error during directory scan: {e}", exc_info=True)
+                self.logger.error(f"Error during directory scan: {loggable_error(e)}", exc_info=True)
             
             # Wait for next check
             time.sleep(self.check_interval)
@@ -250,7 +250,7 @@ class FileMonitor:
         if key in self._extension_skipped:
             return
         self._extension_skipped.add(key)
-        # The name of the file at DEBUG; a file with no extension has no label.
+        # The name of the file at DEBUG.
         self.logger.info(f"Skipping {loggable_path(file_path)} in the watch folder: the extension "
                          f"'{file_path.suffix or '(none)'}' is not a supported audio or video type")
         self.logger.debug(f"Skipped in the watch folder: {file_path}")
@@ -323,7 +323,7 @@ class FileMonitor:
                     self.logger.info(f"Unlocked {loggable_path(processing_path)} after processing error "
                                      f"(attempt {attempts} of {MAX_ATTEMPTS}, next in {delay}s).")
                 except Exception as rename_err:
-                    self.logger.error(f"CRITICAL: Failed to unlock file {loggable_path(processing_path)} after error: {rename_err}")
+                    self.logger.error(f"CRITICAL: Failed to unlock file {loggable_path(processing_path)} after error: {loggable_error(rename_err, processing_path, file_path)}")
 
     def _set_aside(self, processing_path, file_path, user_id, message_key, log_reason, reason=None):
         """Rename a file that cannot be processed to <name>.failed and tell its owner once."""
@@ -490,6 +490,9 @@ class FileMonitor:
                     success_status=202,
                     prepare=_prepare,
                     enforce_upload_limits=False,
+                    # A file put in the watch folder is always imported: its
+                    # owner has no way to ask for a copy there.
+                    replay_duplicates=False,
                 )
 
                 # ingest returns a Flask response tuple.
@@ -596,7 +599,9 @@ def _ensure_tag_folders_on_startup(app, watch_dir, mode):
                     try:
                         folder_path.mkdir(parents=True, exist_ok=True)
                     except OSError as e:
-                        app.logger.error(f"Could not create auto-process folder {folder_path}: {e}")
+                        # The folder is named by the user: the id of its tag at ERROR.
+                        app.logger.error(f"Could not create the auto-process folder of tag {tag.id}: {loggable_error(e, folder_path)}")
+                        app.logger.debug(f"Could not create auto-process folder {folder_path}: {e}")
 
             app.logger.info(f"Verified {len(tags)} auto-process tag folder(s)")
         except Exception as e:

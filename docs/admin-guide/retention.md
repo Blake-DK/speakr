@@ -74,6 +74,8 @@ Untagged recordings: Uses global (90 days)
 
 When a recording has multiple tags with different retention periods, the **shortest** period applies.
 
+A change of a group tag never shortens how long an existing recording of another user is kept. When a group admin sets a shorter period, turns protection off or deletes the tag, recordings owned by other users that would now be deleted earlier are excluded from automatic deletion. The owner of a recording can turn the exclusion off; the current settings then apply. The admin's own recordings follow the change at once, and so do recordings tagged after it. A longer period applies to every recording with the tag.
+
 ### 3. Tag-Based Protection
 Individual tags can protect recordings from auto-deletion entirely.
 
@@ -83,6 +85,13 @@ Individual tags can protect recordings from auto-deletion entirely.
 - Tag "Sprint Reviews": 180 days (longer than global)
 - Tag "Daily Standups": 14 days (shorter than global)
 - Tag "Legal" with protection enabled: Never deleted (permanent)
+
+### 4. Folder Protection
+A folder can protect its recordings from auto-deletion (**Protection** in the folder settings, or `retention_days: -1` through the API). A recording in such a folder is never deleted by retention, whatever its age, tags or the global period. The protection also holds while the administrator has turned folders off (`enable_folders`), because a deletion cannot be undone.
+
+When a group admin turns the protection of a group folder off, makes the folder personal or deletes it, the recordings of other users that it protected are excluded from automatic deletion. The owner of a recording can turn the exclusion off.
+
+A folder's retention period in days is stored but not applied yet: auto-deletion uses the global period and tag periods only.
 
 ## Protecting Recordings from Deletion
 
@@ -192,7 +201,7 @@ docker compose exec app python scripts/clean_unreferenced_files.py --move-to /da
 | `--yes` | No confirmation prompt is shown, for use in scripts. |
 | `--min-age-hours N` | Files changed within the last `N` hours are left alone (default 48). |
 
-**References.** A file is in use when a recording (`audio_path`), an upload part awaiting a join (`audio_path`) or a recording session (`upload_filename`) points to it. Paths are resolved by the storage layer, so `local://` locators, older absolute paths such as `/data/uploads/...` and older relative paths all count. A file with the same name as a recording whose file is missing is also kept, since it may be that recording's file after the uploads folder moved.
+**References.** A file is in use when a recording (`audio_path`), a recording attachment (`locator`), an upload part awaiting a join (`audio_path`) or a recording session (`upload_filename`) points to it. Paths are resolved by the storage layer, so `local://` locators, older absolute paths such as `/data/uploads/...` and older relative paths all count. A file with the same name as a recording whose file is missing is also kept, since it may be that recording's file after the uploads folder moved.
 
 **Scope.** Only plain files directly in `UPLOAD_FOLDER` (the layout of older releases) and the files below `UPLOAD_FOLDER/recordings` (or the configured `FILE_STORAGE_KEY_PREFIX`) are examined. The in-progress folders `_sessions` and `_staging`, the waveform cache `_peaks` (see [Waveform cache](storage.md#waveform-cache)), all other top-level folders, folders whose name starts with `_` or `.`, hidden files and symbolic links are skipped. A path that resolves outside the uploads folder is never touched. Before each file is removed, its references and age are checked again.
 
@@ -363,7 +372,7 @@ The system enforces policy without requiring anyone to remember the rules. Tag c
 
 Audio files are large - a one-hour meeting might be 50-100MB. Transcriptions are text - the same meeting might be 10-20KB. Audio-only deletion mode keeps the valuable searchable text while reclaiming storage.
 
-Run audio-only deletion with a 90-day retention. Recordings older than 90 days lose their audio but remain fully searchable. You can still use Inquire Mode to find information, read transcripts, review summaries, and see notes. You just can't play the original audio. For most use cases, that's fine - once you've extracted the information into text, the audio serves no purpose.
+Run audio-only deletion with a 90-day retention. Recordings older than 90 days lose their audio but remain fully searchable. You can still use Ask Ambrose to find information, read transcripts, review summaries, and see notes. You just can't play the original audio. For most use cases, that's fine - once you've extracted the information into text, the audio serves no purpose.
 
 This approach lets you keep years of searchable conversation history without accumulating terabytes of audio files.
 

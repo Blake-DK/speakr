@@ -25,6 +25,13 @@ Welcome to the Speakr User Guide! This documentation will help you master every 
     <p>Upload audio files or record directly in your browser with live note-taking capabilities.</p>
     <a href="recording" class="card-link">Start Recording →</a>
   </div>
+
+  <div class="guide-card">
+    <div class="card-icon">🤖</div>
+    <h3>Meeting Bots</h3>
+    <p>Send a bot to a Teams, Zoom, Google Meet or Webex meeting and take notes while it records.</p>
+    <a href="meeting-bots" class="card-link">Record a Meeting →</a>
+  </div>
   <div class="guide-card">
     <div class="card-icon">📝</div>
     <h3>Working with Transcripts</h3>
@@ -63,7 +70,7 @@ Welcome to the Speakr User Guide! This documentation will help you master every 
   <div class="guide-card">
     <div class="card-icon">📁</div>
     <h3>Folders</h3>
-    <p>Organize recordings into folders with per-folder prompts, ASR settings, and retention policies.</p>
+    <p>Organize recordings into folders with per-folder prompts, ASR settings, and protection from auto-deletion.</p>
     <a href="folders" class="card-link">Organize with Folders →</a>
   </div>
 

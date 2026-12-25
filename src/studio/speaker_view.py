@@ -31,7 +31,7 @@ def enabled():
 
 def hide_needs_speakers(user_id):
     """Whether the main page hides its "Needs speakers" filter for this person: while the setting is on
-    and none of the recordings their list shows (get_accessible_recording_ids, as the filter itself) holds
+    and none of the recordings their list shows (listed_condition, as the filter itself) holds
     a second diarization label (SPEAKER_01). One EXISTS, nothing parsed. A transcriber that tells voices
     apart brings the filter back by itself; a recording with one real name and one SPEAKER_00, and no
     SPEAKER_01 anywhere, does not (STUDIO.md, "No placeholder speaker")."""
@@ -39,12 +39,9 @@ def hide_needs_speakers(user_id):
         return False
     from src.database import db
     from src.models import Recording
-    from src.api.recordings import get_accessible_recording_ids
-    ids = get_accessible_recording_ids(user_id)
-    if not ids:
-        return True
+    from src.services.recording_access import listed_condition
     second = db.session.query(db.exists().where(
-        Recording.id.in_(ids), Recording.transcription.like('%SPEAKER\\_01%', escape='\\'))).scalar()
+        listed_condition(user_id, 'all'), Recording.transcription.like('%SPEAKER\\_01%', escape='\\'))).scalar()
     return not second
 
 

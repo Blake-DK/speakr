@@ -19,6 +19,8 @@ import pytest
 from src.app import app, db
 from src.models import User, InitialPromptTemplate
 
+from tests.support import login as _login
+
 app.config['WTF_CSRF_ENABLED'] = False
 app.config['TESTING'] = True
 
@@ -29,18 +31,6 @@ def _mk_user():
     db.session.add(u)
     db.session.commit()
     return u
-
-
-def _login(client, user):
-    with client.session_transaction() as s:
-        s['_user_id'] = str(user.id)
-        s['_fresh'] = True
-
-
-@pytest.fixture
-def ctx():
-    with app.app_context():
-        yield
 
 
 @pytest.fixture
@@ -103,7 +93,7 @@ def test_create_requires_name_and_some_content(client):
 
 
 def test_single_default_enforced(client, user):
-    a = client.post('/api/initial-prompt-templates',
+    client.post('/api/initial-prompt-templates',
                     json={'name': 'A', 'template': 'a', 'is_default': True}).get_json()
     b = client.post('/api/initial-prompt-templates',
                     json={'name': 'B', 'template': 'b', 'is_default': True}).get_json()

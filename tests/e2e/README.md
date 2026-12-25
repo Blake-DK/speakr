@@ -7,7 +7,7 @@ environment. These tests start from what the docs tell a new user to do.
 |---|---|---|---|
 | 1 | `tests/test_documented_defaults.py` | Speakr configured only from `config/env.whisperx.example`, no admin settings, against a fake ASR service that answers with whisperx-asr-service's model rules. Every path that sends audio (voice embedding check, upload, reprocess, bulk reprocess, API v1, incognito, upload join), across service versions and Speakr settings. | Every run of the normal suite |
 | 2 | `tests/contract/` | The vendored model rules (`whisperx_model_rules.py`) agree with the service's own `resolve_model_name`. | CI job `e2e-whisperx-defaults` (needs `WHISPERX_REPO`) |
-| 3 | `tests/e2e/test_whisperx_defaults_e2e.py` | Both services as real processes with their documented settings: Speakr under gunicorn, whisperx-asr-service on stand-in ML packages. Startup check, upload with speakers and embeddings, upload join, clean logs. | CI job `e2e-whisperx-defaults` (needs `SPEAKR_E2E=1`) |
+| 3 | `tests/e2e/test_whisperx_defaults_e2e.py` | Both services as real processes with their documented settings: Speakr under gunicorn, whisperx-asr-service on stand-in ML packages. Startup check, Community-1 turns with and without speaker embeddings, upload join, clean logs. | CI job `e2e-whisperx-defaults` (needs `SPEAKR_E2E=1`) |
 
 No layer needs a GPU, secrets or model downloads.
 
@@ -28,13 +28,38 @@ To test the service setup behind #409 (no `PRELOAD_MODEL` in the service's
 
 `KEEP_E2E_LOGS=1` keeps Speakr's log and database after the run.
 
+## WhisperX with Community-1
+
+The CI job uses the service's stand-in for the Community-1 diarizer. It assigns
+five-second turns to alternating speakers and a stable vector to each label.
+Two uploads check the saved turns with and without service embeddings. When
+embeddings are requested, the first speaker must match the startup probe in
+the recording's voice space.
+
+To check a running [WhisperX service](../../docs/admin-guide/whisperx-setup.md)
+with the real Community-1 model, select just the speech clip test.
+
+```bash
+SPEAKR_E2E=1 WHISPERX_URL=http://127.0.0.1:9000 \
+  python -m pytest -q tests/e2e/test_whisperx_defaults_e2e.py::test_community_1_speech_clip
+```
+
+This sends Speakr's bundled 12-second single-voice WAV twice through the
+ASR connector. Both requests check for timed speech from one speaker. Only
+the second requests a voice vector and checks that it has 256 dimensions
+and the same label as the transcript. To send just the first request,
+append `-k turns`. No personal recordings are used.
+
+The service selects the diarization model. The other tests in this file
+expect the stand-in's exact text and timings.
+
 ## Browser smoke test
 
 `test_browser_smoke.py` logs in through the login form and opens `/`, `/account`, `/admin`, `/inquire` and a recording (when one exists) in headless Chromium. It fails on any same-origin response of 400 or higher, any JavaScript error, template text left in the page (`${` or `{{`), or a header whose user menu does not open with its entries. The API-level tests never render a page; this is the check for regressions such as a missing vendor file or a template that Vue cannot compile.
 
 It runs in two places:
 
-- `test.yml`, job `browser-smoke`: Speakr from source via `run_speakr.py`, after `PRODUCTION=1 python scripts/download_offline_deps.py`, exactly as the image build downloads the vendor files.
+- `test.yml`, jobs `browser-smoke-shards` (four shards, each with an instance of its own) and `browser-smoke` (passes when every shard passed): Speakr from source via `run_speakr.py`, after `PRODUCTION=1 python scripts/download_offline_deps.py`, exactly as the image build downloads the vendor files.
 - `docker-publish.yml`, job `smoke-lite`: the lite image, built for amd64 and started with `smoke_env.py`'s settings, before either image is pushed.
 
 By hand (Speakr running at the URL, with Playwright installed):
@@ -47,6 +72,15 @@ SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 \
 ```
 
 `--noconftest` keeps the repository's `conftest.py`, which imports the app, out of a run that only needs Playwright.
+
+### One instance for every browser test
+
+CI splits `tests/e2e/test_browser_smoke.py tests/e2e/test_*_ui.py` into four shards with `shards.py` (`python tests/e2e/shards.py 2 4` prints the files of shard 2), by the measured time of each file; a new file joins a shard without an edit. Each shard runs its files against an instance of its own, the smoke test first and the others in alphabetical order; a run of all files by hand uses one instance. These rules keep the files independent of the order and of the files they share an instance with:
+
+- `run_speakr.py` starts the instance with `RATELIMIT_ENABLED=false`. Every request of the suite comes from 127.0.0.1, so the per-IP limits (1000 requests an hour, ten sign-ins a minute) are reached by the suite itself and answer 429 to whichever test comes next. No browser test relies on a real limit (`test_share_window_ui.py` fakes its 429 with `page.route`); the limits are covered by the Python tests. The published image's smoke test (`smoke_env.py`) keeps the limits.
+- A file leaves no rows in the admin's processing queue or inbox behind: a finished job is a row of the queue on every page, and the phone layout test measures the page. `clear_finished_jobs()` in `browser_checks.py` removes the completed and failed jobs; the offline recorder and trim tests call it when they end (the offline recorder test also deletes what it uploaded, and the toast test removes its upload and jobs itself), and the phone layout test calls it before it measures.
+- A file that changes the account's look puts back what it found: the theme and the dark mode as a freshly loaded page shows them.
+- `login()` signs each account in through the form once per run and reuses that session afterwards; `check_common()` measures its Tailwind probe in rem, so it holds in themes with another root font size.
 
 ## Group permission browser test
 
@@ -63,7 +97,7 @@ With `SPEAKR_E2E_SHOTS` set, a screenshot of each main step is saved in that dir
 
 `test_asr_editor_ui.py` covers the segment transcript editor in the browser: the transcript pane (speaker chips, compact times, text edited in place), Enter to split and Backspace to merge, speakers from the picker and the number keys, a voice-match suggestion accepted (in the pane and in the lane header of the timeline, with Undo in the message) and saved through the route of the speaker dialog, two labels matched to one person merged into one speaker, a speaker renamed and merged from the name in its lane header (with the voice-match control beside it left alone), a speaker added with the button in the header cell of the overview and saved only when it has a segment, a speaker without segments removed from its lane header (with undo and redo, and no such button on a lane with segments), selection with merge and delete, typed times and the problem count, undo and redo, find and replace as one undo step, the question before unsaved changes are discarded (the app's own dialog), the summary regenerated after a save when its checkbox is on (with the save request intercepted), the local draft, playback keys, and a phone-width layout. The timeline above the pane is driven with the mouse on its canvas: a click on the ruler seeks, a click on a block selects its row and a selected row is brought into view, an edge is dragged (with its touching neighbor, alone with Alt, snapping to the playhead and to other edges, cancelled with Esc), a click on a block that changes nothing, a block is dragged along its lane and to another lane, and empty lane space is dragged to add a segment, each checked as one undo step and against the saved transcript; on the phone layout a segment is added with touch events. The tests read the timeline's state through the handle the component puts on its canvas (`document.querySelector('[data-asr-timeline-canvas]').__tl`). A last test stores a transcript of 20,000 segments (about ten hours) and checks that only the rows in view are in the DOM, that the end of the list can be reached, that an edit there is saved, and that a full redraw of the timeline takes less than a frame (16 ms; it is built for under 4), printing the measured times.
 
-The recordings it opens come from `seed_recordings.py`, which `run_speakr.py` runs when it starts the instance (two finished recordings of the admin, each with a short WAV file, a tone in bursts where the transcript has speech, and a transcript of twelve segments; nothing here runs an ASR service). On an instance without them, such as the published image in `docker-publish.yml`, the tests are skipped. Each test first stores the seeded transcript again through the app's own save route, and the long transcript is replaced by the seeded one afterwards. It runs with the same gate and instance as the smoke test, in the same `browser-smoke` job:
+The recordings it opens come from `seed_recordings.py`, which `run_speakr.py` runs when it starts the instance (two finished recordings of the admin, each with a short WAV file, a tone in bursts where the transcript has speech, and a transcript of twelve segments; nothing here runs an ASR service). On an instance without them, such as a developer's own, the tests are skipped. With `SPEAKR_E2E_STRICT=1`, as in the `browser-smoke` job, a test that finds no seeded recordings, no Inquire page or no public links fails instead (`precondition_unmet` in `browser_checks.py`), because `run_speakr.py` always provides them there. Each test first stores the seeded transcript again through the app's own save route, and the long transcript is replaced by the seeded one afterwards. It runs with the same gate and instance as the smoke test, in the same `browser-smoke` job:
 
 ```bash
 SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 SPEAKR_E2E_SHOTS=/tmp/shots \
@@ -71,6 +105,14 @@ SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 SPEAKR_E2E_SHOTS=/t
 ```
 
 The waveform of the timeline is computed by the instance with ffmpeg (`GET /audio/<id>/peaks`), so ffmpeg must be installed where Speakr runs; `test.yml` installs it in the `browser-smoke` job.
+
+## Trim browser test
+
+`test_trim_ui.py` covers trim mode in the timeline of the segment editor (#660): the Trim button, the start handle dragged on the waveform, an end time typed in its field (and a text that is not a time), the counts of removed and shortened segments, Preview, Esc and Cancel, a trim refused while edits are unsaved, the app's own question before the cut, and the cut itself, checked against the stored recording (its length and its transcript moved to start at 0:00) and the player on the page. A second test takes screenshots of trim mode in all six themes and at phone width, where a handle is dragged with touch events. It cuts the third seeded recording (`TRIM_TITLE` in `seed_recordings.py`), which no other test uses, so the other tests keep their 90-second audio. Afterwards it removes the admin's finished jobs (a finished trim is a row in the processing queue, which changes the phone layout), and it signs in once (the login form allows ten requests a minute), so the other files pass when it runs before them. It runs with the same gate, instance and CI job as the segment editor test.
+
+## Recording header browser test
+
+`test_header_fixes_ui.py` covers the pen beside the title, which puts the cursor in the title field with the title selected (#686), and the share dialog with public sharing switched off and on in System Settings: off, it says that no public link can be created and has no button for one (#685). The setting is put back afterwards.
 
 ## Transcript view browser test
 
@@ -166,6 +208,8 @@ SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 SPEAKR_E2E_SHOTS=/t
 
 ## Service worker browser test
 
+`test_sign_out_everywhere_ui.py` covers the switch **Sign out of all browsers when I sign out** and the setting `sign_out_everywhere`: with the switch off another browser stays signed in, with it on that browser is signed out, a save that fails puts the switch back, and the three choices of the administrator are saved. A recording sent to the server in parts, whose session is ended from another browser, arrives whole and once after a reload, a new sign-in and **Finish processing**.
+
 `test_service_worker_ui.py` covers the service worker (`static/sw.js`, served at `/sw.js` with the scope `/`; the page's side is `static/js/service-worker-client.js`). Each test starts a browser profile of its own, without a worker and without caches, from the cookies of one sign-in. It checks that the worker controls the app after the first load, that `navigator.serviceWorker.ready` resolves and that exactly one registration exists, also on `/account` and `/admin`, and none in a browser that is not signed in; that Cache Storage holds files under `/static/` only after browsing the pages, a recording, the API and the incognito endpoints; that a recording page loaded again without a network is the worker's "You are offline" page and not the recording, and that the app is back when the network is; that static files are answered without a network while API requests fail; that sign-out empties Cache Storage, `sessionStorage` and the IndexedDB stores `SpeakrRecordings` and `SpeakrFailedUploads`, with the app's own question first when the browser holds copies that did not reach the server (Cancel keeps them and the session); that a browser with the registration of an earlier release at `/static/` and its cache (`Speakr-cache-<version>`, with a page and an API response in it) ends with one worker at scope `/` and without that cache; and that no notification permission is requested and no push subscription is made. The network is turned off with the browser context's offline mode. The earlier release's worker file is given to the browser by answering `/static/sw.js` in the browser context; the test is skipped where Playwright does not route worker scripts.
 
 A service worker needs a secure context. `http://127.0.0.1` and `http://localhost` count as one, so the test runs against the same instance and in the same `browser-smoke` job as the smoke test:
@@ -176,6 +220,20 @@ SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 \
 ```
 
 The worker's decision for each kind of request is unit-tested in `static/js/sw.test.js`, the page's side in `static/js/service-worker-client.test.js`, and the `/sw.js` route and the mark the server leaves at sign-out in `tests/test_service_worker.py`.
+
+## Offline recorder browser test
+
+`test_offline_recorder_ui.py` covers recording without a connection and the upload that follows it (#650), in Chromium with a fake microphone (`--use-fake-device-for-media-stream --use-fake-ui-for-media-stream`). A recording made in the app whose upload fails (the browser offline, the upload refused while the browser reports a connection, the answer of a request that reached the server lost) is uploaded once, and two reloads later the server holds it once and no recovery is offered. With the server down after one online visit, the worker answers the offline recorder: it records, lists the waiting recordings, deletes one after its question, returns to the app when the server answers (not during a recording), and the app uploads the recording once. Sign-out with a waiting recording asks first, with the count, and deletes it; it removes the recorder's files and its account entry, and the offline page then records nothing and shows no user data. When another account signs in on the browser, the waiting recording and the crash-recovery copy of the first account are deleted with a notice, nothing reaches either account, and the first account finds nothing when it signs in again. The account entry expires (`REMEMBER_COOKIE_DAYS`): an expired entry gives no Record button, a fresh one records, and each signed-in load renews it. A recording stops by itself, after a warning at 80 %, at its maximum length or size (limits written into the entry by the test), and is uploaded once with its length; too little storage (a stubbed `navigator.storage.estimate()`) refuses a start or stops a recording with a save. Screenshots of these states are taken in light and dark at 1280 and 390 px. The recorder is checked in the six UI themes, light and dark, at desktop and phone width, and in the seven languages; with `SPEAKR_E2E_SHOTS` set, a screenshot of each is saved.
+
+The server is stopped and started through the control port of `run_speakr.py` (`--control-port`, `SPEAKR_CONTROL_URL`): to the browser, a stopped server is a server that is down, with `navigator.onLine` still true. The scenarios that need it are skipped without it; the others use the browser context's offline mode, which also reaches the worker's requests in Chromium.
+
+```bash
+python tests/e2e/run_speakr.py --port 8899 --control-port 8898 &
+SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 SPEAKR_CONTROL_URL=http://127.0.0.1:8898 \
+  pytest tests/e2e/test_offline_recorder_ui.py -q --noconftest -rs
+```
+
+The recorder's decisions are unit-tested in `static/js/modules/utils/offline-recorder-model.test.js`, the ties between a failed upload and its other copies in `static/js/modules/utils/pending-uploads.test.js` and `static/js/modules/composables/upload.test.js`, and the worker's part in `static/js/sw.test.js`.
 
 ## Translation payload browser test
 
@@ -193,4 +251,31 @@ SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 \
 ```bash
 SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 SPEAKR_E2E_SHOTS=/tmp/shots \
   pytest tests/e2e/test_audit_log_ui.py -q --noconftest -rs
+```
+
+## Language models admin browser test
+
+`test_llm_admin_ui.py` covers three flows of Admin, System settings, Language models that only run in the browser. "Discover models" asks a provider for its model ids, served by `fake_llm_server.py`, and choosing one fills the Model name field. The API key field has an eye button that shows the value being typed and hides it again; a saved key is never sent to the browser. The Extra Body field is checked before a save: invalid JSON (`{bad json`) and a JSON value that is not an object (`[1,2]`) show the validation message and send no POST to `/admin/llm-config/models`; a JSON object passes the check and is saved. At the model limit the panel hides **Add model**, shows the translated limit message, and the API refuses one more model. The discovery step persists nothing, and every model the other steps save is deleted through the admin API at the end of the run. It runs with the same gate and instance as the smoke test:
+
+```bash
+SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 \
+  pytest tests/e2e/test_llm_admin_ui.py -q --noconftest -rs
+```
+
+## Rendered summary and notes browser test
+
+`test_rendered_html_ui.py` covers the summary and notes tabs of a recording when the `summary_html` and `notes_html` of the recording route hold hostile markup next to legitimate markup (#695). The answer of the route is rewritten in the browser. Headings, lists, a table, a highlighted code block, an https link and `dir="auto"` are shown; the `onerror` and `ontoggle` handlers and the `javascript:` link are removed, and no script runs. It runs with the same gate and instance as the smoke test:
+
+```bash
+SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 \
+  pytest tests/e2e/test_rendered_html_ui.py -q --noconftest -rs
+```
+
+## Account page markup browser test
+
+`test_account_markup_ui.py` covers the cards and lists that the account page builds in script with `safeHtml` (#692): Speakers (with voice snippets and the merge, delete and clear dialogs), Shares (with the permission editor and revoke), Tags, Templates, API tokens (with revoke) and Webhooks (with deliveries). The answers of their routes are replaced in the browser. With names, titles, identifiers and dates that hold markup and quotes, the values show as text, no attribute gains a handler and no script runs. With plain records, each tab is shown in the six UI themes, light and dark; with `SPEAKR_E2E_SHOTS` set, the markup of each tab in the default theme is saved as `account-markup-<tab>.html` for comparison with another version. It runs with the same gate and instance as the smoke test:
+
+```bash
+SPEAKR_BROWSER_SMOKE=1 SPEAKR_BASE_URL=http://127.0.0.1:8899 SPEAKR_E2E_SHOTS=/tmp/shots \
+  pytest tests/e2e/test_account_markup_ui.py -q --noconftest -rs
 ```

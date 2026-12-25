@@ -1,44 +1,23 @@
-"""Which recordings an API v1 list covers: own, shared with the caller, or
-both (mailr spec G4).
+"""How the recordings of a list look to the caller: their own flags, the
+share details and the folder they may see (mailr spec G4).
 
-Shared means an InternalShare for the caller (manual, group tag and group
-folder shares all create one) on a completed recording, as in the web app's
-shared-with-me list. With internal sharing off, shared is empty and all
-equals own.
+Which recordings a list covers (own, shared or all) is decided by
+src/services/recording_access.py (listed_condition, kept here under its
+older name scope_condition).
 """
 
-import os
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func
 
-from src.database import db
-
-SCOPES = ('own', 'shared', 'all')
-
-
-def sharing_enabled():
-    from src import app as app_module
-    return bool(getattr(app_module, 'ENABLE_INTERNAL_SHARING', False))
+# Who sees which recordings is decided by src/services/recording_access.py;
+# the list helpers below and these names stay importable from here.
+from src.services.recording_access import (  # noqa: F401
+    SCOPES, get_accessible_recording_ids, is_owner, owned_condition, scope_condition, shares_of, sharing_enabled)
 
 
 def _show_usernames():
-    from src.models import SystemSetting
-    return bool(SystemSetting.get_setting('show_usernames_in_ui', os.environ.get('SHOW_USERNAMES_IN_UI', 'false').lower() == 'true'))
-
-
-def scope_condition(user_id, scope):
-    """SQL condition on Recording for the scope."""
-    from src.models import InternalShare, Recording
-    own = Recording.user_id == user_id
-    if scope == 'own' or not sharing_enabled():
-        return own if scope != 'shared' else Recording.id.is_(None)
-    shared = and_(
-        Recording.id.in_(db.session.query(InternalShare.recording_id)
-                         .filter(InternalShare.shared_with_user_id == user_id)),
-        Recording.user_id != user_id,
-        Recording.status == 'COMPLETED',
-    )
-    return shared if scope == 'shared' else or_(own, shared)
+    from src.utils import system_settings
+    return bool(system_settings.get('show_usernames_in_ui'))
 
 
 def personal_flag(user_id, column_name, default):
@@ -46,7 +25,7 @@ def personal_flag(user_id, column_name, default):
     recording's own for the owner, SharedRecordingState for a recipient.
     Use with an outer join on SharedRecordingState for this user."""
     from src.models import Recording, SharedRecordingState
-    return case((Recording.user_id == user_id, func.coalesce(getattr(Recording, column_name), default)),
+    return case((owned_condition(user_id), func.coalesce(getattr(Recording, column_name), default)),
                 else_=func.coalesce(getattr(SharedRecordingState, column_name), default))
 
 
@@ -59,12 +38,11 @@ def join_personal_state(query, user_id):
 def share_details(recordings, user):
     """{recording id: dict of is_shared, owner, share, flags, tags} for the
     recordings of one page that are shared with user."""
-    from src.models import InternalShare, SharedRecordingState, User
-    shared_ids = [r.id for r in recordings if r.user_id != user.id]
+    from src.models import SharedRecordingState, User
+    shared_ids = [r.id for r in recordings if not is_owner(r, user)]
     if not shared_ids:
         return {}
-    shares = {s.recording_id: s for s in InternalShare.query.filter(
-        InternalShare.recording_id.in_(shared_ids), InternalShare.shared_with_user_id == user.id)}
+    shares = shares_of(user, shared_ids)
     states = {s.recording_id: s for s in SharedRecordingState.query.filter(
         SharedRecordingState.recording_id.in_(shared_ids), SharedRecordingState.user_id == user.id)}
     owners = {u.id: u for u in User.query.filter(User.id.in_({r.user_id for r in recordings if r.id in shares}))}
@@ -106,10 +84,12 @@ def visible_folder(recording, viewer_id, share=None):
     the group folder that shared the recording with them, the rule the web
     app applies (Recording._serialize_tags_and_folder).
     """
+    from src.services.folder_assign import folders_enabled
     folder = recording.folder
-    if folder is None:
+    # While folders are off, no one sees the folder; folder_id stays stored
+    if folder is None or not folders_enabled():
         return None
-    if recording.user_id != viewer_id and (
+    if not is_owner(recording, viewer_id) and (
             share is None or not share.source_folder_id or share.source_folder_id != recording.folder_id):
         return None
     return {'id': folder.id, 'name': folder.name}

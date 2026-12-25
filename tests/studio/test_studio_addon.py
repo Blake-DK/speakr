@@ -93,13 +93,13 @@ def test_the_header_bar_links_to_the_projects_page(user):
     assert 'aria-current' not in button
 
 
-def test_the_main_page_loads_the_studio_script_after_upstreams(user):
+def test_the_main_page_loads_the_studios_strings_and_script(user):
     page = _client(user).get('/').get_data(as_text=True)
-    hook = page.index('js/studio/main-page.js')
-    assert page.count('data-studio-main-page') == 1
-    # After the app's own script and outside the Vue root, so it runs; before </body>.
-    assert page.index('js/app.modular.js') < hook < page.index('</body>')
-    assert '<script type="module" src="/static/js/studio/main-page.js?v=' in page
+    # The script is part of the app's own module, so that it is in the bundle of the image
+    # (scripts/build_js.sh); it runs after the plain scripts of the page, the strings among them.
+    with open(os.path.join(ROOT, 'static', 'js', 'app.modular.js'), encoding='utf-8') as fh:
+        assert sum(line.startswith("import './studio/main-page.js';  // studio add-on") for line in fh) == 1
+    assert '<script src="/static/js/studio/strings.js?v=' in page and 'main-page.js' not in page
     # Only the strings the dialog needs, not all the studio's.
     strings = json.loads(page.split('window.__STUDIO_I18N = ', 1)[1].split(';\n', 1)[0])
     assert set(strings['studio']) == {'shareHelp'}
@@ -114,7 +114,8 @@ def test_the_main_page_hook_is_one_marked_line():
 
 
 def test_the_studio_pages_do_not_load_the_main_page_script(user):
-    assert 'js/studio/main-page.js' not in _client(user).get('/studio').get_data(as_text=True)
+    page = _client(user).get('/studio').get_data(as_text=True)
+    assert 'js/studio/main-page.js' not in page and 'app.modular' not in page
 
 
 @pytest.mark.parametrize('path', ['/account', '/studio'])

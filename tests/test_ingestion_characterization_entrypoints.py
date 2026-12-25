@@ -13,35 +13,27 @@ SHARED-DB: every case uses its own owner and removes what it created.
 """
 
 import io
-import shutil
-import tempfile
-from pathlib import Path
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
 from flask import jsonify
 from werkzeug.datastructures import FileStorage, MultiDict
 
-from src.api import api_v1
 from src.app import app
 from src.database import db
-from src.models import Notification, Recording, RecordingSession
-from tests.ingestion_char_support import check, knobs, media, needs_ffmpeg, world  # noqa: F401
+from src.models import Notification, ProcessingJob, Recording, RecordingSession
+from src.services.job_queue import job_queue
+from tests.ingestion_char_support import check, knobs, media, world  # noqa: F401
+from tests.support import needs_ffmpeg_ffprobe
 
-pytestmark = needs_ffmpeg
+pytestmark = [needs_ffmpeg_ffprobe, pytest.mark.slow]
 
 DEFERRED = {"convert_workers": 1}
 ONE = {"max_mb": 1, "video_mb": 4}
 
 
-@pytest.fixture(autouse=True)
-def _no_route_rate_limits():
-    original = api_v1.limiter
-    api_v1.limiter = None
-    try:
-        yield
-    finally:
-        api_v1.limiter = original
+from tests.ingestion_char_support import _api, _asr, _no_route_rate_limits, _sliced, watch  # noqa: F401  (fixture)
 
 
 # --- share target --------------------------------------------------------------
@@ -78,11 +70,6 @@ def test_share_target_quota_and_missing_file(world, media):
 
 # --- API v1 upload -------------------------------------------------------------
 
-def _api(world, token, payload, filename, form=None):
-    data = dict(form or {})
-    data["file"] = (io.BytesIO(world.sent(payload)), filename)
-    return world.client.post("/api/v1/recordings/upload", data=data, content_type="multipart/form-data",
-                             headers={"X-API-Token": token})
 
 
 @pytest.mark.parametrize("mode", ["inline", "deferred"])
@@ -148,10 +135,6 @@ def test_api_v1_on_conflict_race(world, media):
 
 # --- ASR Voice Recorder ----------------------------------------------------------
 
-def _asr(world, secret, payload, filename, **fields):
-    data = {"secret": secret, **fields, "file": (io.BytesIO(world.sent(payload)), filename)}
-    return world.client.post("/api/v1/integrations/asr-voice-recorder/upload", data=data,
-                             content_type="multipart/form-data")
 
 
 @pytest.mark.parametrize("mode", ["inline", "deferred"])
@@ -193,22 +176,8 @@ def test_asr_refusals(world, media):
 
 # --- sliced upload ---------------------------------------------------------------
 
-SLICE = 16 * 1024
 
 
-def _sliced(world, payload, filename, mime, form=None):
-    world.sent(payload)
-    opened = world.client.post("/upload/session", json={"filename": filename, "mime_type": mime,
-                                                        "total_bytes": len(payload)})
-    assert opened.status_code == 201, opened.get_data(as_text=True)
-    sid = opened.get_json()["session_id"]
-    for index, start in enumerate(range(0, len(payload), SLICE), start=1):
-        r = world.client.post(f"/upload/session/{sid}/chunks/{index}", data=payload[start:start + SLICE],
-                              content_type="application/octet-stream")
-        assert r.status_code == 204, r.get_data(as_text=True)
-    resp = world.client.post(f"/upload/session/{sid}/finalize-upload", data=dict(form or {}),
-                             content_type="multipart/form-data")
-    return sid, resp
 
 
 def _session_state(world, sid):
@@ -221,6 +190,22 @@ def _session_state(world, sid):
             "slices_dir_exists": os.path.isdir(_session_dir(sid))}
 
 
+def _run_ingest(world, recording_id):
+    """Claim the finalize's queued ingest and run it, as a worker would."""
+    db.session.expire_all()
+    job = (ProcessingJob.query
+           .filter_by(recording_id=recording_id, job_type="ingest_upload", user_id=world.uid)
+           .order_by(ProcessingJob.id.desc())
+           .first())
+    assert job is not None, "finalize-upload did not queue an ingest job"
+    job.status = "processing"
+    job.started_at = datetime.utcnow()
+    db.session.commit()
+    job_queue._process_job(job)
+    db.session.expire_all()
+    return db.session.get(ProcessingJob, job.id)
+
+
 @pytest.mark.parametrize("mode", ["inline", "deferred"])
 def test_sliced_upload(world, media, mode):
     tag = world.tag("sliced")
@@ -229,35 +214,54 @@ def test_sliced_upload(world, media, mode):
                             {"title": "Sliced talk", "tag_ids[0]": str(tag.id)})
         replay = world.client.post(f"/upload/session/{sid}/finalize-upload", data={},
                                    content_type="multipart/form-data")
-    check(f"sliced/{mode}/mp4-with-audio", world.observe(resp, replay, extra={
-        "session": _session_state(world, sid)}))
+        # The request answers with a placeholder; the queued job ingests.
+        body = resp.get_json()
+        assert resp.status_code == 202, resp.get_data(as_text=True)
+        assert body["status"] == "STITCHING"
+        assert replay.status_code == 202
+        assert replay.get_json()["id"] == body["id"]
+        assert replay.get_json()["idempotent_replay"] is True
+        _run_ingest(world, body["id"])
+        # The ingest job's own row is queue plumbing; the pinned observation
+        # describes the recording, the jobs left for the user and the session.
+        ProcessingJob.query.filter_by(
+            recording_id=body["id"], job_type="ingest_upload").delete(synchronize_session=False)
+        db.session.commit()
+        observation = world.observe(extra={"session": _session_state(world, sid)})
+    check(f"sliced/{mode}/mp4-with-audio", observation)
 
 
-@pytest.mark.parametrize("key, filename, mime", [("random", "junk.mp3", "audio/mpeg"),
-                                                 ("big_wav", "big.wav", "audio/wav")])
-def test_sliced_upload_refused(world, media, key, filename, mime):
+@pytest.mark.parametrize("key, filename, mime, error", [
+    ("random", "junk.mp3", "audio/mpeg",
+     "The uploaded file couldn't be read as audio. It may be corrupt or in an unsupported format."),
+    ("big_wav", "big.wav", "audio/wav", "File too large. Maximum size is 1 MB."),
+])
+def test_sliced_upload_refused(world, media, key, filename, mime, error):
+    # A refusal that needs the file now happens in the queued ingest, after
+    # the request has answered with the placeholder's id. Refused after that
+    # point, the recording and the session both say failed with the reason
+    # the ordinary upload would have returned.
     with knobs(**ONE):
         sid, resp = _sliced(world, media[key], filename, mime)
-    check(f"sliced/refused/{key}", world.observe(resp, extra={"session": _session_state(world, sid)}))
+        body = resp.get_json()
+        assert resp.status_code == 202, resp.get_data(as_text=True)
+        job = _run_ingest(world, body["id"])
+        observation = world.observe(extra={"session": _session_state(world, sid)})
+    assert job.status == "failed"
+    recording = db.session.get(Recording, body["id"])
+    assert recording.status == "FAILED"
+    assert error in (recording.error_message or "")
+    session = db.session.get(RecordingSession, sid)
+    assert session.status == "failed"
+    assert session.finalized_recording_id == recording.id
+    assert session.error_message == error
+    assert observation["session"]["slices_dir_exists"] is False
+    assert observation["staging_leftovers"] == 0
+    assert observation["webhooks"] == []
 
 
 # --- file monitor ----------------------------------------------------------------
 
-@pytest.fixture
-def watch(world, monkeypatch):
-    monkeypatch.setenv("AUTO_PROCESS_STABILITY_TIME", "0")
-    from src.file_monitor import FileMonitor
-    base = Path(tempfile.mkdtemp(prefix="ing0-watch-"))
-    folder = base / "inbox"
-    folder.mkdir()
-    monitor = FileMonitor(str(base), 9999, "admin_only")
-
-    def scan(tag_id=None):
-        monitor._scan_directory_for_user(folder, world.uid, tag_id)
-        db.session.expire_all()
-
-    yield folder, scan
-    shutil.rmtree(base, ignore_errors=True)
 
 
 def _monitor_extra(world, folder):

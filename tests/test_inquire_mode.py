@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Test script for Inquire Mode functionality.
+Tests for Inquire Mode functionality.
 
 These tests create their own isolated data inside the app context rather than
 relying on rows already present in the database, so they run correctly against
@@ -149,91 +149,69 @@ def test_chunking_functions():
             assert embeddings == [], "no embedding backend -> documented empty-list contract"
 
 
-def test_api_imports():
-    """The inquire-mode endpoint functions must be importable and callable."""
-    from src.api.inquire import (
-        get_inquire_sessions,
-        create_inquire_session,
-        inquire_search,
-        inquire_chat,
-        get_available_filters,
-    )
-    from src.api.recordings import process_recording_chunks_endpoint
-
-    for fn in (
-        get_inquire_sessions,
-        create_inquire_session,
-        inquire_search,
-        inquire_chat,
-        get_available_filters,
-        process_recording_chunks_endpoint,
-    ):
-        assert callable(fn), f"{getattr(fn, '__name__', fn)} is not callable"
-
-
-def test_speaker_and_transcript_edits_reindex_inquire_chunks():
-    """Editing a transcript or applying speaker names must rebuild the Inquire
-    chunks; otherwise semantic search keeps answering from the stale pre-edit
-    text (e.g. 'SPEAKER_00' instead of the applied name)."""
-    import inspect as _inspect
-    from src.api import recordings as rec
-
-    assert hasattr(rec, 'reindex_recording_chunks_async'), "reindex helper missing"
-    us = _inspect.getsource(rec.update_speakers)
-    ut = _inspect.getsource(rec.update_transcript)
-    # Speaker renames go through the shared service (web and API v1, #412),
-    # which rebuilds the chunks.
-    from src.services import speaker_assignment as sa
-    from src.api import api_v1
-    assert 'apply_speaker_names(' in us, "update_speakers must use the shared speaker service"
-    assert 'apply_speaker_names(' in _inspect.getsource(api_v1.assign_speakers), \
-        "API v1 /speakers/assign must use the shared speaker service"
-    assert 'reindex_recording_chunks_async(recording.id)' in _inspect.getsource(sa.apply_speaker_names), \
-        "the speaker service must reindex Inquire chunks after a speaker rename"
-    assert 'reindex_recording_chunks_async(recording_id)' in ut, \
-        "update_transcript must reindex Inquire chunks after a transcript edit"
+def test_a_transcript_edit_reindexes_inquire_chunks():
+    """Editing a transcript must rebuild the Inquire chunks, or semantic search
+    keeps answering from the old text. Speaker renames are checked in
+    test_speaker_assignment.py::test_rename_reindexes_and_rewrites_the_export."""
+    import json
+    from unittest.mock import patch
+    app.config['WTF_CSRF_ENABLED'] = False
+    segment = {"speaker": "SPEAKER_00", "sentence": "Hello.", "start_time": 0.0, "end_time": 1.0}
+    with app.app_context():
+        suffix = _unique_suffix()
+        user = User(username=f"inq_{suffix}", email=f"inq_{suffix}@example.com")
+        db.session.add(user)
+        db.session.commit()
+        recording = Recording(user_id=user.id, title="Edited", status="COMPLETED",
+                              transcription=json.dumps([segment]))
+        db.session.add(recording)
+        db.session.commit()
+        user_id, recording_id = user.id, recording.id
+    try:
+        client = app.test_client()
+        with client.session_transaction() as session:
+            session['_user_id'] = str(user_id)
+            session['_fresh'] = True
+        with patch('src.api.recordings.reindex_recording_chunks_async') as reindex, \
+             patch('src.api.recordings.export_recording'):
+            resp = client.post(f'/recording/{recording_id}/update_transcript',
+                               json={'transcript_data': [dict(segment, sentence='Edited.')]})
+        assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
+        reindex.assert_called_once_with(recording_id)
+    finally:
+        with app.app_context():
+            Recording.query.filter_by(id=recording_id).delete()
+            User.query.filter_by(id=user_id).delete()
+            db.session.commit()
 
 
 def test_reindex_is_noop_when_inquire_disabled():
-    """The reindex helper is a guarded no-op when Inquire mode is off, so it
-    never spawns work or errors on installs without an embedding backend."""
+    """With Inquire mode off no index job is queued for a recording, so an
+    install without an embedding backend spawns no work. With it on, the job
+    of the recording's owner is queued."""
     from unittest.mock import patch
     from src.api import recordings as rec
 
-    with patch.object(rec, 'ENABLE_INQUIRE_MODE', False), \
-         patch.object(rec, 'process_recording_chunks') as pc, \
-         patch.object(rec.job_queue, 'enqueue') as enqueue:
-        rec.reindex_recording_chunks_async(123)
-        pc.assert_not_called()
-        enqueue.assert_not_called()
-
-
-def main():
-    """Run all tests (standalone, without pytest)."""
-    print("Starting Inquire Mode Tests...\n")
-
-    tests = [
-        ("Database Models", test_database_models),
-        ("Chunking Functions", test_chunking_functions),
-        ("API Imports", test_api_imports),
-        ("Edits Reindex Chunks", test_speaker_and_transcript_edits_reindex_inquire_chunks),
-        ("Reindex No-op When Disabled", test_reindex_is_noop_when_inquire_disabled),
-    ]
-
-    all_passed = True
-    for test_name, test_func in tests:
-        print(f"--- {test_name} ---")
+    with app.app_context():
+        suffix = _unique_suffix()
+        user = User(username=f"inq_{suffix}", email=f"inq_{suffix}@example.com")
+        db.session.add(user)
+        db.session.commit()
+        recording = Recording(user_id=user.id, title="Indexed", status="COMPLETED")
+        db.session.add(recording)
+        db.session.commit()
+        user_id, recording_id = user.id, recording.id
         try:
-            test_func()
-            print(f"PASS - {test_name}")
-        except Exception as e:
-            print(f"FAIL - {test_name}: {e}")
-            all_passed = False
+            with patch.object(rec.job_queue, 'enqueue') as enqueue:
+                with patch.object(rec, 'ENABLE_INQUIRE_MODE', True):
+                    rec.reindex_recording_chunks_async(recording_id)
+                enqueue.assert_called_once_with(user_id, recording_id, 'index_chunks')
+                enqueue.reset_mock()
+                with patch.object(rec, 'ENABLE_INQUIRE_MODE', False):
+                    rec.reindex_recording_chunks_async(recording_id)
+                enqueue.assert_not_called()
+        finally:
+            Recording.query.filter_by(id=recording_id).delete()
+            User.query.filter_by(id=user_id).delete()
+            db.session.commit()
 
-    print("\nAll tests passed!" if all_passed else "\nSome tests failed.")
-    return all_passed
-
-
-if __name__ == "__main__":
-    success = main()
-    sys.exit(0 if success else 1)

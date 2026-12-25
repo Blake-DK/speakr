@@ -272,7 +272,7 @@ CHAT_MODEL_NAME=openai/gpt-4o
 | `CHAT_MODEL_BASE_URL` + `CHAT_MODEL_NAME` set | Uses a dedicated chat server; no key is sent unless `CHAT_MODEL_API_KEY` is set (suits a local server) |
 | All `CHAT_MODEL_*` variables set | Uses fully dedicated chat configuration |
 
-The text model's key is sent only to the text model's server. For a chat model on another server, `CHAT_MODEL_API_KEY` is used, or no key.
+`TEXT_MODEL_API_KEY` is sent only to the server of `TEXT_MODEL_BASE_URL`, also when a text profile is assigned in System Settings. For a chat model on another server, `CHAT_MODEL_API_KEY` is used, or no key.
 
 ### GPT-5 Settings for Chat
 
@@ -372,7 +372,7 @@ A dedicated translation model needs `TRANSLATION_MODEL_NAME` and either its own 
 | `TRANSLATION_MODEL_BASE_URL` + `TRANSLATION_MODEL_NAME` set | Uses a dedicated translation server; no key is sent unless `TRANSLATION_MODEL_API_KEY` is set (suits a local server) |
 | All `TRANSLATION_MODEL_*` variables set | Uses fully dedicated translation configuration |
 
-The text model's key is sent only to the text model's server. For a translation model on another server, set `TRANSLATION_MODEL_API_KEY`, or leave it unset for a local server that needs no authentication.
+`TEXT_MODEL_API_KEY` is sent only to the server of `TEXT_MODEL_BASE_URL`, also when a text profile is assigned in System Settings. For a translation model on another server, set `TRANSLATION_MODEL_API_KEY`, or leave it unset for a local server that needs no authentication.
 
 ### Example Configuration
 
@@ -401,6 +401,219 @@ TRANSLATION_MODEL_API_KEY=your_openrouter_key
 - Small deployments where the text model already translates well
 - When using the same model for all operations is acceptable
 - When translation is disabled and no user will trigger it manually
+
+## Admin-Managed Language Models
+
+The **Language models** section of the admin page configures model providers in
+the browser and chooses which model each role uses. It is an optional
+alternative to the `.env` variables described above. A role with no model
+assigned keeps using its environment configuration, so an installation that
+never adds a model behaves as before.
+
+!!! note "An empty model list changes nothing"
+    Until a model is added and assigned, every role keeps using its environment
+    configuration. This is also the state after an upgrade, so nothing changes
+    until you act in the panel.
+
+### Where to Find It
+
+Open the **Admin** page, select the **System settings** tab, and use the
+**Language models** panel. It lists the configured models with an **Add model**
+button and has a **Role assignments** block below the list. Only site
+administrators can open it.
+
+### Storage
+
+The models and assignments are stored as one JSON document in the
+`llm_config_json` system setting. Its `models` array holds the configured
+profiles, and its `assignments` object names the model id used by each role, or
+`null` for the environment.
+
+The setting does not appear in the raw settings list on the same tab and cannot
+be edited there. The settings list leaves the key out, and a save for it is
+refused as a setting managed elsewhere. Manage it only through the panel.
+
+The API key of a profile is stored in the same document, in clear text, because
+the language model client needs the value. The key is therefore in the database
+and in every backup or copy of it, as the keys in `.env` are in the copies of
+that file; protect database backups accordingly. The application does not
+encrypt the database; see [Privacy and regulated data](privacy.md).
+
+A stored key is write-only. No answer of the admin API contains it: a stored
+key reads as `***` and no key as an empty value, in the model list and in the
+role details alike, and the panel never receives the key. The edit form can
+keep a key, replace it with a new one, or remove it. A stored key is bound to
+the base URL it was saved with: a Save that changes the base URL asks for the
+key again, and a test against another URL does not send the stored key.
+
+### Roles
+
+| Role | Used for | Environment prefix |
+| --- | --- | --- |
+| `text` | Summaries, titles and every other text task | `TEXT_MODEL_*` |
+| `chat` | Recording chat and Ask Ambrose, including its query routing and search terms | `CHAT_MODEL_*` |
+| `translation` | Transcript translation | `TRANSLATION_MODEL_*` |
+
+The role identifiers are `text`, `chat` and `translation`; the panel translates
+their display names. The admin API also accepts `ambrose` and `inquire` as
+aliases for `chat`, because both features use that role.
+
+A dedicated environment configuration for `chat` or `translation` needs
+`<PREFIX>_MODEL_NAME` and either `<PREFIX>_MODEL_API_KEY` or
+`<PREFIX>_MODEL_BASE_URL`; for example `CHAT_MODEL_NAME` with
+`CHAT_MODEL_BASE_URL`. The fallback rules for those variables are described
+under [Separate Chat Model
+Configuration](#separate-chat-model-configuration) and [Separate Translation
+Model Configuration](#separate-translation-model-configuration).
+
+### How a Role Is Resolved
+
+For each request, Speakr resolves a role in this order:
+
+1. The profile assigned to the role.
+2. For `chat` and `translation`, the role's own environment configuration, when
+   it is complete.
+3. For `chat` and `translation`, the text configuration: the assigned text
+   profile when the `text` role has one, otherwise the `TEXT_MODEL_*` values.
+   The role then reports **Uses the text model**.
+
+The `text` role has no further fallback: it uses its assigned profile, otherwise
+`TEXT_MODEL_*`. A role with none of these is **Not configured**.
+
+| Badge | Meaning |
+| --- | --- |
+| Profile label | The role uses that profile |
+| Environment | The role uses its own environment configuration |
+| Uses the text model | The role inherits the text configuration |
+| Not configured | No usable configuration for the role |
+
+An assignment to an id that is no longer in the list is read as unassigned. The
+role resolves exactly as if it had no assignment, and the select shows
+**Environment configuration**.
+
+### Add or Edit a Model
+
+- **Label**: required, up to 80 characters, and unique regardless of case. It
+  identifies the profile in lists and badges.
+- **Base URL**: required, starts with `http://` or `https://`, and a trailing
+  slash is removed. Example: `https://openrouter.ai/api/v1`.
+- **Model name**: required. Type the provider's model id, or use **Discover
+  models** to choose from the list the provider reports.
+- **API key**: optional. Leave it empty for a provider that needs no key.
+- **Request parameters**: optional JSON object whose fields are added to every
+  request to this model, as `TEXT_MODEL_EXTRA_BODY` does for the environment
+  configuration. Example: `{"reasoning": {"effort": "low"}}`.
+- **GPT-5**: optional. Force GPT-5 request options, reasoning effort and
+  verbosity.
+
+At most 12 models can be configured. At that limit the **Add model** button is
+hidden; delete a model to add another. Existing configurations with more models
+keep working and can still be edited.
+
+**Discover models** asks the provider for `{base_url}/models` with the key from
+the form and waits up to 20 seconds. When you edit a saved model, leave the key
+field empty and keep the base URL unchanged, the saved key is used unless you
+tick **Remove the stored API key**. A changed base URL is contacted without the
+saved key; enter the key for that provider in the field. The provider must
+expose an OpenAI-compatible models route. Some providers do not, so you can type
+the model name instead.
+
+**Test** on a saved row asks the provider for its models with the saved values
+and reports how many it lists. It does not change the profile.
+
+The model list shows a stored key as `********`, and **No key** when none is
+stored. On edit the API key field is empty, with `********` as its placeholder
+when a key is stored. Leave the field empty to keep the stored key while the
+base URL does not change, type a new key to replace it, or tick **Remove the
+stored API key**. Changing the base URL requires the key again, or **Remove the
+stored API key** to save the profile without one. The eye button in the field
+shows or hides the value being typed.
+
+**Request parameters** are added after Speakr's own request parameters, so a field with
+the same name replaces the built-in value, including the GPT-5 settings and the
+token limit. The fields are sent unchanged; use only fields that the provider
+and model accept. Invalid JSON, an array or another non-object value is refused
+before saving.
+
+**Force GPT-5 request options** sends `reasoning_effort` and `verbosity` and
+uses `max_completion_tokens` even when the model name does not start with
+`gpt-5` or the base URL is not `api.openai.com`. Without the checkbox, Speakr
+does this automatically only for a `gpt-5*` model name on `api.openai.com`,
+unless `GPT5_FORCE_MODE` is set and the `text` role uses its environment
+configuration. Force it for Azure AI
+Foundry and other gateways. **Reasoning effort** and **Verbosity** default to
+`medium` and are sent only while GPT-5 request options are in effect.
+
+### Assign a Model to a Role
+
+Each role has a select, a badge and, while a profile is assigned, a **Use the
+environment** button. Choose a profile in the select to assign it; choose
+**Environment configuration** or use the button to return the role to its
+environment variables. The change is saved immediately and a message confirms
+it.
+
+Delete a model with **Delete model** only while no role uses it. If a role is
+assigned, the deletion is refused and the message names the roles; reassign them
+first. The select offers only models that are in the list.
+
+### Changes Apply Without a Restart
+
+Saving a model or an assignment takes effect with the next model request. There
+is no restart and no container rebuild. Speakr reads the document once per
+request or job, and again after a change, and clears its cached clients when
+the configuration changes.
+
+This applies to the panel only. Changes to `.env` still need a restart, because
+the file is read at startup.
+
+### Audit Events
+
+Every change made in the panel writes an audit event. The full list is in
+[Audit log](audit-log.md#administration).
+
+| Event | Recorded when |
+| --- | --- |
+| `admin.llm_model.created` | A model was added |
+| `admin.llm_model.changed` | A field of a model changed |
+| `admin.llm_model.deleted` | An unassigned model was deleted |
+| `admin.llm_role.assigned` | A role was assigned a model |
+| `admin.llm_role.reverted` | A role was returned to the environment |
+
+Rows carry the model id and the names of the changed fields, or the role and the
+previous model id. They never carry labels, API keys or field values.
+
+### Troubleshooting the Panel
+
+**Discovery or test fails.** The panel reports one of these reasons:
+
+- **HTTP status**: the provider answered an error for `{base_url}/models`. Check
+  the URL, the key and the provider's model list.
+- **Did not answer in time**: the provider did not respond within 20 seconds.
+  Check that the service is running and reachable.
+- **Could not reach the provider**: the URL must be reachable from the Speakr
+  server, not only from your browser. Check the host, port and the `/v1` suffix.
+- **Unexpected answer**: the route must return an OpenAI-compatible JSON object
+  with a `data` list. Without one, type the model name.
+
+A test of an edited profile uses the saved key unless you tick **Remove the
+stored API key** or change the base URL. A test does not save changes.
+
+**The key field is empty.** A stored key is never sent to the browser, so the
+field stays empty on edit; `********` as its placeholder means a key is stored.
+Leave the field empty to keep the key, or tick **Remove the stored API key**
+and save to clear it. A key of only `***`, the mask of the API answers, is
+treated as masked and does not replace a stored key.
+
+**A model cannot be deleted.** A role still uses the model. The message names
+the roles; assign them another profile or the environment, then delete the
+model.
+
+**A role shows Not configured.** The role has no profile and no usable
+environment configuration. For `text`, set `TEXT_MODEL_NAME` together with
+`TEXT_MODEL_API_KEY` or `TEXT_MODEL_BASE_URL`; a key or an explicit base URL is
+what marks the role as configured. Chat and translation inherit the text role
+when they have no own configuration, so they are not configured only when the
+text role is not either. Alternatively, assign a profile to the role.
 
 ## Model Selection Guidelines
 
@@ -479,17 +692,17 @@ TEXT_MODEL_API_KEY=your_api_key_here
 # Required: Model identifier
 TEXT_MODEL_NAME=gpt-5-mini
 
-# Optional: Maximum tokens for summaries (default: 8000)
+# Optional: Maximum tokens for summaries (default: 3000)
 SUMMARY_MAX_TOKENS=8000
 
 # Optional: Maximum tokens for chat responses (default: 2000)
 CHAT_MAX_TOKENS=2000
 
-# Optional: Maximum tokens for AI title generation (default: 100)
+# Optional: Maximum tokens for AI title generation (default: 5000)
 # Bump for reasoning models (o1, Kimi 2.5, etc.) that consume budget on hidden thinking tokens
 TITLE_MAX_TOKENS=200
 
-# Optional: Maximum tokens for event extraction from transcripts (default: 4000)
+# Optional: Maximum tokens for event extraction from transcripts (default: 3000)
 EVENT_MAX_TOKENS=4000
 
 # Optional: Prefix-cache-friendly title/summary prompts (default: false). See below.
@@ -637,48 +850,83 @@ setting is turned off.
 
 ## Per-Upload, Per-Tag, Per-Folder Transcription Models
 
-By default Speakr uses the single `TRANSCRIPTION_MODEL` set in `.env` for every recording. If your users transcribe different kinds of recordings (calls, meetings, dictations, multi-speaker interviews) you can publish a list of models they're allowed to choose from at upload time.
+By default Speakr transcribes with the ASR provider configured through environment variables. An administrator can add more providers, with their own credentials, in **System settings -> Transcription models**, and publish them to users at upload time. Transcription can also be configured in this section alone, with no transcription variable in `.env`: see [Transcription without environment variables](#transcription-without-environment-variables).
 
-```bash
-# Comma-separated list of model identifiers users can pick.
-TRANSCRIPTION_MODELS_AVAILABLE=whisper-1,gpt-4o-transcribe,gpt-4o-transcribe-diarize,vibevoice
-# Optional parallel list of display names. Falls back to the model id when omitted.
-TRANSCRIPTION_MODEL_LABELS=Whisper,GPT-4o,GPT-4o (Diarize),VibeVoice
-```
+When the environment configures a transcription service, the section lists the environment row, built from `TRANSCRIPTION_CONNECTOR`, `TRANSCRIPTION_BASE_URL` (or `ASR_BASE_URL`), `TRANSCRIPTION_API_KEY` (or `ASR_API_KEY`) and `TRANSCRIPTION_MODEL`. **Add model** opens the form for one connector: a label, the connector, the fields that connector needs, and its options under **Advanced**. **Test connection** makes a real request to the provider, and **Discover models** lists what the provider reports from its OpenAI-compatible `/v1/models` endpoint. **Import from environment** stores the environment row as an entry.
 
-When the list is non-empty, a "Transcription model" dropdown appears in the upload form's Advanced ASR Options and in the reprocess modal. Tags and folders also gain a "Default transcription model" field in their edit forms — set one and any recording uploaded with that tag or in that folder uses the chosen model unless the user picks a different one at upload time.
+For connectors that use `TRANSCRIPTION_API_KEY`, the key can also be given in a mounted read-only file: `TRANSCRIPTION_API_KEY_FILE` is set to the path of the file inside the container, for example `/run/secrets/transcription_api_key`, and `TRANSCRIPTION_API_KEY` is left unset or empty, since a non-empty value takes precedence. `ASR_API_KEY`, `TENCENT_SECRET_KEY` and the keys of the text, chat and translation models have the same file form; the rules and the full list are under [Secrets from files](system-settings.md#secrets-from-files). The container is to be recreated after a mounted key is rotated, so that the active connector gets the new value. A key file of the environment is not used for a separately configured model with a key of its own.
+
+Every entry has a label, a connector, a configuration and a **Visible to users** switch. The label is suggested from the connector and the model (for example `whisper-asr:small`) and can be replaced with anything clearer; the suggestion only applies while the label is untouched, and a label left ending in `:` gets the model appended on save. Because each entry carries its own credentials and connector, one installation can offer an OpenAI model and a local WhisperX model side by side, and the dropdown switches provider, not only the model name.
+
+Credentials are write-only. The table shows `********` when an entry stores a key and **No key** when it stores none. On edit the key field is empty, with `********` as its placeholder when a key is stored: leave it empty to keep the key while the base URL or endpoint does not change, type a new key to replace it, or tick **Remove the stored key**. Changing the address requires the key again, or **Remove the stored key** to save the entry without one. Every schema field marked write-only follows the same rule, Tencent's `secret_key` included. The environment row is masked the same way. An entry taken from the environment (by the upgrade, by **Import from environment**, or by saving the environment row without typing a key) stores no copy of the key: it reads the environment's key when it runs, so a rotated `TRANSCRIPTION_API_KEY`, `ASR_API_KEY` or Tencent secret reaches it. Typing a key of its own, removing the key, or changing the address or the connector ends that link. The key of the WhisperX / ASR endpoint connector is optional: see [API Key](whisperx-setup.md#api-key).
+
+One entry can be marked **Default**. With no marked default the environment is used; the first entry is never picked implicitly. The default entry cannot be hidden, and deleting it leaves the environment as the default.
+
+### Transcription without environment variables
+
+Transcription can be configured entirely in this section. `TRANSCRIPTION_API_KEY`, `ASR_BASE_URL` and the other transcription variables are optional in `.env`.
+
+- **A new installation.** Start Speakr without transcription variables, sign in as an administrator, add a model under **System settings -> Transcription models** and mark it **Default**. No restart is needed.
+- **An existing installation.** Save a default entry with its own credentials, verify it with **Test connection**, then remove the transcription variables from `.env` and recreate the container. An entry taken from the environment (by the upgrade, by **Import from environment**, or by saving the environment row without typing a key) stores no copy of the key, so it needs the key to remain in the environment, or a key of its own typed into the form.
+
+Recordings without a chosen model, the upload form, the size and conversion rules for uploads, incognito mode, the check of voice embeddings and the API all read the same default: the entry marked **Default**, else the environment.
+
+When no entry is marked **Default** and the environment configures no transcription service, Speakr starts and logs one error (`No default transcription model is configured ...`). The administration page shows a notice above its tabs, and the list has no environment row. A recording without a chosen model then fails with the message "No default transcription model is configured. An administrator can set one in Admin > System settings > Transcription models." A model chosen at upload, or by a tag or a folder, is still used. Marking a default ends this state without a restart, and the failed recordings can be reprocessed.
+
+The same holds for a partly set environment, for example `USE_ASR_ENDPOINT=true` without `ASR_BASE_URL`, or a `TRANSCRIPTION_CONNECTOR` that names no connector: Speakr starts, the log names the cause, and a default entry is used when one is marked. A key file (`TRANSCRIPTION_API_KEY_FILE`, `ASR_API_KEY_FILE`) that is set and gives no key still stops the start, as described under [Secrets from files](system-settings.md#secrets-from-files).
+
+A default entry that cannot be built (for example an entry that lost its key) is never replaced by the environment: recordings fail with an error that names the entry, in the log at startup as well.
+
+!!! note "Environment entries"
+    The environment row itself is not an entry. Editing it copies its connector and configuration into a new entry with the label prefilled; the new entry keeps using the environment's key unless another key is typed. A stored entry whose configuration is the environment's can also be addressed as `env:<connector>:<model>`, which resolves to the environment credentials with that model.
+
+When the table has a visible entry, a "Transcription model" dropdown appears in the upload form's Advanced ASR Options and in the reprocess modal. Tags and folders also gain a "Default transcription model" field in their edit forms, listing the same visible entries. Hidden entries stay configured and still resolve for recordings already queued with their id, but they are not offered in any dropdown, and a new upload, reprocess, tag or folder default or API request that names a hidden entry is ignored, as is any model name that is not the model of a visible entry or of the environment. With no entry configured, any model name is accepted, as in earlier releases.
 
 Resolution order at upload time:
 
 1. Per-upload selection (Advanced ASR Options dropdown)
 2. First tag's `default_transcription_model`
 3. Folder's `default_transcription_model`
-4. The default transcription model chosen by an administrator in the admin settings
-5. The connector's own model. For the OpenAI, Mistral and VibeVoice connectors this is `TRANSCRIPTION_MODEL`. The `asr_endpoint` connector has none: it sends no `model` parameter, and the ASR service uses its own default.
+4. The entry marked as default by an administrator
+5. The environment: `TRANSCRIPTION_MODEL` with the environment connector. For the `asr_endpoint` connector the environment model is whatever the ASR service loads; Speakr sends no `model` parameter unless one is selected.
 
-If the override isn't in `TRANSCRIPTION_MODELS_AVAILABLE`, it's dropped with a warning in the log and the recording uses the connector's own model, which guards against stale browser caches sending old model ids. The same resolution applies to reprocessing, bulk reprocessing, API v1, watch folders, incognito mode and the startup voice embedding check.
+A selection is carried as the id of the entry. A plain model name such as `whisper-1` keeps its earlier meaning: the environment connector with that model as an override, which guards against stale browser caches sending ids that no longer exist. An `env:` id pins the environment connector with a specific model. The same resolution applies to reprocessing, bulk reprocessing, API v1, watch folders, incognito mode and the startup voice embedding check.
 
-The override is propagated to the connector via the `model` field on `TranscriptionRequest`. Connectors that key on a model name (OpenAI Whisper / Transcribe, Mistral, VibeVoice) honour it directly. The `asr_endpoint` connector forwards the override as a `model=` query parameter; the [whisperx-asr-service](https://github.com/murtaza-nasir/whisperx-asr-service) fork uses it to switch the loaded Whisper model on demand, while the upstream `ahmetoner/whisper-asr-webservice` ignores unknown query parameters, so the override is safe in either case.
+The override is propagated to the connector via the `model` field on `TranscriptionRequest`. Connectors that key on a model name (OpenAI Whisper / Transcribe, Mistral, VibeVoice) honor it directly. The `asr_endpoint` connector forwards the override as a `model=` query parameter; the [whisperx-asr-service](https://github.com/murtaza-nasir/whisperx-asr-service) fork uses it to switch the loaded Whisper model on demand, while the upstream `ahmetoner/whisper-asr-webservice` ignores unknown query parameters, so the override is safe in either case.
 
-!!! warning "List only models compatible with the active connector"
-    The dropdown changes the model name **within the currently active connector**; it does not switch between providers. Speakr selects exactly one connector at startup based on `TRANSCRIPTION_CONNECTOR`, `USE_ASR_ENDPOINT`, and `TRANSCRIPTION_BASE_URL`, and every transcription request is routed there. If the list contains a model name the active connector does not recognise (for example, putting `gpt-4o-transcribe` in the list while `USE_ASR_ENDPOINT=true` is set), requests for that model fail with a 500 from the upstream service.
+!!! note "audio.cpp servers"
+    The **audio.cpp server** connector is used with the `audiocpp_server` of [audio.cpp](https://github.com/0xShug0/audio.cpp). The server address and a **Model name** are required; the model name is the `id` of a transcription model in the server's config. With **Discover models**, the ids listed at `/v1/models` of the server are shown, transcription and speech models alike. The **API key** is optional: audio.cpp has no authentication of its own, but a proxy in front of it (LocalAI, llama-swap) may check a key. When a key is set, it is sent as a Bearer token with transcription and model discovery requests. Each recording is sent as mono 16 kHz WAV to `/v1/audio/transcriptions/details` with the selected language. When the model assigns speaker labels (VibeVoice ASR, Nemotron 3 Diarization), the speaker turns are stored with the speakers `SPEAKER_00`, `SPEAKER_01` and so on; otherwise, the transcript is stored as plain text. When **Model assigns speaker labels** is turned on, the speaker options are shown in the upload form; no diarization or speaker count option is accepted by audio.cpp. With **Longest audio per request**, longer recordings are split into chunks for a model with a duration limit; at 0, every recording is sent whole. In the environment, set `TRANSCRIPTION_CONNECTOR=audiocpp` with `TRANSCRIPTION_BASE_URL`, `TRANSCRIPTION_MODEL`, and optionally `TRANSCRIPTION_API_KEY`, `ASR_DIARIZE`, `ASR_TIMEOUT` and `AUDIOCPP_MAX_DURATION_SECONDS`.
 
-    For a WhisperX backend, list Whisper variants (`large-v3`, `medium`, `distil-medium.en`, etc.). For OpenAI's API, list `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-transcribe-diarize`. Mixing providers in one dropdown is a planned feature for a future release.
+Labels are shown verbatim, in every UI language. Model identifiers are brand names (Whisper, GPT-4o, VibeVoice) and are not translated; write the label in the language your users read.
 
-### Admin-Managed Model List with `/v1/models` Discovery
+The Docker/`.env` list from earlier releases, `TRANSCRIPTION_MODELS_AVAILABLE` with `TRANSCRIPTION_MODEL_LABELS`, is no longer the way to publish models: the table in the admin settings replaces it. On first start, an installation that still sets those variables, or that has a visible list in the admin settings, gets those models migrated once into visible entries that keep their models and labels and use the environment's key. A saved default model stays the default, as an entry when it is not the environment model, and the environment model becomes an entry of its own when another model is the default, so every model users could pick before stays selectable. When the environment provider cannot be read at that first start, nothing is stored and the next start tries again. The environment row is always listed as the fallback.
 
-For connectors that expose an OpenAI-compatible `/v1/models` endpoint (OpenAI, Azure OpenAI, vLLM, and the WhisperX ASR service when configured to advertise its loaded models), admins can curate the available list directly from the **Default Prompts → Transcription Models** section of the admin dashboard rather than via env var. Click "Refresh from connector" to query `/v1/models`, tick the models you want users to see, and save.
+### OpenRouter with speaker labels
 
-The DB-backed list (stored in the `system_setting` table) overrides `TRANSCRIPTION_MODELS_AVAILABLE` when set. To revert to env-var control, clear the list in the dashboard. The env var is still useful for installations where the connector does not advertise its models or where you want config-as-code behaviour.
+Endpoints with an OpenAI-style `/audio/transcriptions` API, such as OpenRouter, are configured with the **OpenAI Whisper** connector. Speaker labels are an option of the entry and are off by default.
 
-When a connector returns a richer model object (display name, description, supported languages), those fields are used to render the dropdown labels. Otherwise the model id is used as both id and label, the same as with `TRANSCRIPTION_MODEL_LABELS`.
+1. Under **System settings -> Transcription models**, add a model with the **OpenAI Whisper** connector.
+2. Set **Base URL** to `https://openrouter.ai/api/v1` and enter the OpenRouter API key.
+3. Set **Model name** to the id of a transcription model at OpenRouter. With **Discover models**, the transcription models of OpenRouter are listed.
+4. For a model that returns speaker labels, turn on **Diarize by default** under the advanced fields. For any other model, such as `openai/whisper-large-v3`, leave the option off.
 
-!!! note "Localising model labels"
-    Model identifiers are typically brand names (Whisper, GPT-4o, VibeVoice) and are not translated by Speakr's i18n system. If you want localised labels for users on a non-English UI, set `TRANSCRIPTION_MODEL_LABELS` to your translated names: the labels you provide are used verbatim in the dropdown regardless of UI language. The same applies to admin-managed lists curated from the dashboard.
+With the option on, a transcription with speaker labels is requested with `diarize=true` and `response_format=verbose_json`. Speakers are read from the segments of the answer, or from its words when only the words have a speaker, and are stored as `SPEAKER_00`, `SPEAKER_01` and so on.
+
+Support depends on the model and on the provider that serves the request at OpenRouter. Some models return a speaker for every segment, some only for every word, and some return none; an answer without speakers is stored as plain text. When a model does not accept `diarize`, the request is refused by the endpoint and is repeated once without speaker labels: the recording is transcribed as plain text, and a warning is logged. Later recordings of that model are sent without the field until the next restart. The result for a model can be checked with a short test recording of two voices.
+
+The other options of the entry:
+
+| Field | Default | Meaning |
+|---|---|---|
+| **Send hotwords as keyterms** | off | Hotwords are sent as `keyterms[]` form fields and are left out of the prompt. For endpoints that accept keyterms, OpenRouter included. |
+| **Largest file per request (MB)** | 25 | Recordings above this size are split into chunks. OpenRouter accepts uploads of up to 25 MB. |
+| **Request timeout (seconds)** | empty | An empty field keeps the timeout of the OpenAI SDK (600 seconds). |
+
+These options are settings of a saved entry; no environment variable sets them. An entry without them sends the same request as before. When a recording is split into chunks, the speakers are numbered again in each chunk, as described under [Speaker labels across audio chunks](#speaker-labels-across-audio-chunks).
 
 ## Configurable Embedding Model
 
-Speakr's Inquire mode (semantic search) uses [sentence-transformers](https://www.sbert.net/) to embed transcript chunks locally by default. The default model is `all-MiniLM-L6-v2` (384-dim vectors), which is fast, small, and sufficient for most use cases.
+Ask Ambrose (semantic search) uses [sentence-transformers](https://www.sbert.net/) to embed transcript chunks locally by default. The default model is `all-MiniLM-L6-v2` (384-dim vectors), which is fast, small, and sufficient for most use cases.
 
 To use a different local model, set:
 
@@ -735,15 +983,100 @@ and search queries are sent to Voyage for embedding. If Voyage refuses the
 configured dimension, indexing fails and searches use text search until the
 setting is corrected.
 
+When the embeddings endpoint fails after its retries, Speakr skips it for a
+cooldown and searches use keyword matching in the meantime. The answer in
+Inquire and Ask Ambrose then shows a short notice, and `POST
+/api/inquire/search` returns `"search_mode": "keyword"` with keyword scores in
+`keyword_score` in place of `similarity`. The log has a warning for each skipped
+call. The settings:
+
+```bash
+EMBEDDING_API_MAX_RETRIES=3          # attempts per embeddings request
+EMBEDDING_API_BACKOFF_SECONDS=1.5    # base delay between attempts
+EMBEDDING_API_COOLDOWN_SECONDS=30    # seconds without calls after the last attempt fails
+EMBEDDING_API_BATCH_SIZE=96          # inputs per request
+```
+
+The cooldown applies to each worker process on its own. A provider that is back
+is used again when the cooldown of that process has ended.
+
 After changing embedding providers, models, or dimensions, use **Admin →
 Vector Store → Re-embed all recordings** to rebuild existing vectors. Audio does
 not need to be transcribed again.
 
-API mode does not require sentence-transformers to be installed, so the lightweight Docker image (`learnedmachine/speakr:lite`) can now run full semantic search by combining `EMBEDDING_BASE_URL` with any compatible provider. The lite image already ships `openai` and `scikit-learn`, so no further dependencies are needed.
+API mode does not require sentence-transformers to be installed, so the lightweight Docker image (`learnedmachine/speakr:lite`) can now run full semantic search by combining `EMBEDDING_BASE_URL` with any compatible provider. The lite image already ships `openai` and `numpy`, so no further dependencies are needed.
 
 ### Compatibility Note
 
-The active embedding identifier (provider plus model) is recorded in `system_setting` on first startup. If you later change `EMBEDDING_MODEL` or `EMBEDDING_BASE_URL`, Speakr logs a warning at startup and Inquire mode will return wrong results until you reprocess affected recordings, because chunks embedded with the previous configuration occupy a different vector space. To rebuild embeddings after a change, reprocess each recording.
+The active embedding identifier (provider plus model) is recorded in `system_setting` on first startup. If you later change `EMBEDDING_MODEL` or `EMBEDDING_BASE_URL`, Speakr logs a warning at startup and Ask Ambrose will return wrong results until you reprocess affected recordings, because chunks embedded with the previous configuration occupy a different vector space. To rebuild embeddings after a change, use **Re-Embed All** in Admin → Vector Store, which re-embeds every completed recording through the new configuration.
+
+## Speaker labels across audio chunks
+
+The diarization models of the OpenAI Transcribe and Azure OpenAI connectors accept known speaker references. For these models, up to four short voice clips from the first chunk are sent with the later chunks. A clip is taken from an interval in which only that speaker is labelled as talking. Short turns can be joined across a pause of less than a second. A clip ends at an interruption, at an unknown speaker and at overlapping speech. A speaker without a suitable clip is left out of the references. The clips are a hint for the transcription service; the speaker labels of the chunks are matched as described below.
+
+When a recording is split into chunks, the speakers can be numbered again from the start in each chunk by the transcription service. If speaker embeddings are returned with each chunk, the voices are compared across the chunks of that recording, and a speaker keeps the label given in an earlier chunk. For a compatible WhisperX endpoint, set `ASR_ENABLE_CHUNKING=true`, `ASR_DIARIZE=true` and `ASR_RETURN_SPEAKER_EMBEDDINGS=true`.
+
+A voice keeps its earlier label when its cosine similarity to that label reaches the match threshold and exceeds the next best match by more than 0.05. The threshold is the calibrated threshold of the voice profiles for the embedding model in use, and never less than 0.70. Each earlier label can be used once per chunk. A label with less than 15 seconds of speech in a chunk (`VOICE_PROFILE_MIN_SPEECH_SECONDS`) is not compared, and labels with missing, invalid or ambiguous embeddings are given separate numbers. Only the service's response is used, and no extra requests are made.
+
+For both chunk matching and voice profiles, overlapping turns of the same speaker count once toward the speech minimum. For example, turns from 0 to 9 seconds and from 2 to 11 seconds cover 11 seconds. Two different speakers can each get credit for the same time.
+
+Two people who were given one label by a wrong match cannot be separated afterwards. If that happens, turn off `match_speakers_across_chunks` in System Settings, or set `MATCH_SPEAKERS_ACROSS_CHUNKS=false` in `.env`, and reprocess the recording. With the setting off, the speakers of each chunk are numbered separately and no speaker embeddings are stored for a chunked recording.
+
+### Optional local speaker embeddings
+
+Some transcription services label who spoke when and return no voice embeddings. For recordings of such a service, the embeddings can be computed on the Speakr server by a local speaker model (CAM++, run on the CPU through the `sherpa-onnx` package). The local embeddings are used in the same two places as the embeddings of a transcription service: the speakers of a chunked recording are matched across its chunks, and voice profiles are built for name suggestions and automatic speaker labelling.
+
+The package and the model file are part of the published images, in both variants. The option is off until an administrator turns it on. Once it is on, it applies to the recordings of **all users** of the instance. See [Privacy](#privacy-of-local-speaker-embeddings) before turning it on.
+
+#### Setup
+
+Turn on `local_speaker_embeddings` in **Admin → System settings**. No build, no file and no variable is needed. The change applies to the next recording, without a restart. `LOCAL_SPEAKER_EMBEDDINGS=true` in `.env` has the same effect while no value is saved on the settings page.
+
+A line under the setting states what applies:
+
+| Line under the setting | Meaning |
+|---|---|
+| Off | The default. No embedding is computed on the server. |
+| Active | Embeddings are computed for new recordings. |
+| Not used | The default transcription model returns voice embeddings itself, as the WhisperX service does. The local model is not used for its recordings, so the switch has no effect for them. |
+| No model file was found at the path | The file of the image is missing, or `LOCAL_SPEAKER_EMBEDDING_MODEL` names a path without a file. |
+| The file is not the expected model | The SHA-256 of the file differs from the expected value. |
+| The model file could not be loaded | The file is the expected one and was refused by the package. |
+| The speaker model package is not installed | An installation without the published image, see below. |
+
+The last four lines are not expected with a published image. The package and the model file are checked once per process, before any audio is read. A cause is written to the log once, and the transcript of each recording is stored without embeddings.
+
+The model is the 16 kHz CAM++ model `speech_campplus_sv_zh_en_16k-common_advanced` of the [3D-Speaker](https://github.com/modelscope/3D-Speaker) project (Apache License 2.0), as an ONNX file from the [sherpa-onnx model release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models). In the image, the file is in `/opt/speakr/models/` with its notice (`NOTICE`) and the text of the license (`LICENSE`). The notice is also the file `licenses/speaker-model.NOTICE` of the repository, and the model is listed in [Third-party notices](../third-party-software.md). No other model is accepted: the SHA-256 of the file is checked before the model is loaded, and the expected value is `53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b`.
+
+`LOCAL_SPEAKER_EMBEDDING_MODEL` is an optional override: the path of another copy of the same file. It is needed for an installation without Docker, where the package is installed into the Speakr environment with `pip install --require-hashes --no-deps -r requirements-voice.lock` and the model file is downloaded from the release above.
+
+#### What is computed
+
+The embeddings are computed after transcription, for a diarized recording whose result has no embeddings from the transcription service. No request is made to another service, no audio clip is written to disk, and no model is downloaded at startup. A recording in incognito mode is skipped. In a chunked recording, the local embeddings are computed only when no chunk has embeddings from the service, and only while `match_speakers_across_chunks` is on.
+
+For each speaker label, the audio is taken from the intervals in which only that speaker is labelled as talking, by the rule of the reference clips above: overlapping speech is cut off a turn, and an unknown speaker ends an interval. Consecutive turns of one speaker are joined across a pause of less than a second. The longest intervals are used first, up to 24 seconds of audio per label. A label with less speech alone than the speech minimum (`VOICE_PROFILE_MIN_SPEECH_SECONDS`, 15 seconds by default and at least 2 seconds) gets no embedding, so a minimum above 24 seconds turns the embeddings off for every label. At most 32 labels per file or chunk get an embedding, those with the most speech first. A segment without usable times is skipped, and a clip that cannot be decoded is left out. The transcript is stored in every case.
+
+While the embeddings are computed, the job shows "computing voice embeddings". In a test on a 16-core server CPU, the computation took between 1 and 6 seconds for recordings of 6 to 49 minutes with two to nine speakers.
+
+#### Voice profiles and automatic labelling
+
+The local embeddings have an embedding space of their own. An embedding of a transcription service is never compared with a local one, also when both have 192 dimensions. The voice profiles built with a transcription service therefore do not name speakers in recordings with local embeddings. A profile in the local space starts when a speaker is named in such a recording.
+
+On an instance whose transcription service returns no embeddings, the local space is the space in use from the first recording with local embeddings on, also while the option is turned off later: its samples are the ones counted on the **Speakers** tab of the account page, and the voice identification API compares within it. In **Admin → System statistics**, the space is listed as **Local model (CAM++)** under **Voice embedding compatibility**.
+
+With automatic speaker labelling on, the voices of a recording with local embeddings are compared with the voice profiles first. A speaker without a voice match is then labelled from the conversation by the language model, as in a recording without embeddings. Only a voice match adds a sample to a voice profile.
+
+#### Expected accuracy
+
+Matching within one recording works well. In a test on four recordings that were cut into two chunks, the 13 voices with an embedding in both chunks all kept their label, and no two people received one label. A voice with less than the speech minimum alone in the first chunk received a new label in the second chunk (4 voices).
+
+Recognition of a known person across recordings is weaker than with the embeddings of the WhisperX service. In a test on 23 recordings, 17 of 20 known speakers were suggested with local embeddings, against 20 of 20 with the embeddings of the WhisperX service. A speaker who was not suggested is named by hand, which adds a sample to the profile.
+
+#### Privacy of local speaker embeddings
+
+A voice embedding is biometric data, which is the reason for the default of off: after an update of Speakr, nothing new is computed. With the option active, an embedding is computed for the speakers of every user's new diarized recordings. There is no choice per user or per recording other than incognito mode. The embeddings are stored in the Speakr database: per recording with the transcript, and per named person as the voice samples of that person's profile. They are part of every database backup. Consent, retention and backups are to be reviewed before the option is turned on.
+
+To stop the computation, turn off `local_speaker_embeddings` in System settings. The change applies to the next recording, without a restart. The embeddings of existing recordings and the voice profiles are kept, and the samples of a person are still counted as that person's own on the **Speakers** tab of the account page. The samples of a person are removed on that tab, and the embeddings of a recording are removed when the recording is transcribed again with the option off.
 
 ## Mistral Voxtral Chunking
 
@@ -756,6 +1089,8 @@ MISTRAL_MAX_DURATION_SECONDS=7200   # 2 hours; chunks at 80% of this
 ```
 
 Diarization across chunks: Mistral doesn't return voice embeddings, so speakers are remapped per chunk (`SPEAKER_00` in chunk 1 ≠ `SPEAKER_00` in chunk 2). If you need consistent speaker identity across an entire long recording, use `gpt-4o-transcribe-diarize` (uses known-speaker references) or `whisperx-asr-service` with embeddings enabled.
+
+With [local speaker embeddings](#optional-local-speaker-embeddings) active, the speakers of a chunked Mistral recording are matched across its chunks by the embeddings computed on the Speakr server.
 
 ## Troubleshooting
 

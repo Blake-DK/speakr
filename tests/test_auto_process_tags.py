@@ -8,7 +8,7 @@ Covers:
 - File monitor tag subdirectory scanning
 - Edge cases (sanitization, multiple tags, feature disabled)
 
-Run with: python tests/test_auto_process_tags.py
+Run with: python -m pytest tests/test_auto_process_tags.py
 """
 
 import os
@@ -16,8 +16,7 @@ import sys
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch, MagicMock
-from datetime import datetime
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -50,14 +49,18 @@ class TestTagAutoProcessModel(unittest.TestCase):
         self.app_context.pop()
 
     def test_tag_is_auto_process_defaults_to_false(self):
-        """New tags should default is_auto_process to False."""
-        tag = Tag(name='test', user_id=1)
-        self.assertFalse(tag.is_auto_process)
-
-    def test_tag_auto_process_folder_name_persists(self):
-        """auto_process_folder_name should be settable."""
-        tag = Tag(name='test', user_id=1, auto_process_folder_name='my-folder')
-        self.assertEqual(tag.auto_process_folder_name, 'my-folder')
+        """A tag saved without the flag is not an auto-process tag."""
+        user = User(username='autotest_default', email='autotest_default@local.test')
+        db.session.add(user)
+        db.session.flush()
+        tag = Tag(name='test', user_id=user.id)
+        db.session.add(tag)
+        db.session.flush()
+        try:
+            self.assertIs(tag.is_auto_process, False)
+            self.assertIsNone(tag.auto_process_folder_name)
+        finally:
+            db.session.rollback()
 
     def test_tag_to_dict_includes_auto_process_fields(self):
         """to_dict() should include is_auto_process and auto_process_folder_name."""
@@ -624,7 +627,3 @@ class TestAutoProcessEdgeCases(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(os.path.isdir(folder_path))
-
-
-if __name__ == '__main__':
-    unittest.main()

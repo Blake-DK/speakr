@@ -10,9 +10,9 @@ Supports customizable export templates with localized labels.
 import os
 import re
 import logging
-from datetime import datetime
 from pathlib import Path
 from werkzeug.utils import secure_filename
+from src.utils.filenames import sanitize_filename
 from src.utils.log_filters import loggable_error, loggable_path
 
 # Configuration from environment
@@ -71,22 +71,12 @@ def get_export_directory(user):
     return user_dir
 
 
-def generate_safe_filename(recording):
-    """Generate a safe filename for the export based on recording ID only."""
-    # Use only recording ID for consistent filename that doesn't change
-    return f"recording_{recording.id}"
-
-
 # Default filename template — reproduces the legacy "recording_{id}" naming
 # exactly, so users who never touch the setting see no behavior change (#348).
 DEFAULT_EXPORT_FILENAME_TEMPLATE = 'recording_{{id}}'
 
 # Maximum length of a rendered export filename (without the .md extension).
 MAX_EXPORT_FILENAME_LENGTH = 150
-
-# Characters illegal on common filesystems (plus path separators).
-_UNSAFE_FILENAME_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
-
 
 def sanitize_export_filename(name):
     """
@@ -98,14 +88,8 @@ def sanitize_export_filename(name):
     secure_filename(), which would mangle non-ASCII titles). Returns '' if
     nothing safe remains — callers must fall back to the legacy name.
     """
-    if not name:
-        return ''
-    result = _UNSAFE_FILENAME_CHARS.sub('', name)
-    result = re.sub(r'\s+', ' ', result)
-    result = result.strip(' .')
-    if len(result) > MAX_EXPORT_FILENAME_LENGTH:
-        result = result[:MAX_EXPORT_FILENAME_LENGTH].strip(' .')
-    return result
+    return sanitize_filename(
+        name, max_length=MAX_EXPORT_FILENAME_LENGTH, strip_trailing_dots=True)
 
 
 def render_export_filename(recording, user):
@@ -122,7 +106,7 @@ def render_export_filename(recording, user):
     is appended to keep names unique.
     """
     from src.models import Recording
-    from sqlalchemy import func
+    from src.utils.search import text_equals
 
     template = (getattr(user, 'export_filename_template', None) or '').strip()
     if not template:
@@ -159,7 +143,7 @@ def render_export_filename(recording, user):
         collision = Recording.query.filter(
             Recording.user_id == recording.user_id,
             Recording.id != recording.id,
-            func.lower(Recording.export_filename) == result.lower()
+            text_equals(Recording.export_filename, result)
         ).first()
     except Exception:
         collision = None
@@ -179,12 +163,6 @@ def get_stored_export_filename(recording):
     using the legacy "recording_{id}" so existing files remain addressable.
     """
     return recording.export_filename or f"recording_{recording.id}"
-
-
-def get_export_filepath(user, recording):
-    """Get the full export filepath for a recording."""
-    export_dir = get_export_directory(user)
-    return export_dir / f"{get_stored_export_filename(recording)}.md"
 
 
 # The delete endpoint removes the Recording row BEFORE calling
@@ -228,15 +206,8 @@ def delete_export_with_recording():
     the file is deleted with its recording, which a deployment for regulated
     data needs: the file holds the transcript and the summary.
     """
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS['auto_export_delete_with_recording'][:2]
-    fallback = env_fallback(env_var, default)
-    try:
-        value = SystemSetting.get_setting('auto_export_delete_with_recording', fallback)
-    except Exception:
-        return bool(fallback)
-    return bool(fallback if value is None else value)
+    from src.utils import system_settings
+    return bool(system_settings.get('auto_export_delete_with_recording'))
 
 
 def mark_export_as_deleted(recording_id):
@@ -309,7 +280,7 @@ def mark_export_as_deleted(recording_id):
                             return None
                         new_filepath = user_dir / f"[deleted]_{name}.md"
                         old_filepath.rename(new_filepath)
-                        logger.info(f"Marked export as deleted: {loggable_path(new_filepath)}")
+                        logger.info(f"Marked the export of recording {recording_id} as deleted: {loggable_path(new_filepath, recording_id)}")
                         return str(new_filepath)
 
             return None
@@ -411,6 +382,13 @@ def format_duration(seconds):
         return f"{secs}s"
 
 
+def _owner_tags(recording):
+    """The tags of the recording that its owner sees. The exported file is the
+    owner's, so a personal tag that a recipient of a share put on it gives it
+    neither a template nor a name."""
+    return recording.get_visible_tags(recording.owner) if recording.owner is not None else []
+
+
 def get_user_export_template(user, recording=None):
     """
     Get the export template to use for a recording.
@@ -432,16 +410,18 @@ def get_user_export_template(user, recording=None):
     from src.database import db
 
     # 1. Check tags' export templates
-    if recording and recording.tags:
-        for tag in recording.tags:
+    if recording:
+        for tag in _owner_tags(recording):
             if tag.export_template_id:
                 template = db.session.get(ExportTemplate, tag.export_template_id)
                 if template:
                     return template
 
-    # 2. Check folder's export template
-    if recording and recording.folder and recording.folder.export_template_id:
-        template = db.session.get(ExportTemplate, recording.folder.export_template_id)
+    # 2. Check folder's export template (while folders are on)
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
+    if folder and folder.export_template_id:
+        template = db.session.get(ExportTemplate, folder.export_template_id)
         if template:
             return template
 
@@ -504,7 +484,7 @@ def generate_markdown_content(recording, user, include_transcription=True, inclu
         include_transcription: Whether to include transcription
         include_summary: Whether to include summary
     """
-    from src.utils.localization import get_export_labels, format_date_localized, format_datetime_localized
+    from src.utils.localization import get_export_labels
 
     # Get user's language preference (default to English)
     user_language = getattr(user, 'ui_language', 'en') or 'en'
@@ -560,7 +540,7 @@ def generate_from_template(recording, user, template_str, labels, user_language,
         'original_filename': recording.original_filename or '',
         'file_size': format_file_size(recording.file_size, user_language) if recording.file_size else '',
         'participants': recording.participants or '',
-        'tags': ', '.join([tag.name for tag in recording.tags]) if recording.tags else '',
+        'tags': ', '.join(tag.name for tag in _owner_tags(recording)),
         'transcription_duration': format_duration(recording.transcription_duration_seconds) if recording.transcription_duration_seconds else '',
         'summarization_duration': format_duration(recording.summarization_duration_seconds) if recording.summarization_duration_seconds else '',
         'notes': recording.notes or '' if include_summary else '',  # Notes included with summary setting
@@ -632,8 +612,8 @@ def generate_default_markdown(recording, user, labels, user_language,
     if recording.participants:
         lines.append(f"- **{labels.get('participants', 'Participants')}:** {recording.participants}")
 
-    if recording.tags:
-        tag_names = [tag.name for tag in recording.tags]
+    tag_names = [tag.name for tag in _owner_tags(recording)]
+    if tag_names:
         lines.append(f"- **{labels.get('tags', 'Tags')}:** {', '.join(tag_names)}")
 
     if recording.transcription_duration_seconds:
@@ -752,12 +732,12 @@ def export_recording(recording_id):
             # Write to file (overwrites if exists)
             filepath.write_text(content, encoding='utf-8')
 
-            logger.info(f"Exported recording {recording_id} to {loggable_path(filepath)}")
+            logger.info(f"Exported recording {recording_id} to {loggable_path(filepath, recording_id)}")
             logger.debug(f"Exported recording {recording_id} to {filepath}")
             return str(filepath)
 
         except Exception as e:
-            logger.error(f"Failed to export recording {recording_id}: {e}")
+            logger.error(f"Failed to export recording {recording_id}: {loggable_error(e)}")
             return None
 
 

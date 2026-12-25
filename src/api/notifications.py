@@ -5,11 +5,13 @@ somebody else's notices: instance-level notices are fanned out to each admin
 at raise time, so an admin reads their own copy.
 """
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify
 from flask_login import login_required, current_user
 
 from src.services import notifications as notification_service
+from src.services.notice_conditions import refresh_for
 from src.utils.localization import api_error
+from src.utils.request_body import is_int_list, json_object_body
 
 notifications_bp = Blueprint('notifications', __name__)
 
@@ -22,33 +24,48 @@ def list_notifications():
     Returned together so opening the panel does not need a second request and
     cannot show a list that disagrees with the badge beside it.
     """
+    refresh_for(current_user)
     notices = notification_service.active_for(current_user)
     return jsonify({
         'notifications': [n.to_dict() for n in notices],
-        'unread_count': notification_service.unread_count(current_user),
+        **_counts(),
     })
 
 
 @notifications_bp.route('/api/notifications/count', methods=['GET'])
 @login_required
 def notification_count():
-    """Just the badge. Polled, so it stays as cheap as possible."""
-    return jsonify({'unread_count': notification_service.unread_count(current_user)})
+    """The badge, and whether the menu shows the section. Polled, so it
+    stays cheap: the budget sums run only for a user with a budget."""
+    refresh_for(current_user)
+    return jsonify(_counts())
+
+
+def _counts():
+    """The counts every response has: unread for the badge, active for
+    whether the menu shows the section."""
+    return {
+        'unread_count': notification_service.unread_count(current_user),
+        'active_count': notification_service.active_count(current_user),
+    }
 
 
 @notifications_bp.route('/api/notifications/read', methods=['POST'])
 @login_required
 def mark_notifications_read():
     """Mark the given ids read, or everything when none are given."""
-    data = request.get_json(silent=True) or {}
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
     ids = data.get('ids')
-    if ids is not None and not isinstance(ids, list):
+    # A list of ids in the column range, checked before the update (#687)
+    if ids is not None and not is_int_list(ids):
         return jsonify(api_error('invalid_ids_list')), 400
 
     marked = notification_service.mark_read(current_user, ids)
     return jsonify({
         'marked': marked,
-        'unread_count': notification_service.unread_count(current_user),
+        **_counts(),
     })
 
 
@@ -64,5 +81,5 @@ def dismiss_notification(notification_id):
         return jsonify(api_error('notification_not_found')), 404
     return jsonify({
         'dismissed': notification_id,
-        'unread_count': notification_service.unread_count(current_user),
+        **_counts(),
     })

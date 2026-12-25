@@ -32,13 +32,13 @@ After modifying `.env`, restart your Speakr instance for changes to take effect.
 
 ### Privacy Considerations
 
-Two settings affect the entire instance. `SHOW_USERNAMES_IN_UI` controls whether the owner's username is displayed on recordings shared with a user. `USER_SEARCH_SCOPE` controls who a user can find in the share window by typing part of a username:
+Two settings affect the entire instance. `SHOW_USERNAMES_IN_UI` controls whether the owner's username is displayed on recordings shared with a user. While the value is `false`, a recipient also cannot see the usernames of the other recipients. The owner of a recording always sees the usernames of its recipients, and a person who shares a recording onward always sees the usernames of the people they added. `USER_SEARCH_SCOPE` controls who a user can find in the share window by typing part of a username:
 
 - `everyone`: any account. This suits small, trusted instances where everyone knows each other.
 - `groups`: only people who share a group with the user. Anyone else is found by full username or full email address.
 - `exact`: nobody. The user types the full username or the full email address of the person.
 
-At every level the search starts at two characters and lists up to ten matches, so the full list of accounts is never loaded. An email address is matched only when typed in full, and the results show usernames only. Without `USER_SEARCH_SCOPE`, the level is `everyone` when usernames are shown and `exact` when they are hidden. Group functionality works identically at every level. See [Who Users Can Find](system-settings.md#who-users-can-find).
+At every level the search starts at two characters and lists up to ten matches, so the full list of accounts is never loaded. An email address is matched only when typed in full, and only with the account that has this email address. The results show usernames only. Without `USER_SEARCH_SCOPE`, the level is `everyone` when usernames are shown and `exact` when they are hidden. Group functionality works identically at every level. See [Who Users Can Find](system-settings.md#who-users-can-find).
 
 ## Creating and Managing Groups
 
@@ -109,9 +109,11 @@ A group can be deleted by a site admin, and by the user who created it while tha
 Click the red trash icon next to a group to delete it entirely. A confirmation dialog prevents accidental deletion. Deleting a group:
 
 - Removes all group memberships
-- Deletes all group tags (via database cascade)
+- Deletes all group tags
+- Deletes all group folders; the recordings in them stay and are then in no folder
 - Preserves all recordings (including previously group-tagged ones)
 - Removes the internal shares made through the group's tags and folders
+- Excludes recordings from automatic deletion that were protected, or kept for longer, because of the group's tags or folders; the owner of a recording can turn the exclusion off
 
 Group deletion is irreversible. Once deleted, the group structure is gone and members lose the access they had through the group. Recordings and shares made by hand stay.
 
@@ -155,6 +157,8 @@ Use protection for recordings that must be permanently preserved:
 
 Protection can be removed by editing the tag later if preservation requirements change. Removing protection doesn't immediately delete recordings - they'll be evaluated for deletion on the next retention check based on their age and other applicable retention policies.
 
+Removing protection, setting a shorter period or deleting the tag affects your own recordings and recordings tagged later. Recordings of other users that already have the tag are kept at least as long as before: where the change would shorten the period, they are excluded from automatic deletion, and their owner can turn the exclusion off.
+
 ### Auto-Share Settings
 
 Group tags support two levels of automatic sharing that trigger when any group member applies the tag to a recording:
@@ -167,7 +171,7 @@ Both options can be enabled simultaneously, though this is redundant - sharing w
 
 ### Managing Group Tags
 
-Existing group tags appear in the group tags modal with their current settings. Click the edit icon to modify a tag's name, color, retention, protection, or sharing settings. A change of the sharing settings also applies to the recordings that already carry the tag: members the new settings include gain access to the completed recordings, and members they leave out lose the access the tag gave them. A share made by hand, and access through another group tag or group folder, stay.
+Existing group tags appear in the group tags modal with their current settings. Click the edit icon to modify a tag's name, color, retention, protection, or sharing settings. When you turn a sharing setting on, your own completed recordings with the tag are shared at once, and so are recordings tagged from then on. A recording of another user that already has the tag keeps the settings that applied when the tag was added; for the current settings to apply, the owner removes the tag and adds the tag again. When you turn a sharing setting off, members it leaves out lose the access the tag gave them, on every recording. When you turn the setting on again, each recording is shared as before. A share made by hand, and access through another group tag or group folder, stay.
 
 Delete group tags by clicking the trash icon. Deleted tags:
 
@@ -182,15 +186,16 @@ If a tag was widely used, consider the impact before deletion. Users may have or
 
 If your instance enabled group features after recordings were already tagged, or if group membership changed significantly, you might have group-tagged recordings that weren't automatically shared with current group members. The "Sync group shares" feature addresses this.
 
-Click "Sync group shares" in the group management modal to open the sync dialog. Review the information about what the sync will do - it applies automatic sharing retroactively to all existing recordings with this group's tags.
+Click "Sync group shares" in the group management modal to open the sync dialog. Review the information about what the sync will do - it applies automatic sharing to all existing recordings with this group's tags.
 
 The sync operation:
 
 - Identifies all recordings tagged with any of this group's tags
 - Checks each recording for existing shares with current group members
 - Creates missing shares for group members who should have access but don't
-- Respects the tag's sharing settings (all members vs. group admins only)
+- Respects the tag's sharing settings (all members vs. group admins only) as they were when the tag was added to the recording
 - Skips recordings where members already have access
+- Leaves out members whose access the owner of the recording revoked
 
 Confirm the sync to execute. Depending on the number of tagged recordings and group size, this might take a few seconds to several minutes. A result modal shows how many shares were created and how many recordings were processed.
 
@@ -220,13 +225,12 @@ Group admins can perform these actions within their groups:
 
 Group admins cannot:
 
-- Create new groups
-- Delete groups
+- Create groups without the create-groups permission, or delete a group they did not create
 - Manage groups they're not admins of
 - Access system-wide admin features (users, settings, statistics)
 - Grant themselves admin access to other groups
 
-This scoped access lets you distribute group management responsibility to group admins without granting full administrative access. Group admins can manage their groups independently while you maintain control over instance-wide settings and group creation.
+This scoped access lets you distribute group management responsibility to group admins without granting full administrative access. Group admins can manage their groups independently while you maintain control over instance-wide settings.
 
 ### Security Boundaries
 
@@ -272,26 +276,26 @@ Groups use several database tables that work together:
 - `id`: Primary key
 - `name`: Group name (max 100 chars)
 - `description`: Optional group description
-- `created_by`: User ID of creator (full admin)
+- `created_by`: User ID of creator
 - `created_at`: Creation timestamp
 
-**TeamMembership Table**:
+**GroupMembership Table**:
 
 - `id`: Primary key
-- `team_id`: References Group
+- `group_id`: References Group
 - `user_id`: References User
 - `role`: "admin" or "member"
 - `joined_at`: Membership timestamp
 
 **Tag Table** (Extended):
 
-- `team_id`: References Group (null for personal tags)
+- `group_id`: References Group (null for personal tags)
 - `retention_days`: Custom retention override (null uses global)
 - `protect_from_deletion`: Boolean protection flag
 - `auto_share_on_apply`: Boolean (share with all members)
-- `share_with_team_lead`: Boolean (share with group admins only)
+- `share_with_group_lead`: Boolean (share with group admins only)
 
-Cascade deletion is configured so deleting a group deletes its tags and memberships, but preserves recordings and shares.
+Cascade deletion is configured so deleting a group deletes its tags, folders and memberships, preserves recordings, and removes the shares made through its tags and folders.
 
 ## Troubleshooting
 
@@ -410,9 +414,9 @@ Document each group's admins in the group description or external documentation.
 
 ## Integration with Other Features
 
-### Inquire Mode
+### Ask Ambrose
 
-Group tags automatically appear in Inquire Mode's available filters, enabling group-scoped semantic search. Users can search for "budget discussions" and filter to just their project group, finding relevant conversations without noise from other groups.
+Group tags automatically appear in Ask Ambrose's available filters, enabling group-scoped semantic search. Users can search for "budget discussions" and filter to just their project group, finding relevant conversations without noise from other groups.
 
 Recordings shared via group tags are included in semantic search results. The vector store indexes all accessible recordings, meaning group content becomes part of users' searchable knowledge base automatically.
 

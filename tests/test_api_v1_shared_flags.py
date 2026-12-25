@@ -5,6 +5,12 @@ columns, which are the owner's inbox and star. The web app keeps a
 recipient's flags on their SharedRecordingState row; the v1 single and
 batch PATCH now do the same, and the v1 detail shows the caller's flags.
 
+Inbox, star, archive and notes are the per-user fields (PER_USER_FIELDS):
+as in the web app and the v1 notes PUT, a recipient with view access sets
+their own, and any other field needs edit access. Both PATCH routes read
+the one rule, patch_effects. The batch PATCH sets the flags and refuses
+notes (notes_not_batchable): notes belong to one recording.
+
 SHARED-DB: the users, recording, shares and states are removed afterwards.
 """
 
@@ -22,7 +28,7 @@ import src.api.recordings as recordings_module
 from src.app import app, db
 from src.models import InternalShare, Recording, SharedRecordingState, User
 
-from tests.test_folder_group_shares import _client
+from tests.folder_shares_support import _client
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -111,12 +117,86 @@ def test_editor_patch_of_other_fields_leaves_flags(world):
     assert _columns(w["rec"]) == (True, False)
 
 
-def test_view_only_patch_is_forbidden(world):
+def _patch(w, path, user, fields):
+    c = _client(w[user])
+    if path == "single":
+        return c.patch(f"/api/v1/recordings/{w['rec']}", json=fields)
+    return c.patch("/api/v1/recordings/batch", json={"recording_ids": [w["rec"]], "updates": fields})
+
+
+def _outcome(path, resp):
+    """(succeeded, error code) of a single or a batch PATCH of one recording."""
+    body = resp.get_json()
+    if path == "single":
+        return resp.status_code == 200, body.get("code")
+    assert resp.status_code == 200, body
+    return body["results"][0]["success"], body["results"][0].get("code")
+
+
+@pytest.mark.parametrize("path", ["single", "batch"])
+def test_view_only_recipient_sets_own_per_user_fields(world, path):
+    from src.services.recording_state import get_user_archived
     w = world
-    resp = _client(w["viewer"]).patch(f"/api/v1/recordings/{w['rec']}", json=FLAGS)
-    assert resp.status_code == 403
-    assert resp.get_json()["code"] == "permission_denied"
+    resp = _patch(w, path, "viewer", {**FLAGS, "is_archived": True})
+    assert _outcome(path, resp) == (True, None), resp.get_json()
+    assert _state(w["rec"], w["viewer"]) == (False, True)
     assert _columns(w["rec"]) == (True, False)
+    assert _owner_view(w) == (True, False)
+    rec = db.session.get(Recording, w["rec"])
+    assert get_user_archived(rec, w["viewer"]) is True
+    assert get_user_archived(rec, w["owner"]) is False
+
+
+def test_view_only_recipient_writes_personal_notes(world):
+    w = world
+    path = "single"
+    resp = _patch(w, path, "viewer", {"notes": "mine"})
+    assert _outcome(path, resp) == (True, None), resp.get_json()
+    db.session.expire_all()
+    rec = db.session.get(Recording, w["rec"])
+    assert rec.get_user_notes(w["viewer"]) == "mine"
+    assert rec.notes != "mine"
+
+
+def test_owner_patch_writes_the_recordings_notes(world):
+    w = world
+    path = "single"
+    resp = _patch(w, path, "owner", {"notes": "owner notes"})
+    assert _outcome(path, resp) == (True, None), resp.get_json()
+    db.session.expire_all()
+    assert db.session.get(Recording, w["rec"]).notes == "owner notes"
+
+
+@pytest.mark.parametrize("user", ["owner", "viewer"])
+def test_batch_refuses_notes_before_any_change(world, user):
+    w = world
+    for notes in ("same text everywhere", None, 5):
+        resp = _patch(w, "batch", user, {"notes": notes, "is_highlighted": True})
+        assert resp.status_code == 400 and resp.get_json()["code"] == "notes_not_batchable"
+        assert resp.get_json()["error"]
+    db.session.expire_all()
+    rec = db.session.get(Recording, w["rec"])
+    assert rec.notes != "same text everywhere" and _columns(w["rec"]) == (True, False)
+    assert _state(w["rec"], w["viewer"]) is None
+
+
+@pytest.mark.parametrize("path", ["single", "batch"])
+def test_view_only_recipient_cannot_patch_other_fields(world, path):
+    w = world
+    resp = _patch(w, path, "viewer", {**FLAGS, "title": "renamed"})
+    assert _outcome(path, resp) == (False, "permission_denied"), resp.get_json()
+    if path == "single":
+        assert resp.status_code == 403
+    assert _state(w["rec"], w["viewer"]) in (None, (True, False))
+    db.session.expire_all()
+    assert db.session.get(Recording, w["rec"]).title == "Sync"
+
+
+def test_the_edit_rule_lets_per_user_fields_through():
+    assert api_v1_module.patch_effects(["is_inbox", "is_highlighted", "is_archived", "notes"]) == {"own_state"}
+    assert api_v1_module.patch_effects(["is_inbox", "title", "folder_id"]) == {"own_state", "edit", "move"}
+    assert api_v1_module.patch_effects(["add_tag_ids"], tag_keys=("add_tag_ids",)) == set()
+    assert api_v1_module.patch_effects(["add_tag_ids"]) == {"edit"}
 
 
 def test_owner_patch_still_sets_recording_flags(world):

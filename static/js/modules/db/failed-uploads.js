@@ -84,7 +84,30 @@ export const storeFailedUpload = async (uploadData) => {
             retryCount: uploadData.retryCount || 0,
             lastError: uploadData.error || '',
             fileData: uploadData.fileData || null, // ArrayBuffer of file
-            mimeType: uploadData.file?.type || uploadData.mimeType || 'audio/webm'
+            mimeType: uploadData.file?.type || uploadData.mimeType || 'audio/webm',
+            // What ties the record to its recording (#650): a recording made
+            // in this browser is sent with from_recorder, and once it is
+            // uploaded its crash-recovery copy (SpeakrRecordings, by start
+            // time) and its session on the server are removed, so that
+            // neither is offered or uploaded a second time.
+            fromRecorder: !!uploadData.fromRecorder,
+            recordingSessionStartTime: uploadData.recordingSessionStartTime || null,
+            // The source of a recording ('microphone', 'system', 'both'), as
+            // in its crash-recovery copy (#697).
+            recordingMode: uploadData.recordingMode || null,
+            serverSessionId: uploadData.serverSessionId || null,
+            folderId: uploadData.folderId || null,
+            duration: Number.isFinite(uploadData.duration) ? uploadData.duration : null,
+            // The account the recording was made under; a record of another
+            // account is not uploaded to the one signed in (utils/pending-uploads.js).
+            ownerId: uploadData.ownerId ? String(uploadData.ownerId) : null,
+            // 'offline': made on the offline recorder page (offline-recorder.html).
+            source: uploadData.source || null,
+            // 'storage_quota': refused because the storage is full (#744).
+            // Such a record is not retry-counted and never handed off to
+            // Downloads on its own; quota holds { used, quota, file } in bytes.
+            reason: uploadData.reason || null,
+            quota: toCloneable(uploadData.quota || null, null)
         };
 
         // Convert File to ArrayBuffer if needed. This MUST complete before the
@@ -145,33 +168,6 @@ export const getFailedUploads = async () => {
 };
 
 /**
- * Get a specific failed upload by ID
- */
-export const getFailedUpload = async (id) => {
-    try {
-        const db = await initDB();
-        const transaction = db.transaction([STORE_NAME], 'readonly');
-        const objectStore = transaction.objectStore(STORE_NAME);
-
-        return new Promise((resolve, reject) => {
-            const request = objectStore.get(id);
-
-            request.onsuccess = () => {
-                resolve(request.result);
-            };
-
-            request.onerror = () => {
-                console.error('[FailedUploadsDB] Failed to get upload:', request.error);
-                reject(request.error);
-            };
-        });
-    } catch (error) {
-        console.error('[FailedUploadsDB] Error getting failed upload:', error);
-        return null;
-    }
-};
-
-/**
  * Update retry count for a failed upload
  */
 export const updateRetryCount = async (id, retryCount, error = null) => {
@@ -202,6 +198,9 @@ export const updateRetryCount = async (id, retryCount, error = null) => {
                 if (error) {
                     upload.lastError = error;
                 }
+                // A failure of another kind: the record counts retries again
+                upload.reason = null;
+                upload.quota = null;
 
                 const putRequest = objectStore.put(upload);
 
@@ -223,6 +222,40 @@ export const updateRetryCount = async (id, retryCount, error = null) => {
         });
     } catch (error) {
         console.error('[FailedUploadsDB] Error updating retry count:', error);
+    }
+};
+
+/**
+ * Mark a failed upload as refused for a full storage (#744). The retry count
+ * is left as it is: such a refusal is not a failed attempt, and the record
+ * waits until there is room. Same single-transaction read-modify-write as
+ * updateRetryCount.
+ */
+export const markQuotaBlocked = async (id, quota, error = null) => {
+    try {
+        const db = await initDB();
+        const transaction = db.transaction([STORE_NAME], 'readwrite');
+        const objectStore = transaction.objectStore(STORE_NAME);
+        return new Promise((resolve, reject) => {
+            const getRequest = objectStore.get(id);
+            getRequest.onsuccess = () => {
+                const upload = getRequest.result;
+                if (!upload) {
+                    resolve();
+                    return;
+                }
+                upload.reason = 'storage_quota';
+                upload.quota = toCloneable(quota || null, null);
+                upload.lastRetry = Date.now();
+                if (error) upload.lastError = error;
+                const putRequest = objectStore.put(upload);
+                putRequest.onsuccess = () => resolve();
+                putRequest.onerror = () => reject(putRequest.error);
+            };
+            getRequest.onerror = () => reject(getRequest.error);
+        });
+    } catch (error) {
+        console.error('[FailedUploadsDB] Error marking an upload as refused for storage:', error);
     }
 };
 
@@ -254,33 +287,6 @@ export const deleteFailedUpload = async (id) => {
 };
 
 /**
- * Clear all failed uploads
- */
-export const clearAllFailedUploads = async () => {
-    try {
-        const db = await initDB();
-        const transaction = db.transaction([STORE_NAME], 'readwrite');
-        const objectStore = transaction.objectStore(STORE_NAME);
-
-        return new Promise((resolve, reject) => {
-            const request = objectStore.clear();
-
-            request.onsuccess = () => {
-                console.log('[FailedUploadsDB] Cleared all failed uploads');
-                resolve();
-            };
-
-            request.onerror = () => {
-                console.error('[FailedUploadsDB] Failed to clear uploads:', request.error);
-                reject(request.error);
-            };
-        });
-    } catch (error) {
-        console.error('[FailedUploadsDB] Error clearing failed uploads:', error);
-    }
-};
-
-/**
  * Last-resort safety net: trigger a browser-side download of the audio blob so
  * the user keeps a local copy even if neither the upload nor IndexedDB
  * persistence succeeded. Returns true if the download was triggered, false if
@@ -308,32 +314,5 @@ export const triggerLocalDownload = (file, suggestedName) => {
     } catch (error) {
         console.error('[FailedUploadsDB] Local download fallback failed:', error);
         return false;
-    }
-};
-
-/**
- * Get count of failed uploads
- */
-export const getFailedUploadCount = async () => {
-    try {
-        const db = await initDB();
-        const transaction = db.transaction([STORE_NAME], 'readonly');
-        const objectStore = transaction.objectStore(STORE_NAME);
-
-        return new Promise((resolve, reject) => {
-            const request = objectStore.count();
-
-            request.onsuccess = () => {
-                resolve(request.result);
-            };
-
-            request.onerror = () => {
-                console.error('[FailedUploadsDB] Failed to count uploads:', request.error);
-                reject(request.error);
-            };
-        });
-    } catch (error) {
-        console.error('[FailedUploadsDB] Error counting failed uploads:', error);
-        return 0;
     }
 };

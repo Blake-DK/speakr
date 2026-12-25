@@ -1,14 +1,15 @@
 """Per-user storage quotas (#413).
 
-A user's storage is the size of their own recordings whose audio is still
-kept, the same figure the admin pages show: recordings with their audio
-removed do not count, archived and deletion-exempt ones do, and a recording
-shared with someone counts for its owner only. `user.storage_quota_mb` is the
+Storage counts the owner's retained audio and attachments, including
+attachments on recordings whose audio was removed. Sharing a recording
+does not charge its recipients. `user.storage_quota_mb` is the
 limit in megabytes (MiB); NULL means no limit.
 
 Uploads are refused when they would go over the limit. A recording made in
 the app is checked when it starts, never when it ends, so a recording in
-progress is never lost to the quota. Code that stores counted bytes calls
+progress is never lost to the quota. Its upload proves the check with the
+recorder session opened at the start, which the upload uses up (#744); an
+upload without one gets the normal check. Code that stores counted bytes calls
 reserve_room in the transaction that inserts them, so two overlapping
 uploads cannot both fit into the same free space (#509).
 """
@@ -52,10 +53,24 @@ class StorageQuotaExceeded(Exception):
         return jsonify(self.to_dict()), 507
 
 
+def storage_total():
+    """SQL aggregate over recordings, shared by quota checks and storage reports.
+
+    Sum attachments per recording before adding the audio so that multiple
+    files never multiply its size. The lookup uses the recording_id index.
+    """
+    from src.models import Recording, RecordingAttachment
+    files = (db.select(db.func.sum(RecordingAttachment.file_size))
+             .where(RecordingAttachment.recording_id == Recording.id)
+             .correlate(Recording).scalar_subquery())
+    audio = db.case((Recording.audio_deleted_at.is_(None), db.func.coalesce(Recording.file_size, 0)), else_=0)
+    # PostgreSQL returns NUMERIC for sum(bigint). Keep bytes integral in JSON.
+    return db.func.coalesce(db.cast(db.func.sum(audio + db.func.coalesce(files, 0)), db.BigInteger), 0)
+
+
 def storage_used(user_id):
     from src.models import Recording
-    return int(db.session.query(db.func.coalesce(db.func.sum(Recording.file_size), 0))
-               .filter(Recording.user_id == user_id, Recording.audio_deleted_at.is_(None)).scalar() or 0)
+    return db.session.query(storage_total()).filter(Recording.user_id == user_id).scalar()
 
 
 def quota_bytes(user):
@@ -65,6 +80,7 @@ def quota_bytes(user):
 
 def usage(user):
     """Used bytes, quota and percentage, for the account page and the API."""
+    from src.services.budget import meter_level
     used = storage_used(user.id)
     quota = quota_bytes(user)
     return {
@@ -73,7 +89,47 @@ def usage(user):
         'quota_mb': getattr(user, 'storage_quota_mb', None),
         'available_bytes': max(quota - used, 0) if quota else None,
         'percentage': round(used / quota * 100, 1) if quota else None,
+        # The colour of the meter, with the levels of the budgets
+        'level': meter_level(used, quota),
     }
+
+
+def recorder_session_reserves(user, session_id, use=False):
+    """Whether `session_id` names a recorder session of `user` still open for
+    chunks (#744). It was opened only below the quota (POST /upload/session),
+    so the recording it belongs to is accepted whatever its size, once.
+
+    With use=True the session is used up in the same step, by a conditional
+    UPDATE: of two uploads naming one session only one is exempt. A used
+    session is ended like an aborted one: its chunks are removed, since the
+    recording reaches the server as one file. Commits.
+    """
+    if not isinstance(session_id, str) or not session_id or len(session_id) > 36:
+        return False
+    from datetime import datetime
+    from src.models import RecordingSession
+    query = RecordingSession.query.filter(
+        RecordingSession.id == session_id,
+        RecordingSession.user_id == user.id,
+        RecordingSession.kind == 'recorder',
+        RecordingSession.status == 'recording',
+    )
+    if not use:
+        return db.session.query(query.exists()).scalar()
+    used = query.update({
+        RecordingSession.status: 'aborted',
+        RecordingSession.last_seen_at: datetime.utcnow(),
+        RecordingSession.finalize_metadata: None,
+    }, synchronize_session=False)
+    db.session.commit()
+    if used != 1:
+        return False
+    try:
+        from src.api.recording_sessions import _remove_session_dir
+        _remove_session_dir(session_id)
+    except Exception as e:
+        logger.warning(f"Could not remove the chunks of used recorder session {session_id}: {e}")
+    return True
 
 
 def check_room(user, file_bytes=0):

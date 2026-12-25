@@ -315,22 +315,30 @@ def _sanitize_identified_map(identified_map, speaker_labels, candidate_names=Non
             sanitized[speaker_label] = ""
             continue
 
-        sanitized[speaker_label] = name
+        # A model may answer with a sentence; the columns hold 100 (#636).
+        from src.utils.speaker_labels import clip_speaker_name
+        sanitized[speaker_label] = clip_speaker_name(name)
 
     return sanitized
 
 
-def apply_contextual_auto_labels(recording, user):
-    """Opt-in contextual speaker labelling for recordings without embeddings.
+def apply_contextual_auto_labels(recording, user, identified_speakers=()):
+    """Opt-in contextual speaker labelling for speakers without a voice match.
 
-    Called from the transcription pipeline only when the recording has no voice
-    embeddings (so the embedding matcher cannot run) and the user has enabled
-    auto speaker labelling. Asks the LLM to map the diarized speaker labels to
+    Called from the transcription pipeline when the user has enabled auto
+    speaker labelling and the recording has no voice embeddings (so the
+    embedding matcher cannot run), or has vectors computed on this server and
+    speakers the voice match left unnamed. Asks the LLM to map the diarized speaker labels to
     the user's saved speaker profiles, constrained to those exact names, applies
     the accepted matches to the transcription, and creates representative
     snippets for the matched speakers. Returns the applied {SPEAKER_XX: name}
     map (empty dict when nothing was applied). Never raises: any failure is
     logged and swallowed so it cannot fail the transcription.
+
+    identified_speakers holds the names voices of this recording already
+    have: from the transcription service, or from the voice match. Such a
+    speaker keeps the name, and the name is not offered for the anonymous
+    speakers.
     """
     if not user.auto_speaker_labelling or not recording.transcription:
         return {}
@@ -362,6 +370,22 @@ def apply_contextual_auto_labels(recording, user):
     if not isinstance(transcription_data, list):
         return {}
 
+    if identified_speakers and all(s.get('speaker') in identified_speakers for s in transcription_data):
+        return {}
+
+    # A name the service gave to one voice is not offered for another voice,
+    # so two speakers of a recording cannot end with the same name.
+    given = {str(name).strip().casefold() for name in identified_speakers or ()}
+    candidates = [name for name in candidates if name.strip().casefold() not in given]
+    if not candidates:
+        current_app.logger.info(
+            "[Auto-Identify] Every saved speaker profile of user %s is already named in recording %s; "
+            "skipping contextual labelling", user.id, recording.id,
+        )
+        return {}
+
+    # Tells this recording from a later upload that received its id.
+    loaded_created_at = getattr(recording, "created_at", None)
     try:
         speaker_map = identify_speakers_from_transcript(
             transcription_data, user.id, candidate_names=candidates
@@ -372,7 +396,15 @@ def apply_contextual_auto_labels(recording, user):
                     f"[Auto-Identify] Contextual identification failed for recording {recording.id}", error)
         return {}
 
-    speaker_map = {label: name for label, name in speaker_map.items() if name}
+    from src.tasks.processing import _recording_deleted
+    if _recording_deleted(recording.id, loaded_created_at):
+        # Deleted, or its id given to a new upload, during the LLM call.
+        current_app.logger.info(
+            "[Auto-Identify] Recording %s was deleted during speaker identification", recording.id
+        )
+        return {}
+
+    speaker_map = {label: name for label, name in speaker_map.items() if name and label not in identified_speakers}
     if not speaker_map:
         current_app.logger.info(
             "[Auto-Identify] No saved speaker matched recording %s contextually", recording.id

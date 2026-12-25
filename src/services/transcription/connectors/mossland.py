@@ -14,11 +14,13 @@ import httpx
 from ..base import (
     BaseTranscriptionConnector, ConnectorSpecifications, TranscriptionCapability,
     TranscriptionRequest, TranscriptionResponse, TranscriptionSegment,
+    PROBE_TIMEOUT_SECONDS, ProbeResult, probe_failure, probe_result_from_response,
+    upload_timeout,
 )
 from ..exceptions import ConfigurationError, ProviderError, TranscriptionError
 from src.utils.error_body import summarize_error_body
 
-from src.utils.error_text import describe_body, log_failure
+from src.utils.error_text import log_failure
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BASE_URL = "https://api.mosi.cn"
@@ -53,6 +55,9 @@ class MosslandTranscriptionConnector(BaseTranscriptionConnector):
         TranscriptionCapability.HOTWORDS,
     }
     PROVIDER_NAME = "mossland"
+    DISPLAY_NAME = "Mossland"
+    DESCRIPTION = "MOSI (Mossland) speech transcription, with diarization and streaming task recovery."
+    MODEL_FILTERS = ('moss-transcribe',)
 
     # Any declared hard limit makes Speakr chunk before it checks this flag.
     # Leave limits unset so one MOSI task retains speaker identity end to end.
@@ -81,8 +86,9 @@ class MosslandTranscriptionConnector(BaseTranscriptionConnector):
             )
 
     def _client(self) -> httpx.Client:
-        timeout = httpx.Timeout(
-            connect=120.0, read=self.stream_read_timeout, write=300.0, pool=120.0
+        # The whole recording goes out in one request body (#795).
+        timeout = upload_timeout(
+            connect=120.0, read=self.stream_read_timeout, pool=120.0
         )
         return httpx.Client(
             base_url=self.base_url, timeout=timeout,
@@ -213,6 +219,14 @@ class MosslandTranscriptionConnector(BaseTranscriptionConnector):
                         logger.debug("Ignoring malformed Mossland SSE event")
                         continue
                     kind = event.get("type")
+                    if isinstance(kind, str) and (kind == "error" or kind.endswith((".error", ".failed"))):
+                        detail = event.get("error") or event.get("message") or kind
+                        if isinstance(detail, dict):
+                            detail = detail.get("error_msg") or detail.get("message") or str(detail)
+                        raise ProviderError(
+                            f"Mossland streaming failed: {summarize_error_body(str(detail), 300)}",
+                            provider=self.PROVIDER_NAME,
+                        )
                     if kind == "task.created":
                         task_id = event.get("task_id") or event.get("id") or task_id
                     elif kind == "transcript.segment.done":
@@ -341,6 +355,18 @@ class MosslandTranscriptionConnector(BaseTranscriptionConnector):
     def health_check(self) -> bool:
         return bool(self.api_key)
 
+    def probe(self) -> ProbeResult:
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        try:
+            response = httpx.get(
+                f"{self.base_url}/v1/models",
+                headers=headers,
+                timeout=PROBE_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as error:
+            return probe_failure(error)
+        return probe_result_from_response(response)
+
     def list_models(self) -> list[dict[str, str]]:
         """Discover models on demand; use documented models while offline."""
         try:
@@ -367,10 +393,16 @@ class MosslandTranscriptionConnector(BaseTranscriptionConnector):
         return {
             "type": "object", "required": ["api_key"],
             "properties": {
-                "api_key": {"type": "string", "description": "MOSI/Mossland API key"},
+                "api_key": {"type": "string", "writeOnly": True, "description": "MOSI/Mossland API key"},
                 "base_url": {"type": "string", "default": _DEFAULT_BASE_URL,
                              "description": "MOSI/Mossland API base URL"},
                 "model": {"type": "string", "default": _DEFAULT_MODEL,
                           "description": "Model returned by MOSI GET /v1/models"},
+                "poll_interval": {"type": "number", "default": 5.0,
+                                  "description": "Seconds between status polls"},
+                "poll_timeout": {"type": "number", "default": 7200.0,
+                                 "description": "Polling timeout in seconds"},
+                "stream_read_timeout": {"type": "number", "default": 180.0,
+                                        "description": "Stream read timeout in seconds"},
             },
         }

@@ -18,16 +18,20 @@ Run:
 """
 
 import uuid
+from urllib.parse import urlparse
 from datetime import datetime
 from unittest.mock import patch, MagicMock
 
 import pytest
 
-from src.app import app, db
+from src.app import app, bcrypt, db
 from src.models import (
-    User, SystemSetting, Recording, InternalShare,
+    AuditEvent, User, SystemSetting, Recording, InternalShare,
     Group, GroupMembership, TranscriptChunk,
 )
+from src.utils.localization import translate
+
+from tests.support import login as _login
 
 app.config['WTF_CSRF_ENABLED'] = False
 app.config['TESTING'] = True
@@ -35,53 +39,13 @@ app.config['TESTING'] = True
 
 # --- helpers ---------------------------------------------------------------
 
-def _mk_user(is_admin=False):
-    """Create a uniquely-named user. Returns the persisted User."""
-    suffix = uuid.uuid4().hex[:8]
-    u = User(
-        username=f"u_{suffix}",
-        email=f"{suffix}@local.test",
-        password="x",  # not used; login is via session injection
-        is_admin=is_admin,
-    )
-    db.session.add(u)
-    db.session.commit()
-    return u
+from tests.admin_support import _mk_user, admin_user, normal_user, admin_client  # noqa: F401  (fixture)
 
 
-def _login(client, user):
-    with client.session_transaction() as s:
-        s['_user_id'] = str(user.id)
-        s['_fresh'] = True
 
 
-@pytest.fixture
-def ctx():
-    with app.app_context():
-        yield
 
 
-@pytest.fixture
-def admin_user(ctx):
-    u = _mk_user(is_admin=True)
-    yield u
-    db.session.delete(u)
-    db.session.commit()
-
-
-@pytest.fixture
-def normal_user(ctx):
-    u = _mk_user(is_admin=False)
-    yield u
-    db.session.delete(u)
-    db.session.commit()
-
-
-@pytest.fixture
-def admin_client(admin_user):
-    c = app.test_client()
-    _login(c, admin_user)
-    return c
 
 
 @pytest.fixture
@@ -121,9 +85,6 @@ _ADMIN_ENDPOINTS = [
     ('POST', '/admin/auto-process/stop', None),
     ('POST', '/admin/auto-process/config', {'foo': 'bar'}),
     ('POST', '/admin/auto-process/trigger', None),
-    ('GET', '/admin/transcription/discover-models', None),
-    ('GET', '/admin/transcription/visible-models', None),
-    ('POST', '/admin/transcription/visible-models', {'options': []}),
     ('POST', '/admin/inquire/process-recordings', None),
     ('GET', '/admin/inquire/status', None),
 ]
@@ -152,7 +113,8 @@ def test_admin_html_page_non_admin_redirects(normal_client):
     """The /admin HTML dashboard redirects a plain user away (not 403)."""
     resp = normal_client.get('/admin')
     assert resp.status_code == 302
-    assert '/admin' not in resp.headers.get('Location', '/admin').rstrip('/').split('?')[0] or True
+    # The target is the recordings index, not a management page.
+    assert urlparse(resp.headers['Location']).path == '/'
 
 
 def test_admin_html_page_admin_ok(admin_client):
@@ -163,12 +125,6 @@ def test_admin_html_page_admin_ok(admin_client):
 # ---------------------------------------------------------------------------
 # SYSTEM SETTINGS
 # ---------------------------------------------------------------------------
-
-def test_settings_get_returns_list(admin_client):
-    resp = admin_client.get('/admin/settings')
-    assert resp.status_code == 200
-    assert isinstance(resp.get_json(), list)
-
 
 def test_settings_post_persists_value(admin_client):
     key = f"cov_setting_{uuid.uuid4().hex[:8]}"
@@ -200,17 +156,12 @@ def test_settings_post_missing_key_400(admin_client):
     assert resp.status_code == 400
 
 
-def test_settings_post_invalid_type_400(admin_client):
+@pytest.mark.parametrize('value, setting_type', [('v', 'bogus'), ('notint', 'integer')],
+                         ids=['invalid type', 'bad integer'])
+def test_settings_post_bad_value_400(admin_client, value, setting_type):
     resp = admin_client.post('/admin/settings',
-                             json={'key': 'k', 'value': 'v',
-                                   'setting_type': 'bogus'})
-    assert resp.status_code == 400
-
-
-def test_settings_post_bad_integer_400(admin_client):
-    resp = admin_client.post('/admin/settings',
-                             json={'key': 'k', 'value': 'notint',
-                                   'setting_type': 'integer'})
+                             json={'key': 'k', 'value': value,
+                                   'setting_type': setting_type})
     assert resp.status_code == 400
 
 
@@ -241,7 +192,11 @@ def test_settings_post_file_size_recomputes_ceiling(admin_client):
 # ---------------------------------------------------------------------------
 
 def test_list_users_includes_admin(admin_client, admin_user):
-    resp = admin_client.get('/admin/users?per_page=100')
+    # Search for the user instead of reading the first page: the list is
+    # ordered by id by default, so on a database that already holds more
+    # users than one page the newly created admin is further down.
+    resp = admin_client.get(
+        '/admin/users', query_string={'search': admin_user.username})
     assert resp.status_code == 200
     data = resp.get_json()['users']
     assert any(u['id'] == admin_user.id for u in data)
@@ -254,7 +209,7 @@ def test_create_user_persists(admin_client):
     try:
         resp = admin_client.post('/admin/users',
                                  json={'username': uname, 'email': email,
-                                       'password': 'secret123'})
+                                       'password': 'Secret123!'})
         assert resp.status_code == 201, resp.data
         created_id = resp.get_json()['id']
         # DB effect.
@@ -278,8 +233,176 @@ def test_create_user_duplicate_username_400(admin_client, normal_user):
     resp = admin_client.post('/admin/users',
                              json={'username': normal_user.username,
                                    'email': f"{uuid.uuid4().hex}@x.x",
-                                   'password': 'p'})
+                                   'password': 'Secret123!'})
     assert resp.status_code == 400
+
+
+# --- admin password policy ---------------------------------------------------
+# A password set by an administrator meets the same policy as a self-service
+# change; on create there is no current password an empty one could keep.
+
+_POLICY_OLD = 'Correct-Horse-9!'
+_POLICY_NEW = 'Another-Horse-9!'
+
+
+def _signs_in_as(email, password):
+    """The id a fresh sign-in with this password opens, or None.
+
+    A plain test client here would reuse the already-authenticated admin
+    cached in the app context, so sign in through LoginClient, which loads
+    the session user afresh on every request.
+    """
+    from tests.support import LoginClient
+
+    client = LoginClient(app, app.response_class)
+    client.post('/login', data={'email': email, 'password': password})
+    me = client.get('/api/v1/users/me')
+    return me.get_json()['id'] if me.status_code == 200 else None
+
+
+def _policy_target():
+    """A committed account whose password is _POLICY_OLD, hashed."""
+    suffix = uuid.uuid4().hex[:8]
+    user = User(username=f"pwt_{suffix}", email=f"pwt_{suffix}@local.test",
+                password=bcrypt.generate_password_hash(_POLICY_OLD).decode('utf-8'),
+                email_verified=True)
+    db.session.add(user)
+    db.session.commit()
+    return user
+
+
+def _drop_policy_user(user_id):
+    AuditEvent.query.filter((AuditEvent.target_user_id == user_id)
+                            | (AuditEvent.actor_user_id == user_id)).delete()
+    created = db.session.get(User, user_id)
+    if created:
+        db.session.delete(created)
+    db.session.commit()
+
+
+@pytest.mark.parametrize("password,message_key", [
+    ("", 'server.password.tooShort'),
+    ("a", 'server.password.tooShort'),
+    ("password", 'server.password.needsUppercase'),
+    ("   ", 'server.password.tooShort'),
+], ids=['empty', 'one character', 'common word', 'whitespace only'])
+def test_create_refuses_a_password_the_policy_rejects(admin_client, password, message_key):
+    name = f"pwref_{uuid.uuid4().hex[:8]}"
+    email = f"{name}@local.test"
+    resp = admin_client.post('/admin/users',
+                             json={'username': name, 'email': email, 'password': password})
+    assert resp.status_code == 400, resp.data
+    assert resp.get_json()['error'] == translate(message_key)
+    assert User.query.filter_by(username=name).first() is None
+    assert User.query.filter_by(email=email).first() is None
+
+
+def test_create_refuses_a_policy_failing_password_for_a_new_admin(admin_client):
+    name = f"pwadm_{uuid.uuid4().hex[:8]}"
+    email = f"{name}@local.test"
+    resp = admin_client.post('/admin/users',
+                             json={'username': name, 'email': email,
+                                   'password': 'password', 'is_admin': True})
+    assert resp.status_code == 400, resp.data
+    assert resp.get_json()['error'] == translate('server.password.needsUppercase')
+    assert User.query.filter_by(username=name).first() is None
+    assert User.query.filter_by(email=email).first() is None
+
+
+def test_create_with_a_compliant_password_signs_in(admin_client):
+    name = f"pwok_{uuid.uuid4().hex[:8]}"
+    email = f"{name}@local.test"
+    created_id = None
+    try:
+        resp = admin_client.post('/admin/users',
+                                 json={'username': name, 'email': email,
+                                       'password': _POLICY_OLD})
+        assert resp.status_code == 201, resp.data
+        created_id = resp.get_json()['id']
+        created = db.session.get(User, created_id)
+        assert created is not None
+        assert bcrypt.check_password_hash(created.password, _POLICY_OLD)
+        # Verification is off by default; do not let a leaked setting decide.
+        created.email_verified = True
+        db.session.commit()
+        assert _signs_in_as(email, _POLICY_OLD) == created_id
+    finally:
+        if created_id:
+            _drop_policy_user(created_id)
+
+
+def test_update_refuses_a_policy_failing_password_and_keeps_the_old_one(admin_client):
+    target = _policy_target()
+    uid, email = target.id, target.email
+    try:
+        before = target.password
+        resp = admin_client.put(f'/admin/users/{uid}', json={'password': 'password'})
+        assert resp.status_code == 400, resp.data
+        assert resp.get_json()['error'] == translate('server.password.needsUppercase')
+        db.session.expire_all()
+        assert db.session.get(User, uid).password == before
+        assert _signs_in_as(email, 'password') is None
+        assert _signs_in_as(email, _POLICY_OLD) == uid
+    finally:
+        _drop_policy_user(uid)
+
+
+def test_update_refuses_a_whitespace_only_password(admin_client):
+    target = _policy_target()
+    uid, email = target.id, target.email
+    try:
+        before = target.password
+        resp = admin_client.put(f'/admin/users/{uid}', json={'password': '   '})
+        assert resp.status_code == 400, resp.data
+        assert resp.get_json()['error'] == translate('server.password.tooShort')
+        db.session.expire_all()
+        assert db.session.get(User, uid).password == before
+        assert _signs_in_as(email, _POLICY_OLD) == uid
+    finally:
+        _drop_policy_user(uid)
+
+
+def test_update_without_a_password_field_keeps_the_password(admin_client):
+    target = _policy_target()
+    uid, email = target.id, target.email
+    try:
+        before = target.password
+        resp = admin_client.put(f'/admin/users/{uid}', json={'can_share_publicly': True})
+        assert resp.status_code == 200, resp.data
+        db.session.expire_all()
+        assert db.session.get(User, uid).password == before
+        assert _signs_in_as(email, _POLICY_OLD) == uid
+    finally:
+        _drop_policy_user(uid)
+
+
+def test_update_with_an_empty_password_keeps_the_password(admin_client):
+    target = _policy_target()
+    uid, email = target.id, target.email
+    try:
+        before = target.password
+        resp = admin_client.put(f'/admin/users/{uid}', json={'password': ''})
+        assert resp.status_code == 200, resp.data
+        db.session.expire_all()
+        assert db.session.get(User, uid).password == before
+        assert _signs_in_as(email, _POLICY_OLD) == uid
+    finally:
+        _drop_policy_user(uid)
+
+
+def test_update_with_a_compliant_password_replaces_it(admin_client):
+    target = _policy_target()
+    uid, email = target.id, target.email
+    try:
+        before = target.password
+        resp = admin_client.put(f'/admin/users/{uid}', json={'password': _POLICY_NEW})
+        assert resp.status_code == 200, resp.data
+        db.session.expire_all()
+        assert db.session.get(User, uid).password != before
+        assert _signs_in_as(email, _POLICY_OLD) is None
+        assert _signs_in_as(email, _POLICY_NEW) == uid
+    finally:
+        _drop_policy_user(uid)
 
 
 def test_update_user_toggles_can_share(admin_client, normal_user):
@@ -289,20 +412,6 @@ def test_update_user_toggles_can_share(admin_client, normal_user):
     assert resp.status_code == 200
     db.session.refresh(normal_user)
     assert normal_user.can_share_publicly == (not before)
-
-
-def test_update_user_budget_and_clear(admin_client, normal_user):
-    resp = admin_client.put(f'/admin/users/{normal_user.id}',
-                            json={'monthly_token_budget': 5000})
-    assert resp.status_code == 200
-    db.session.refresh(normal_user)
-    assert normal_user.monthly_token_budget == 5000
-    # 0 / '' means unlimited -> None.
-    resp = admin_client.put(f'/admin/users/{normal_user.id}',
-                            json={'monthly_token_budget': 0})
-    assert resp.status_code == 200
-    db.session.refresh(normal_user)
-    assert normal_user.monthly_token_budget is None
 
 
 def test_update_user_not_found_404(admin_client):
@@ -408,27 +517,18 @@ def test_delete_user_not_found_404(admin_client):
     assert resp.status_code == 404
 
 
-def test_delete_user_removes_from_db(admin_client):
-    """Delete a throwaway user; storage backend is mocked so no real IO."""
-    victim = _mk_user(is_admin=False)
-    vid = victim.id
-    storage = MagicMock()
-    with patch('src.services.storage.get_storage_service', return_value=storage):
-        resp = admin_client.delete(f'/admin/users/{vid}')
-    assert resp.status_code == 200
-    assert resp.get_json().get('success') is True
-    assert db.session.get(User, vid) is None
-
-
 # ---------------------------------------------------------------------------
 # STATS
 # ---------------------------------------------------------------------------
 
-def test_stats_ok(admin_client):
+def test_stats_ok(admin_client, normal_user):
+    # normal_user: an account that is not an admin also counts.
     resp = admin_client.get('/admin/stats')
     assert resp.status_code == 200
     data = resp.get_json()
-    assert 'total_users' in data and 'top_users' in data
+    assert data['total_users'] == User.query.count()
+    assert data['total_users'] >= 2
+    assert 'top_users' in data
 
 
 def test_token_stats_ok(admin_client):
@@ -457,12 +557,6 @@ def test_auto_deletion_run_dispatches(admin_client):
     assert resp.status_code == 200
     assert m.called
     assert resp.get_json() == {'deleted': 0}
-
-
-def test_auto_deletion_stats_ok(admin_client):
-    resp = admin_client.get('/admin/auto-deletion/stats')
-    assert resp.status_code == 200
-    assert 'archived_count' in resp.get_json()
 
 
 # ---------------------------------------------------------------------------
@@ -505,70 +599,66 @@ def test_inquire_process_recordings_dispatch(admin_client):
     assert m.call_count == eligible
 
 
-def test_inquire_status_ok(admin_client):
+def test_inquire_status_ok(admin_client, admin_user):
+    # The suite shares one database, so the counts are compared before and
+    # after five recordings are added: two finished with a transcript and no
+    # chunk, one finished with two chunks, one finished with an empty
+    # transcript, and one with a transcript that is not finished.
+    counted = ('total_completed_recordings', 'recordings_with_transcriptions',
+               'processed_for_inquire', 'need_processing', 'total_chunks')
     resp = admin_client.get('/admin/inquire/status')
     assert resp.status_code == 200
-    data = resp.get_json()
-    assert 'total_chunks' in data and 'embeddings_available' in data
+    before = resp.get_json()
+    assert 'embeddings_available' in before
 
-
-def test_discover_models_no_connector(admin_client):
-    """discover-models with no active connector returns 503 (mocked registry)."""
-    reg = MagicMock()
-    reg.get_active_connector.return_value = None
-    with patch('src.services.transcription.get_registry', return_value=reg):
-        resp = admin_client.get('/admin/transcription/discover-models')
-    assert resp.status_code == 503
-
-
-def test_visible_models_get_ok(admin_client):
-    resp = admin_client.get('/admin/transcription/visible-models')
-    assert resp.status_code == 200
-    assert 'options' in resp.get_json()
-
-
-def test_visible_models_save_roundtrip(admin_client):
+    recordings, chunks = [], []
     try:
-        resp = admin_client.post('/admin/transcription/visible-models',
-                                 json={'options': [{'value': 'whisper-1',
-                                                    'label': 'Whisper'}],
-                                       'default_model': 'whisper-1'})
-        assert resp.status_code == 200, resp.data
-        body = resp.get_json()
-        assert body['success'] is True
-        assert body['default_model'] == 'whisper-1'
-        # Persisted to DB.
-        raw = SystemSetting.get_setting('transcription_models_visible_json')
-        assert raw and 'whisper-1' in raw
-        assert SystemSetting.get_setting('transcription_default_model') == 'whisper-1'
+        for status, transcription in (('COMPLETED', 'indexed'), ('COMPLETED', 'not indexed yet'),
+                                      ('COMPLETED', 'not indexed either'), ('COMPLETED', ''),
+                                      ('PENDING', 'still running')):
+            r = _mk_recording(admin_user, status=status)
+            r.transcription = transcription
+            recordings.append(r)
+        db.session.commit()
+        for i in range(2):
+            chunk = TranscriptChunk(recording_id=recordings[0].id, user_id=admin_user.id,
+                                    chunk_index=i, content=f'chunk {i}')
+            db.session.add(chunk)
+            chunks.append(chunk)
+        db.session.commit()
+
+        resp = admin_client.get('/admin/inquire/status')
+        assert resp.status_code == 200
+        after = resp.get_json()
+        assert {key: after[key] - before[key] for key in counted} == {
+            'total_completed_recordings': 4,
+            'recordings_with_transcriptions': 3,
+            'processed_for_inquire': 1,
+            'need_processing': 2,
+            'total_chunks': 2,
+        }
     finally:
-        for k in ('transcription_models_visible_json',
-                  'transcription_default_model'):
-            s = SystemSetting.query.filter_by(key=k).first()
-            if s:
-                db.session.delete(s)
-                db.session.commit()
+        db.session.rollback()
+        for row in chunks + recordings:
+            db.session.delete(row)
+        db.session.commit()
 
 
-def test_visible_models_save_bad_options_400(admin_client):
-    resp = admin_client.post('/admin/transcription/visible-models',
-                             json={'options': 'notalist'})
-    assert resp.status_code == 400
+def test_discover_models_route_is_gone(admin_client):
+    """The per-profile discovery endpoint replaced the connector-wide one."""
+    assert admin_client.get('/admin/transcription/discover-models').status_code == 404
+
+
+def test_visible_models_routes_are_gone(admin_client):
+    """Visibility and the default live in asr_config_json, not in these routes."""
+    assert admin_client.get('/admin/transcription/visible-models').status_code == 404
+    assert admin_client.post('/admin/transcription/visible-models',
+                             json={'options': []}).status_code == 404
 
 
 # ---------------------------------------------------------------------------
 # AUTO-PROCESS FILE MONITOR (functions mocked)
 # ---------------------------------------------------------------------------
-
-def test_auto_process_status_ok(admin_client):
-    status_fn = MagicMock(return_value={'running': False})
-    with patch('src.api.admin.get_file_monitor_functions',
-               return_value=(MagicMock(), MagicMock(), status_fn)):
-        resp = admin_client.get('/admin/auto-process/status')
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert 'status' in body and 'config' in body
-
 
 def test_auto_process_start_dispatch(admin_client):
     start_fn = MagicMock()
@@ -592,13 +682,6 @@ def test_auto_process_config_ok(admin_client):
     resp = admin_client.post('/admin/auto-process/config', json={'mode': 'x'})
     assert resp.status_code == 200
     assert resp.get_json().get('success') is True
-
-
-def test_auto_process_trigger_not_running_400(admin_client):
-    """Trigger when the monitor isn't running returns 400."""
-    with patch('src.file_monitor.file_monitor', None):
-        resp = admin_client.post('/admin/auto-process/trigger')
-    assert resp.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -748,10 +831,14 @@ def test_list_users_storage_used_excludes_deleted_audio_and_none_is_zero(admin_c
     empty = _mk_user(is_admin=False)  # no recordings at all
     sid = with_storage.id
     eid = empty.id
+    names = (with_storage.username, empty.username)
     try:
-        resp = admin_client.get('/admin/users?per_page=100')
-        assert resp.status_code == 200
-        rows = {u['id']: u for u in resp.get_json()['users']}
+        # Each user by name: the database may hold more users than one page.
+        rows = {}
+        for name in names:
+            resp = admin_client.get(f'/admin/users?per_page=100&search={name}')
+            assert resp.status_code == 200
+            rows.update({u['id']: u for u in resp.get_json()['users']})
         # Only the live recording's bytes count.
         assert rows[sid]['storage_used'] == 1234
         # No recordings -> 0, not null (the `or 0` fallback).

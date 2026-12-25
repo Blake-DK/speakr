@@ -1,11 +1,15 @@
 {# studio add-on: the About tab's licence line. src/studio/rebrand.py writes the include in place of
-   upstream's "Project links" (GitHub, Docker Hub, documentation) when the image is built. The one place
+   upstream's "Project links" (GitHub, Docker Hub, documentation) when the image is built, and keeps
+   its link to the notices of the third-party components. The one place
    where the name Speakr and a link to the code remain: what the AGPL asks of a changed version that
    people use over a network (section 13), and the legal notice of section 5. #}
 <div class="bg-[var(--bg-secondary)] border border-[var(--border-primary)] rounded-lg p-5 text-sm text-[var(--text-secondary)]" data-studio-licence>
     {{ studio_message('studio.brand.licence', name=studio_app_name) }}
     <a href="{{ studio_source_link }}" target="_blank" rel="noopener noreferrer" class="text-[var(--text-accent)] hover:underline" data-studio-source-link>{{ studio_t('studio.brand.sourceOfThisVersion') }}</a>.
 </div>
+<p class="text-sm">
+    <a href="{{ url_for('third_party_notices') }}" target="_blank" rel="noopener noreferrer" class="text-[var(--text-muted)] hover:text-[var(--text-secondary)] transition-colors" data-i18n="aboutPage.thirdPartyNotices">Third-party notices</a>
+</p>
 {%- if studio_admins_as_owners %}
 <p class="text-sm text-[var(--text-secondary)]" data-studio-admins-note>{{ studio_t('studio.brand.admins') }}</p>
 {%- endif %}

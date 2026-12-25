@@ -273,6 +273,7 @@ class I18n {
             { code: 'zh', name: 'Chinese', nativeName: '中文' },
             { code: 'ru', name: 'Russian', nativeName: 'Русский' },
             { code: 'pt-BR', name: 'Portuguese (Brazil)', nativeName: 'Português (Brasil)' },
+            { code: 'lv', name: 'Latvian', nativeName: 'Latviešu' },
         ];
     }
 
@@ -508,6 +509,8 @@ class I18n {
         if (date instanceof Date) {
             d = date;
         } else {
+            // The same rule as server-instant.js, kept here so that a page
+            // with i18n.js alone still reads server times as UTC.
             let s = date;
             if (typeof s === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
                 s = s.replace(' ', 'T') + 'Z';

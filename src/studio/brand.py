@@ -2,11 +2,11 @@
 the paths the app answers at.
 
 The name a person reads is ScriptBot, not Speakr. Upstream's files keep their
-text in this repository; src/studio/rebrand.py rewrites them when the image is
-built (Dockerfile.studio), with the name from ``STUDIO_APP_NAME``. The image
-carries the same value in its environment, so the studio's own pages and the
-rewritten upstream pages agree. It is a build setting: a new name needs a new
-image.
+text in this repository; src/studio/rebrand.py rewrites a copy of them, with the
+name from ``STUDIO_APP_NAME``, and the image is built from that copy
+(.github/workflows/studio-publish.yml). The image carries the same value in its
+environment, so the studio's own pages and the rewritten upstream pages agree. It
+is a build setting: a new name needs a new image.
 
 ``STUDIO_RELEASE`` is the image's release without the "v" (for example
 0.11.0-studio.16), set by .github/workflows/studio-publish.yml; outside an image
@@ -17,6 +17,10 @@ import os
 import re
 
 DEFAULT_APP_NAME = 'ScriptBot'
+
+NAME_SETTING = 'STUDIO_APP_NAME'
+RELEASE_SETTING = 'STUDIO_RELEASE'
+SOURCE_SETTING = 'STUDIO_SOURCE_URL'
 
 # Where the people who use this site can get its source code, as the AGPL asks
 # of a modified version that is offered over a network. STUDIO_SOURCE_URL
@@ -29,10 +33,10 @@ DEFAULT_SOURCE_URL = 'https://github.com/Blake-DK/speakr'
 # browser (src/studio/rebrand.py). tests/studio/test_one_address.py fails when a
 # route is missing: add it here, in STUDIO.md and in the reverse proxy.
 ROOT_PATHS = (
-    'account', 'admin', 'api', 'ask', 'audio', 'auth/sso', 'change_password', 'chat', 'docs', 'forgot-password',
-    'group-management', 'inquire', 'label', 'login', 'logout', 'recording', 'recordings', 'register',
+    'account', 'admin', 'api', 'ask', 'audio', 'auth/sso', 'calendar', 'change_password', 'chat', 'docs',
+    'forgot-password', 'group-management', 'inquire', 'label', 'login', 'logout', 'recording', 'recordings', 'register',
     'resend-verification', 'reset-password', 'robots.txt', 'save', 'share', 'share-target', 'speakers', 'static',
-    'status', 'studio', 'sw.js', 'upload', 'verify-email',
+    'status', 'studio', 'sw.js', 'third-party-notices', 'upload', 'verify-email',
 )
 
 # Letters, digits, spaces and . ' - only: the name is written into HTML, JSON and
@@ -43,7 +47,7 @@ _RELEASE_RE = re.compile(r'^\d+\.\d+\.\d+-studio\.\d+$')
 
 def app_name():
     """The name a person reads; ``DEFAULT_APP_NAME`` when the setting is empty or not a plain name."""
-    name = os.environ.get('STUDIO_APP_NAME', '').strip()
+    name = os.environ.get(NAME_SETTING, '').strip()
     return name if _NAME_RE.match(name) else DEFAULT_APP_NAME
 
 
@@ -58,11 +62,11 @@ def valid_name(name):
 
 def release():
     """The studio release that runs (for example 0.11.0-studio.16), or '' outside a published image."""
-    return os.environ.get('STUDIO_RELEASE', '').strip()
+    return os.environ.get(RELEASE_SETTING, '').strip()
 
 
 def source_url():
-    return os.environ.get('STUDIO_SOURCE_URL', '').strip() or DEFAULT_SOURCE_URL
+    return os.environ.get(SOURCE_SETTING, '').strip() or DEFAULT_SOURCE_URL
 
 
 def source_link():

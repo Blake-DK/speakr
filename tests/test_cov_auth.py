@@ -32,18 +32,12 @@ from src.app import app, db  # noqa: E402
 from src.models import User, SystemSetting  # noqa: E402
 from src.api import auth as auth_mod  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("disable_csrf")
+
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
 # ---------------------------------------------------------------------------
-
-@pytest.fixture(autouse=True)
-def _disable_csrf():
-    prev = app.config.get('WTF_CSRF_ENABLED')
-    app.config['WTF_CSRF_ENABLED'] = False
-    yield
-    app.config['WTF_CSRF_ENABLED'] = prev
-
 
 @pytest.fixture
 def app_ctx():
@@ -101,6 +95,51 @@ def _client_logged_in_as(user):
     yield client
 
 
+def _session_cookie_value(client):
+    cookie = client.get_cookie(app.config.get('SESSION_COOKIE_NAME', 'session'))
+    return cookie.value if cookie is not None else None
+
+
+def _cookie_value(client, name):
+    cookie = client.get_cookie(name)
+    return cookie.value if cookie is not None else None
+
+
+def _replay_client(name, value):
+    """A fresh client carrying only the one captured cookie.
+
+    Flask-Login caches the resolved user on g for the shared app context of
+    the test, so pop it to make the replay re-run the user loader against
+    the replayed cookie (pattern in test_old_session_id_rejected_after_login).
+    """
+    from flask import g
+    client = app.test_client()
+    client.set_cookie(name, value)
+    try:
+        g.pop('_login_user', None)
+    except RuntimeError:
+        pass
+    return client
+
+
+def _log_in_with_remember(client, user):
+    resp = client.post('/login', data={'email': user.email, 'password': GOOD_PW,
+                                       'remember': 'y'})
+    assert resp.status_code == 302, resp.data
+    return resp
+
+
+def _bearer_for(user_id):
+    """A full-access API token header for user_id, and the token's id."""
+    from src.models import APIToken
+    from src.utils.token_auth import hash_token
+    plain = 'tok-' + uuid.uuid4().hex
+    token = APIToken(user_id=user_id, token_hash=hash_token(plain), name='logout-test')
+    db.session.add(token)
+    db.session.commit()
+    return {'Authorization': f'Bearer {plain}'}, token.id
+
+
 @contextlib.contextmanager
 def _auto_translation_admin(allow):
     """Set the global auto-translation switch the account page reads, then
@@ -118,6 +157,19 @@ def _auto_translation_admin(allow):
         else:
             SystemSetting.set_setting('disable_auto_translation', old_value, setting_type='boolean')
         db.session.commit()
+
+
+@contextlib.contextmanager
+def _attachments_setting(on):
+    """Save the administrator's attachments switch, then put the row back."""
+    from src.utils import system_settings
+    row = SystemSetting.query.filter_by(key='enable_attachments').first()
+    old_value = row.value if row else None
+    system_settings.save('enable_attachments', 'true' if on else 'false')
+    try:
+        yield
+    finally:
+        system_settings.save('enable_attachments', old_value)
 
 
 @contextlib.contextmanager
@@ -143,8 +195,9 @@ def _envset(**overrides):
                     if v is None:
                         SystemSetting.query.filter_by(key=key).delete()
                     else:
+                        # No saved value, so the .env value under test applies.
                         SystemSetting.set_setting(
-                            key, v,
+                            key, None,
                             setting_type='string' if key == 'registration_allowed_domains' else 'boolean')
             db.session.commit()
         yield
@@ -180,21 +233,49 @@ def test_login_success_sets_session_and_redirects(cleanup_users):
         assert s.get('_user_id') == str(user.id)
 
 
-def test_login_wrong_password_no_session(cleanup_users):
+def test_password_login_rotates_session_id(cleanup_users):
+    # A fixated pre-login session (marker planted before authentication)
+    # must not survive login: the cookie value changes and the planted
+    # key is gone from the authenticated session.
     user = _mk_user(cleanup_users)
     client = app.test_client()
-    resp = client.post('/login', data={'email': user.email, 'password': 'wrong-password'})
-    assert resp.status_code == 200  # re-renders login form
     with client.session_transaction() as s:
-        assert '_user_id' not in s
+        s['fixated_marker'] = 'attacker-known'
+    pre_login_cookie = _session_cookie_value(client)
+    assert pre_login_cookie
+    resp = client.post('/login', data={'email': user.email, 'password': GOOD_PW})
+    assert resp.status_code == 302
+    post_login_cookie = _session_cookie_value(client)
+    assert post_login_cookie and post_login_cookie != pre_login_cookie
+    with client.session_transaction() as s:
+        assert s.get('_user_id') == str(user.id)
+        assert 'fixated_marker' not in s
 
 
-def test_login_unknown_user_no_session(cleanup_users):
+def test_old_session_id_rejected_after_login(cleanup_users):
+    # The pre-login cookie carries no sign-in, so replaying it after the
+    # victim signed in must not authenticate either. Flask-Login caches
+    # the resolved user on ``g`` for the shared app context of this test,
+    # so pop it to make the replay request re-run the user loader against
+    # the replayed session (pattern in tests/test_recording_sessions.py).
+    from flask import g
+    user = _mk_user(cleanup_users)
     client = app.test_client()
-    resp = client.post('/login', data={
-        'email': uuid.uuid4().hex[:8] + '@nobody.com', 'password': GOOD_PW})
-    assert resp.status_code == 200
     with client.session_transaction() as s:
+        s['fixated_marker'] = 'attacker-known'
+    pre_login_cookie = _session_cookie_value(client)
+    resp = client.post('/login', data={'email': user.email, 'password': GOOD_PW})
+    assert resp.status_code == 302
+    replay = app.test_client()
+    replay.set_cookie(app.config.get('SESSION_COOKIE_NAME', 'session'), pre_login_cookie)
+    try:
+        g.pop('_login_user', None)
+    except RuntimeError:
+        pass
+    resp = replay.get('/account')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers['Location']
+    with replay.session_transaction() as s:
         assert '_user_id' not in s
 
 
@@ -239,6 +320,113 @@ def test_logout_rejects_get(cleanup_users):
         assert resp.status_code == 405
         with client.session_transaction() as s:
             assert s.get('_user_id') == str(user.id)  # still logged in
+
+
+def test_logout_revokes_copied_session_and_remember_cookies(cleanup_users):
+    # With "Sign out of all browsers when I sign out" on, signing out ends
+    # every session of the account: a cookie copied before the sign-out must stop authenticating in a fresh browser, whether it
+    # is the session cookie or the remember-me cookie on its own. Both
+    # replays are shown to work first, so the refusals are the sign-out.
+    user = _mk_user(cleanup_users, sign_out_everywhere=True)
+    client = app.test_client()
+    _log_in_with_remember(client, user)
+    session_name = app.config.get('SESSION_COOKIE_NAME', 'session')
+    remember_name = app.config.get('REMEMBER_COOKIE_NAME', 'remember_token')
+    session_cookie = _cookie_value(client, session_name)
+    remember_cookie = _cookie_value(client, remember_name)
+    assert session_cookie and remember_cookie
+    assert _replay_client(session_name, session_cookie).get('/api/recordings').status_code == 200
+    assert _replay_client(remember_name, remember_cookie).get('/account').status_code == 200
+
+    resp = client.post('/logout')
+    assert resp.status_code == 302
+
+    # This browser is signed out, as before.
+    assert client.get('/api/recordings').status_code == 401
+    with client.session_transaction() as s:
+        assert '_user_id' not in s
+
+    # The copied session cookie is refused everywhere now.
+    replayed = _replay_client(session_name, session_cookie)
+    assert replayed.get('/api/recordings').status_code == 401
+    resp = replayed.get('/account')
+    assert resp.status_code == 302 and '/login' in resp.headers['Location']
+
+    # The copied remember-me cookie alone is refused and mints no session:
+    # a second protected call with whatever it left behind is refused too.
+    replayed = _replay_client(remember_name, remember_cookie)
+    assert replayed.get('/api/recordings').status_code == 401
+    resp = replayed.get('/account')
+    assert resp.status_code == 302 and '/login' in resp.headers['Location']
+
+
+def test_login_after_logout_works_and_old_cookies_stay_revoked(cleanup_users):
+    user = _mk_user(cleanup_users, sign_out_everywhere=True)
+    client = app.test_client()
+    _log_in_with_remember(client, user)
+    session_name = app.config.get('SESSION_COOKIE_NAME', 'session')
+    remember_name = app.config.get('REMEMBER_COOKIE_NAME', 'remember_token')
+    old_session = _cookie_value(client, session_name)
+    old_remember = _cookie_value(client, remember_name)
+    assert old_session and old_remember
+    assert client.post('/logout').status_code == 302
+
+    _log_in_with_remember(client, user)
+    assert client.get('/api/recordings').status_code == 200
+    assert client.get('/account').status_code == 200
+    new_session = _cookie_value(client, session_name)
+    new_remember = _cookie_value(client, remember_name)
+    assert new_session and new_session != old_session
+    assert new_remember and new_remember != old_remember
+
+    # The fresh remember-me cookie signs a fresh browser in on its own.
+    assert _replay_client(remember_name, new_remember).get('/api/recordings').status_code == 200
+
+    # The cookies from before the sign-out never become valid again.
+    assert _replay_client(session_name, old_session).get('/api/recordings').status_code == 401
+    replayed = _replay_client(remember_name, old_remember)
+    assert replayed.get('/api/recordings').status_code == 401
+    resp = replayed.get('/account')
+    assert resp.status_code == 302 and '/login' in resp.headers['Location']
+
+
+def test_logout_increments_the_persisted_session_version(cleanup_users):
+    user = _mk_user(cleanup_users, sign_out_everywhere=True)
+    before = db.session.get(User, user.id).session_version or 0
+    with _client_logged_in_as(user) as client:
+        assert client.post('/logout').status_code == 302
+        after = db.session.get(User, user.id).session_version or 0
+        assert after == before + 1
+        assert db.session.get(User, user.id).get_id() == f'{user.id}:{after}'
+        # A second sign-out, now anonymous, changes nothing.
+        assert client.post('/logout').status_code == 302
+        assert (db.session.get(User, user.id).session_version or 0) == after
+
+
+def test_anonymous_logout_redirects_and_changes_no_account(cleanup_users):
+    user = _mk_user(cleanup_users)  # an account exists, but nobody is signed in
+    before = db.session.get(User, user.id).session_version or 0
+    resp = app.test_client().post('/logout')
+    assert resp.status_code == 302 and resp.headers['Location'].endswith('/login')
+    assert (db.session.get(User, user.id).session_version or 0) == before
+
+
+def test_logout_leaves_api_tokens_working(cleanup_users):
+    # Only browser sessions end at sign-out; API tokens are not cookies and
+    # keep working until they are revoked as before.
+    from flask import g
+    from src.models import APIToken
+    user = _mk_user(cleanup_users, sign_out_everywhere=True)
+    headers, token_id = _bearer_for(user.id)
+    with _client_logged_in_as(user) as client:
+        assert client.post('/logout').status_code == 302
+    try:
+        g.pop('_login_user', None)
+    except RuntimeError:
+        pass
+    assert app.test_client().get('/api/recordings', headers=headers).status_code == 200
+    db.session.delete(db.session.get(APIToken, token_id))
+    db.session.commit()
 
 
 def test_login_blocked_when_email_unverified(cleanup_users):
@@ -294,6 +482,7 @@ def test_login_sso_only_user_gets_the_generic_failure(cleanup_users):
 
 def test_login_unknown_email_runs_one_password_check(cleanup_users):
     resp, check, signed_in = _post_login(uuid.uuid4().hex[:8] + '@nobody.com', GOOD_PW)
+    assert resp.status_code == 200  # the login form again
     assert not signed_in
     assert LOGIN_FAILED in resp.get_data(as_text=True)
     assert check.call_count == 1
@@ -302,10 +491,133 @@ def test_login_unknown_email_runs_one_password_check(cleanup_users):
 def test_login_wrong_password_checks_the_stored_hash(cleanup_users):
     user = _mk_user(cleanup_users)
     resp, check, signed_in = _post_login(user.email, 'wrong-password')
+    assert resp.status_code == 200  # the login form again
     assert not signed_in
     assert LOGIN_FAILED in resp.get_data(as_text=True)
     assert check.call_count == 1
     assert check.call_args.args[0] == user.password
+
+
+LONG_ASCII_CANDIDATE = "x" * 80
+CANDIDATE_73_BYTES = "x" * 73
+EMOJI_CANDIDATE = "🙂" * 20
+STRADDLING_CANDIDATE = "x" * 71 + "🙂"
+
+
+def test_login_unknown_account_with_80_byte_password_is_refused_without_a_500(cleanup_users):
+    email = uuid.uuid4().hex[:8] + '@nobody.com'
+    assert len(LONG_ASCII_CANDIDATE.encode('utf-8')) == 80
+    resp, check, signed_in = _post_login(email, LONG_ASCII_CANDIDATE)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert check.call_args.args[1] == LONG_ASCII_CANDIDATE.encode('utf-8')[:72]
+    assert User.query.filter_by(email=email).first() is None
+
+
+def test_login_unknown_account_with_20_emoji_password_is_refused_without_a_500(cleanup_users):
+    email = uuid.uuid4().hex[:8] + '@nobody.com'
+    assert len(EMOJI_CANDIDATE.encode('utf-8')) == 80
+    resp, check, signed_in = _post_login(email, EMOJI_CANDIDATE)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert len(check.call_args.args[1]) == 72
+    assert User.query.filter_by(email=email).first() is None
+
+
+def test_login_unknown_account_with_73_byte_password_is_refused_without_a_500(cleanup_users):
+    email = uuid.uuid4().hex[:8] + '@nobody.com'
+    assert len(CANDIDATE_73_BYTES.encode('utf-8')) == 73
+    resp, check, signed_in = _post_login(email, CANDIDATE_73_BYTES)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert len(check.call_args.args[1]) == 72
+    assert User.query.filter_by(email=email).first() is None
+
+
+def test_login_unknown_account_with_multibyte_password_straddling_byte_72_is_refused_without_a_500(cleanup_users):
+    email = uuid.uuid4().hex[:8] + '@nobody.com'
+    assert len(STRADDLING_CANDIDATE.encode('utf-8')) == 75
+    resp, check, signed_in = _post_login(email, STRADDLING_CANDIDATE)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert check.call_args.args[1] == STRADDLING_CANDIDATE.encode('utf-8')[:72]
+    assert User.query.filter_by(email=email).first() is None
+
+
+def test_login_local_account_with_80_byte_password_is_refused_after_one_check(cleanup_users):
+    user = _mk_user(cleanup_users)
+    resp, check, signed_in = _post_login(user.email, LONG_ASCII_CANDIDATE)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert len(check.call_args.args[1]) == 72
+
+
+def test_login_local_account_with_73_byte_password_is_refused_after_one_check(cleanup_users):
+    user = _mk_user(cleanup_users)
+    resp, check, signed_in = _post_login(user.email, CANDIDATE_73_BYTES)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert len(check.call_args.args[1]) == 72
+
+
+@pytest.mark.parametrize("password,ok", [("Aa1!" + "x" * 68, True), ("Aa1!" + "x" * 69, False), ("Aa1!" + "é" * 35, False)])
+def test_a_new_password_has_at_most_72_bytes(password, ok):
+    from types import SimpleNamespace
+    from wtforms.validators import ValidationError
+    from src.utils import password_check
+    with app.test_request_context():
+        if ok:
+            password_check(None, SimpleNamespace(data=password))
+        else:
+            with pytest.raises(ValidationError, match="72"):
+                password_check(None, SimpleNamespace(data=password))
+
+
+def test_a_long_password_stored_before_bcrypt_5_still_signs_in(cleanup_users):
+    """Older bcrypt versions left out what follows byte 72 when the hash was made."""
+    long_password = "Aa1!" + "é" * 40
+    user = _mk_user(cleanup_users)
+    user.password = auth_mod.bcrypt.generate_password_hash(long_password.encode('utf-8')[:72]).decode('utf-8')
+    db.session.commit()
+    resp, _, signed_in = _post_login(user.email, "Bb1!" + "é" * 40)
+    assert resp.status_code == 200 and not signed_in
+    resp, check, signed_in = _post_login(user.email, long_password)
+    assert resp.status_code == 302 and signed_in
+    assert check.call_count == 1
+
+
+def test_login_local_account_with_exactly_72_byte_wrong_password_is_refused(cleanup_users):
+    user = _mk_user(cleanup_users)
+    candidate = "x" * 72
+    assert len(candidate.encode('utf-8')) == 72
+    resp, check, signed_in = _post_login(user.email, candidate)
+    assert resp.status_code == 200
+    assert not signed_in
+    assert LOGIN_FAILED in resp.get_data(as_text=True)
+    assert check.call_count == 1
+    assert check.call_args.args[0] == user.password
+
+
+def test_login_local_account_with_exactly_72_byte_correct_password_succeeds(cleanup_users):
+    candidate = "Aa1!" + "x" * 68
+    assert len(candidate.encode('utf-8')) == 72
+    user = _mk_user(cleanup_users, password=candidate)
+    resp, check, signed_in = _post_login(user.email, candidate)
+    assert resp.status_code == 302
+    assert signed_in
+    assert check.call_count == 1
 
 
 @contextlib.contextmanager
@@ -355,13 +667,6 @@ def test_account_requires_login():
     assert resp.status_code in (302, 401)
     if resp.status_code == 302:
         assert '/login' in resp.headers['Location']
-
-
-def test_account_get_renders_for_logged_in_user(cleanup_users):
-    user = _mk_user(cleanup_users)
-    with _client_logged_in_as(user) as client:
-        resp = client.get('/account')
-        assert resp.status_code == 200
 
 
 def test_account_personal_info_branch_persists_name_fields(cleanup_users):
@@ -440,6 +745,117 @@ def test_account_preferences_keyboard_shortcuts_setting(cleanup_users):
         assert 'data-shortcuts-help' in page
 
 
+def test_account_preferences_show_speaker_stats_setting(cleanup_users):
+    # On for a new account; saved only by a form that rendered the checkbox.
+    user = _mk_user(cleanup_users)
+    uid = user.id
+    assert user.show_speaker_stats is True
+    with _client_logged_in_as(user) as client:
+        assert 'data-show-speaker-stats="True"' in client.get('/').get_data(as_text=True)
+        # A form without the checkbox's marker (the language change) leaves the setting alone
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en'})
+        assert db.session.get(User, uid).show_speaker_stats is True
+        # The marker without the checkbox: turned off
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'show_speaker_stats_shown': '1'})
+        assert db.session.get(User, uid).show_speaker_stats is False
+        page = client.get('/account').get_data(as_text=True)
+        assert 'id="prefShowSpeakerStats" name="show_speaker_stats"  class' in page
+        assert 'data-show-speaker-stats="False"' in client.get('/').get_data(as_text=True)
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'show_speaker_stats_shown': '1',
+                                      'show_speaker_stats': 'on'})
+        assert db.session.get(User, uid).show_speaker_stats is True
+        assert 'name="show_speaker_stats" checked' in client.get('/account').get_data(as_text=True)
+        assert 'data-show-speaker-stats="True"' in client.get('/').get_data(as_text=True)
+
+
+def test_account_preferences_show_speaker_stats_null_means_on(cleanup_users):
+    # An account from before the column has NULL: the stats are shown.
+    user = _mk_user(cleanup_users)
+    User.query.filter_by(id=user.id).update({'show_speaker_stats': None})
+    db.session.commit()
+    with _client_logged_in_as(user) as client:
+        assert 'name="show_speaker_stats" checked' in client.get('/account').get_data(as_text=True)
+        assert 'data-show-speaker-stats="True"' in client.get('/').get_data(as_text=True)
+
+
+def test_account_preferences_files_position(cleanup_users):
+    # At the bottom of the Notes tab unless the user chooses the top; NULL means the bottom.
+    user = _mk_user(cleanup_users)
+    uid = user.id
+    assert user.files_position is None
+    with _attachments_setting(True), _client_logged_in_as(user) as client:
+        assert 'data-files-position="below"' in client.get('/').get_data(as_text=True)
+        page = client.get('/account').get_data(as_text=True)
+        assert 'name="files_position" value="below" checked' in page
+        assert 'name="files_position" value="above" checked' not in page
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'files_position': 'above'})
+        assert db.session.get(User, uid).files_position == 'above'
+        assert 'data-files-position="above"' in client.get('/').get_data(as_text=True)
+        assert 'name="files_position" value="above" checked' in client.get('/account').get_data(as_text=True)
+        # A form without the radios leaves the choice alone
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en'})
+        assert db.session.get(User, uid).files_position == 'above'
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'files_position': 'below'})
+        assert db.session.get(User, uid).files_position == 'below'
+        # Anything else is stored as NULL, which means below
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'files_position': 'sideways'})
+        assert db.session.get(User, uid).files_position is None
+        assert 'data-files-position="below"' in client.get('/').get_data(as_text=True)
+
+
+def test_account_preferences_stats_position(cleanup_users):
+    # At the bottom of the Summary tab unless the user chooses the top; NULL means the bottom.
+    user = _mk_user(cleanup_users)
+    uid = user.id
+    assert user.stats_position is None
+    # The speaker stats do not depend on attachments
+    with _attachments_setting(False), _client_logged_in_as(user) as client:
+        assert 'data-stats-position="below"' in client.get('/').get_data(as_text=True)
+        page = client.get('/account').get_data(as_text=True)
+        assert 'name="stats_position" value="below" checked' in page
+        assert 'name="stats_position" value="above" checked' not in page
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'stats_position': 'above'})
+        assert db.session.get(User, uid).stats_position == 'above'
+        # The place of the files is another choice
+        assert db.session.get(User, uid).files_position is None
+        assert 'data-stats-position="above"' in client.get('/').get_data(as_text=True)
+        assert 'data-files-position="below"' in client.get('/').get_data(as_text=True)
+        assert 'name="stats_position" value="above" checked' in client.get('/account').get_data(as_text=True)
+        # A form without the radios leaves the choice alone
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en'})
+        assert db.session.get(User, uid).stats_position == 'above'
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'files_position': 'above'})
+        assert db.session.get(User, uid).stats_position == 'above'
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'stats_position': 'below'})
+        assert db.session.get(User, uid).stats_position == 'below'
+        # Anything else is stored as NULL, which means the bottom
+        client.post('/account', data={'preferences_form': '1', 'ui_language': 'en', 'stats_position': 'sideways'})
+        assert db.session.get(User, uid).stats_position is None
+        assert 'data-stats-position="below"' in client.get('/').get_data(as_text=True)
+
+
+def test_account_page_names_the_two_places_alike(cleanup_users):
+    user = _mk_user(cleanup_users)
+    with _attachments_setting(True), _client_logged_in_as(user) as client:
+        page = client.get('/account').get_data(as_text=True)
+    for words in ('Bottom of the Summary tab', 'Top of the Summary tab', 'Bottom of the Notes tab', 'Top of the Notes tab'):
+        assert f'>{words}<' in page, words
+    assert 'Below the notes<' not in page and 'Above the notes<' not in page
+
+
+def test_account_page_offers_the_files_position_only_while_attachments_are_on(cleanup_users):
+    user = _mk_user(cleanup_users)
+    with _client_logged_in_as(user) as client:
+        with _attachments_setting(False):
+            page = client.get('/account').get_data(as_text=True)
+            assert 'name="files_position"' not in page
+            # The speaker stats do not depend on attachments
+            assert 'name="show_speaker_stats"' in page
+            assert 'name="stats_position"' in page
+        with _attachments_setting(True):
+            assert 'name="files_position"' in client.get('/account').get_data(as_text=True)
+
+
 def test_account_preferences_keyboard_shortcuts_null_means_on(cleanup_users):
     # An account from before the column has NULL: shortcuts are on.
     user = _mk_user(cleanup_users)
@@ -447,7 +863,9 @@ def test_account_preferences_keyboard_shortcuts_null_means_on(cleanup_users):
     User.query.filter_by(id=uid).update({'keyboard_shortcuts': None})
     db.session.commit()
     with _client_logged_in_as(user) as client:
-        page = client.get('/account').get_data(as_text=True)
+        resp = client.get('/account')
+    assert resp.status_code == 200
+    page = resp.get_data(as_text=True)
     assert '"enabled": true' in page
     assert 'name="keyboard_shortcuts" checked' in page
 
@@ -594,25 +1012,16 @@ def test_default_recording_sort_defaults_to_date_added_for_existing_accounts(cle
     assert re.search(r'value="created_at"\s+checked', account)
 
 
-def test_default_translation_language_follows_output_language(cleanup_users):
-    user = _mk_user(cleanup_users, ui_language='en', output_language='Spanish')
+@pytest.mark.parametrize('ui_language, output_language, expected', [
+    pytest.param('en', 'Spanish', 'Spanish', id='follows the output language'),
+    pytest.param('es', None, 'Spanish', id='falls back to the interface language'),
+    pytest.param('en', None, 'English', id='English for an English interface'),
+])
+def test_default_translation_language(cleanup_users, ui_language, output_language, expected):
+    user = _mk_user(cleanup_users, ui_language=ui_language, output_language=output_language)
     with _client_logged_in_as(user) as client:
         index = client.get('/').get_data(as_text=True)
-    assert 'data-default-translation-language="Spanish"' in index
-
-
-def test_default_translation_language_falls_back_to_interface_language(cleanup_users):
-    user = _mk_user(cleanup_users, ui_language='es', output_language=None)
-    with _client_logged_in_as(user) as client:
-        index = client.get('/').get_data(as_text=True)
-    assert 'data-default-translation-language="Spanish"' in index
-
-
-def test_default_translation_language_is_english_for_english_interface(cleanup_users):
-    user = _mk_user(cleanup_users, ui_language='en', output_language=None)
-    with _client_logged_in_as(user) as client:
-        index = client.get('/').get_data(as_text=True)
-    assert 'data-default-translation-language="English"' in index
+    assert f'data-default-translation-language="{expected}"' in index
 
 
 def test_account_prompts_branch_persists_summary_prompt(cleanup_users):
@@ -630,6 +1039,107 @@ def test_account_prompts_branch_persists_summary_prompt(cleanup_users):
     assert refreshed.summary_prompt == 'Summarize tightly.'
     assert refreshed.extract_events is True
     assert refreshed.transcription_hotwords == 'Speakr'
+
+
+def test_transcript_rules_belong_to_one_account_and_only_an_explicit_clear_removes_them(cleanup_users):
+    user = _mk_user(cleanup_users)
+    other = _mk_user(cleanup_users, transcription_corrections='Kora => Different')
+    value = 'Kora => Cora\r\nAcme => </textarea><b>Labs</b>'
+    with _client_logged_in_as(user) as client:
+        saved = client.post('/account', data={'summary_prompt': '', 'transcription_corrections': value})
+        assert saved.status_code == 302 and saved.headers['Location'].endswith('#prompts')
+        html = client.get('/account').get_data(as_text=True)
+        assert 'Kora =&gt; Cora' in html and '&lt;/textarea&gt;&lt;b&gt;Labs' in html
+        assert 'Kora =&gt; Different' not in html
+        client.post('/account', data={'summary_prompt': 'An older client'})
+        db.session.expire_all()
+        assert user.transcription_corrections == value.replace('\r\n', '\n')
+        client.post('/account', data={'summary_prompt': '', 'transcription_corrections': '   \n'})
+        db.session.expire_all()
+        assert user.transcription_corrections is None
+        assert other.transcription_corrections == 'Kora => Different'
+
+
+@pytest.mark.parametrize('value,detail,line', [
+    ('one => 1\n\none => private', '3', 3),
+    ('bad => ', '1', 1),
+    ('x' * 8001, '8000', None),
+])
+def test_invalid_rules_reject_the_whole_form_in_the_account_language(cleanup_users, value, detail, line):
+    user = _mk_user(cleanup_users, ui_language='zh', summary_prompt='keep', transcription_corrections='a => b')
+    with _client_logged_in_as(user) as client:
+        response = client.post('/account', data={
+            'summary_prompt': 'changed', 'transcription_corrections': value,
+        }, headers={'X-Requested-With': 'XMLHttpRequest'})
+        assert response.status_code == 400
+        message = response.get_json()['error']
+        assert '纠正' in message and detail in message and 'private' not in message
+        # The rule editor marks the row of the line.
+        assert response.get_json()['field'] == 'transcription_corrections'
+        assert response.get_json()['line'] == line
+        db.session.expire_all()
+        assert user.summary_prompt == 'keep'
+        assert user.transcription_corrections == 'a => b'
+
+
+def test_invalid_rules_of_a_plain_form_post_are_reported_in_red_on_the_tab_that_shows_messages(cleanup_users):
+    """The fallback of the page script when its request fails: a form post
+    without the header. The messages are shown on the Account tab only."""
+    import re
+    user = _mk_user(cleanup_users, transcription_corrections='a => b')
+    with _client_logged_in_as(user) as client:
+        response = client.post('/account', data={'summary_prompt': '', 'transcription_corrections': 'bad'})
+        assert response.status_code == 302 and '#' not in response.headers['Location']
+        html = client.get('/account').get_data(as_text=True)
+        assert re.search(r'bg-\[var\(--bg-danger-light\)\][^>]*>\s*Check correction rule 1\.', html)
+        db.session.expire_all()
+        assert user.transcription_corrections == 'a => b'
+
+
+def _corrections_off_in_env(monkeypatch):
+    monkeypatch.setenv('TRANSCRIPT_CORRECTIONS', 'false')
+
+
+def _corrections_off_saved(monkeypatch):
+    from src.utils import system_settings
+    system_settings.save('transcript_corrections', 'false')
+    db.session.commit()
+
+
+def test_the_correction_rules_are_on_the_account_page_by_default(cleanup_users, monkeypatch):
+    from src.utils import system_settings
+    monkeypatch.delenv('TRANSCRIPT_CORRECTIONS', raising=False)
+    assert system_settings.setting('transcript_corrections').default is True
+    assert system_settings.get('transcript_corrections') is True
+    user = _mk_user(cleanup_users, transcription_corrections='Kora => Cora')
+    with _client_logged_in_as(user) as client:
+        html = client.get('/account').get_data(as_text=True)
+    assert 'id="transcript-corrections"' in html and 'Kora =&gt; Cora' in html
+
+
+@pytest.mark.parametrize('turn_off', [_corrections_off_in_env, _corrections_off_saved])
+def test_with_the_admin_switch_off_the_rules_are_hidden_kept_and_not_written(cleanup_users, monkeypatch, turn_off):
+    from src.utils import system_settings
+    user = _mk_user(cleanup_users, transcription_corrections='Kora => Cora', summary_prompt='old')
+    try:
+        turn_off(monkeypatch)
+        assert system_settings.get('transcript_corrections') is False
+        with _client_logged_in_as(user) as client:
+            html = client.get('/account').get_data(as_text=True)
+            assert 'transcript-corrections' not in html and 'name="transcription_corrections"' not in html
+            assert 'Kora =&gt; Cora' not in html
+            # Neither a new list, an empty one nor an invalid one changes the saved rules,
+            # and the other fields of the form are saved as usual.
+            for value, prompt in (('Ann => Anne', 'one'), ('', 'two'), ('not a rule', 'three')):
+                response = client.post('/account', data={'summary_prompt': prompt, 'transcription_corrections': value},
+                                       headers={'X-Requested-With': 'XMLHttpRequest'})
+                assert response.status_code == 200
+                db.session.expire_all()
+                assert user.transcription_corrections == 'Kora => Cora'
+                assert user.summary_prompt == prompt
+    finally:
+        system_settings.save('transcript_corrections', None)
+        db.session.commit()
 
 
 def test_account_ajax_returns_json(cleanup_users):
@@ -676,27 +1186,18 @@ def test_change_password_wrong_current_rejected(cleanup_users):
     assert auth_mod.bcrypt.check_password_hash(refreshed.password, GOOD_PW)
 
 
-def test_change_password_mismatch_confirmation_rejected(cleanup_users):
+@pytest.mark.parametrize('new_password, confirm_password', [
+    pytest.param("Another-Pw9!", "Different-Pw9!", id='confirmation does not match'),
+    pytest.param("weak", "weak", id='weak new password'),
+])
+def test_change_password_rejected(cleanup_users, new_password, confirm_password):
     user = _mk_user(cleanup_users)
     uid = user.id
     with _client_logged_in_as(user) as client:
         client.post('/change_password', data={
             'current_password': GOOD_PW,
-            'new_password': "Another-Pw9!",
-            'confirm_password': "Different-Pw9!",
-        })
-    refreshed = db.session.get(User, uid)
-    assert auth_mod.bcrypt.check_password_hash(refreshed.password, GOOD_PW)
-
-
-def test_change_password_weak_new_rejected(cleanup_users):
-    user = _mk_user(cleanup_users)
-    uid = user.id
-    with _client_logged_in_as(user) as client:
-        client.post('/change_password', data={
-            'current_password': GOOD_PW,
-            'new_password': "weak",
-            'confirm_password': "weak",
+            'new_password': new_password,
+            'confirm_password': confirm_password,
         })
     refreshed = db.session.get(User, uid)
     assert auth_mod.bcrypt.check_password_hash(refreshed.password, GOOD_PW)
@@ -774,12 +1275,13 @@ def test_register_blocked_by_disallowed_domain(cleanup_users):
 
 
 # The login page and the /register route must agree on every value (#479):
-# only 'true' in any case opens registration, unset defaults to open, and any
-# other value ('false', 'yes', '1', '') closes it.
+# true, 1 or yes in any case opens registration, unset defaults to open, and
+# any other value ('false', 'on', '') closes it.
 _REGISTRATION_VALUES = [
     ('true', True), ('True', True), ('TRUE', True), (None, True),
+    ('yes', True), ('1', True),
     ('false', False), ('False', False), ('FALSE', False),
-    ('yes', False), ('1', False), ('', False),
+    ('on', False), ('', False),
 ]
 
 
@@ -848,6 +1350,37 @@ def test_sso_callback_success_logs_in_user(cleanup_users):
         assert '/login' not in resp.headers['Location']
         with client.session_transaction() as s:
             assert s.get('_user_id') == str(user.id)
+
+
+def test_sso_login_rotates_session_id(cleanup_users):
+    # Same rotation as the password login, and clearing the session must
+    # not lose the remember/next values already taken out of it.
+    sub = "sub-" + uuid.uuid4().hex
+    user = _mk_user(cleanup_users, password=None, sso_subject=sub)
+    oauth = mock.MagicMock()
+    oauth.sso.authorize_access_token.return_value = {'userinfo': {'sub': sub}}
+    with _sso_on(), \
+            mock.patch.object(auth_mod, 'get_sso_client', return_value=oauth), \
+            mock.patch.object(auth_mod, 'create_or_update_sso_user', return_value=user):
+        client = app.test_client()
+        with client.session_transaction() as s:
+            s['fixated_marker'] = 'attacker-known'
+            s['sso_remember'] = True
+            s['sso_next'] = '/recordings'
+        pre_login_cookie = _session_cookie_value(client)
+        assert pre_login_cookie
+        resp = client.get('/auth/sso/callback')
+        assert resp.status_code == 302
+        assert resp.headers['Location'].endswith('/recordings')
+        post_login_cookie = _session_cookie_value(client)
+        assert post_login_cookie and post_login_cookie != pre_login_cookie
+        remember_name = app.config.get('REMEMBER_COOKIE_NAME', 'remember_token')
+        assert any(c.startswith(remember_name + "=")
+                   and "Expires=Thu, 01 Jan 1970" not in c
+                   for c in resp.headers.getlist("Set-Cookie"))
+        with client.session_transaction() as s:
+            assert s.get('_user_id') == str(user.id)
+            assert 'fixated_marker' not in s
 
 
 def test_sso_callback_token_error_redirects_to_login():
@@ -1100,7 +1633,3 @@ def test_sso_login_bails_to_login_when_client_unavailable():
         resp = client.get('/auth/sso/login')
         assert resp.status_code == 302
         assert '/login' in resp.headers['Location']
-
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))

@@ -8,11 +8,15 @@
  * suggestions.
  */
 
+import { isTranscriptNotReadyStatus } from '../utils/recording-status.js';
 import { createAsrModel } from '../asr-editor/model.js';
 import { createDraftStore, hashText } from '../asr-editor/draft.js';
 import { saveTranscriptWithSpeakers, withAcceptedMatches } from '../utils/speaker-save.js';
 import { confirmDialog } from '../utils/dialogs.js';
 import { createSummaryFollowUp } from '../utils/summary-follow-up.js';
+import { formatExact } from '../asr-editor/helpers.js';
+import { sendTrim, waitForTrim } from '../utils/recording-trim.js';
+import { canTrimRecording as mayTrimRecording } from '../utils/recording-rules.js';
 
 // Scroll position per recording, so reopening the editor in the same page
 // session returns to where it was.
@@ -32,20 +36,18 @@ const t = (key, params) => (window.i18n ? window.i18n.t(key, params) : key);
 
 const plain = (value) => ({ value });
 
-const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const escapeHtml = (text) => String(text == null ? '' : text).replace(/[&<>"']/g, (c) => ESCAPES[c]);
 const ACTION_TOAST_MS = 8000;
 
 /**
- * The HTML and the arguments of an editor toast. With an action, the toast
- * names it (e.g. Undo) and a click on the toast runs it. Speaker names are
- * user text: they are escaped.
+ * The message and the arguments of an editor toast. With an action, the
+ * toast names it (e.g. Undo) and a click on the toast runs it. The toast
+ * shows text only, so speaker names need no escaping.
  */
 export function editorToast(message, { action = null, actionLabel = '' } = {}) {
-    const text = escapeHtml(message);
-    if (typeof action !== 'function') return { html: text, duration: undefined, onClick: null };
+    const text = String(message == null ? '' : message);
+    if (typeof action !== 'function') return { message: text, duration: undefined, onClick: null };
     return {
-        html: `${text} <span class="toast__action">${escapeHtml(actionLabel)}</span>`,
+        message: { text, actionLabel: String(actionLabel || '') },
         duration: ACTION_TOAST_MS,
         onClick: action,
     };
@@ -55,7 +57,7 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
     const {
         showAsrEditorModal, selectedRecording, viewingTranslation, recordings,
         asrEditorSession, asrEditorDirty, asrEditorRev, asrEditorSaveFlash, asrEditorSaving,
-        asrEditorRegenerateSummary, editorAutosave, speakerColorMap,
+        asrEditorRegenerateSummary, editorAutosave, speakerColorMap, audioDuration,
     } = state;
     const { showToast, setGlobalError } = utils;
     const nextTick = (typeof Vue !== 'undefined' && Vue.nextTick) || null;
@@ -134,7 +136,7 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
     // label and the user's saved speakers.
     const loadSpeakerData = async (session) => {
         try {
-            const response = await fetch('/speakers');
+            const response = await fetch('/speakers?fields=name');
             const speakers = response.ok ? await response.json() : [];
             if (current() === session) session.savedSpeakers.value = Array.isArray(speakers) ? speakers : [];
         } catch (error) { /* offline: the picker lists the recording's speakers only */ }
@@ -157,6 +159,11 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
     const openAsrEditorModal = async () => {
         const recording = selectedRecording.value;
         if (!recording) return;
+        // This run's transcription will replace the transcript: no edit now.
+        if (isTranscriptNotReadyStatus(recording.status)) {
+            showToast(t('messages.transcriptNotReadyForEdit'), 'fa-info-circle', 5000, 'info');
+            return;
+        }
         pauseOuterAudioPlayer();
 
         const field = viewingTranslation.value ? 'transcription_translation' : 'transcription';
@@ -191,11 +198,13 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
             initialScrollTop: targetIndex == null ? (scrollMemory.get(`${recording.id}:${field}`) || 0) : 0,
             audio: () => document.querySelector('[data-asr-editor-audio]'),
             toast: (message, options) => {
-                const { html, duration, onClick } = editorToast(message, options);
-                showToast(html, 'fa-check-circle', duration, 'info', onClick);
+                const { message: body, duration, onClick } = editorToast(message, options);
+                showToast(body, 'fa-check-circle', duration, 'info', onClick);
             },
             restoreDraft,
             discardDraft,
+            // Trim mode of the timeline asks here (#660)
+            requestTrim: (range, options) => requestTrim(session, range, options),
             findStep: null,
             pane: null,
             // Edits of this session were saved without regenerating the summary
@@ -351,6 +360,8 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
                     regenerateSummary: regenerate,
                 }, { fallbackMessage: t('errors.updateTranscriptFailed') });
                 summaryQueued = regenerate && !!data.summary_queued;
+                // Saved either way; on a processing recording the summary waits.
+                if (data.summary_deferred) showToast(data.summary_deferred.error, 'fa-info-circle', 5000, 'info');
                 const recording = data.recording || {};
                 savedText = typeof recording.transcription === 'string' ? recording.transcription : JSON.stringify(stored);
                 try { serverSegments = JSON.parse(savedText); } catch (e) { serverSegments = null; }
@@ -409,6 +420,82 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
         return true;
     };
 
+    // ---- trim (#660) -------------------------------------------------------------
+
+    /**
+     * Whether the timeline offers Trim: the stored transcript (not a
+     * translation) of a finished recording with audio, for its owner, as on
+     * the server.
+     */
+    const canTrimRecording = (session = current()) => {
+        const recording = selectedRecording.value;
+        return !!session && session.field === 'transcription' && mayTrimRecording(recording);
+    };
+
+    const refreshRecording = async (recordingId) => {
+        try {
+            const response = await fetch(`/api/recordings/${recordingId}`);
+            if (!response.ok) return;
+            const full = await response.json();
+            if (selectedRecording.value && selectedRecording.value.id === recordingId) selectedRecording.value = full;
+            const index = recordings.value.findIndex((r) => r.id === recordingId);
+            if (index !== -1) recordings.value[index] = { ...recordings.value[index], ...full };
+            // The player keeps the stored length of a recording it has open: the new one
+            if (audioDuration && full.audio_duration && selectedRecording.value && selectedRecording.value.id === recordingId) {
+                audioDuration.value = full.audio_duration;
+            }
+            // The players load the trimmed audio: its audio_revision is new
+            // (the watcher of the open recording in composables/ui.js).
+        } catch (error) {
+            console.error('Could not load the trimmed recording:', error);
+        }
+    };
+
+    /**
+     * Trim the open recording to `range` ({ start, end }, seconds). The
+     * edits must be saved first: the server trims the stored transcript.
+     * After the user agrees, the trim is queued, the editor closes and the
+     * recording is loaded again when it is done. Resolves to true when the
+     * trim was queued.
+     */
+    async function requestTrim(session, range, { regenerateSummary = false, effect = null } = {}) {
+        if (current() !== session || !selectedRecording.value) return false;
+        if (session.model.dirty) {
+            showToast(t('asrEditor.trim.saveFirst'), 'fa-exclamation-circle', 4000, 'error');
+            return false;
+        }
+        const recordingId = session.recordingId;
+        const agreed = await confirmDialog({
+            title: t('asrEditor.trim.confirmTitle'),
+            message: t('asrEditor.trim.confirmMessage', {
+                start: formatExact(range.start), end: formatExact(range.end),
+                removed: effect ? effect.removed : 0, clipped: effect ? effect.clipped : 0,
+            }),
+            confirmLabel: t('asrEditor.trim.apply'),
+            danger: true,
+        });
+        if (!agreed || current() !== session) return false;
+        const sent = await sendTrim(fetch, recordingId, range, {
+            regenerateSummary, fallback: t('asrEditor.trim.failed'),
+        });
+        if (!sent.ok) {
+            showToast(sent.error || t('asrEditor.trim.failed'), 'fa-exclamation-circle', 6000, 'error');
+            return false;
+        }
+        await closeAsrEditorModal({ force: true });
+        showToast(t('asrEditor.trim.started'), 'fa-scissors');
+        waitForTrim(fetch, recordingId).then(async (result) => {
+            if (result.state === 'completed') {
+                await refreshRecording(recordingId);
+                showToast(t('asrEditor.trim.done'), 'fa-check-circle');
+                if (result.summary_queued) summaryFollowUp.started(recordingId);
+            } else if (result.state === 'failed') {
+                showToast(result.error || t('asrEditor.trim.failed'), 'fa-exclamation-circle', 6000, 'error');
+            }
+        });
+        return true;
+    }
+
     // Ctrl+S / Cmd+S saves without closing while the editor is open.
     // preventDefault stops the browser's "save page" dialog.
     const handleAsrEditorKeydown = (event) => {
@@ -429,5 +516,6 @@ export function useAsrEditor(state, utils, { saveTranscriptionContent }) {
         closeAsrEditorModal,
         saveAsrTranscription,
         canRegenerateSummary,
+        canTrimRecording,
     };
 }

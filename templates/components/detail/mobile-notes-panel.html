@@ -21,7 +21,8 @@
     </div>
 
     <!-- Reading mode: Copy, Download and Edit above the notes. A tap on the
-         notes opens the editor, as before. -->
+         notes opens the editor, as before. The files of the recording are a
+         fold docked above or below the scrolling area (detail-view.html). -->
     <div v-else class="ph-pane__body">
         <div class="ph-acts" data-phone-acts="notes">
             <button v-if="selectedRecording.notes" type="button" class="ph-tbtn" @click="copyNotes" :title="t('buttons.copyNotes')">
@@ -34,6 +35,14 @@
             <button type="button" class="ph-tbtn" @click="toggleEditNotes" :title="t('buttons.editNotes')">
                 <i class="fas fa-pen" aria-hidden="true"></i><span v-text="t('common.edit')"></span>
             </button>
+            <!-- The first file is attached from here; with files, from their section -->
+            <span v-if="canManageAttachments && !attachments.length" class="ph-acts__end">
+                <button type="button" class="ph-ib" data-attach-files :disabled="attachmentsBusy"
+                        @click="$refs.attachmentInput.click()" :aria-label="t('attachments.add')" :title="attachLabel">
+                    <i :class="attachmentsBusy ? 'fas fa-spinner fa-spin' : 'fas fa-paperclip'" aria-hidden="true"></i>
+                </button>
+            </span>
+            {% include 'components/detail/attachment-input.html' %}
         </div>
         <div @click="clickToEditNotes">
             {{ phone_empty('notes', "t('help.clickToAddNotes')", "t('notes.markdownSupported')",

@@ -15,12 +15,29 @@ normal upload instead of being silently skipped.
 """
 
 
+import os
+import re
+
 # Length of Recording.title; PostgreSQL refuses a longer value (#430)
 TITLE_MAX_LENGTH = 200
 
+# The name of a live session's recording without its extension
+# (recording_stitch.session_media_name), or of a meeting bot's audio
+# (src/services/meeting_bots/service.py): already a readable title.
+_SESSION_NAME = re.compile(r'(Recording|Recovered recording|(?:Teams|Zoom|Google Meet|Webex) meeting) '
+                           r'\d{4}-\d{2}-\d{2} \d{2}-\d{2}')
+
 
 def placeholder_title(original_filename):
-    """The default placeholder title for an upload with no user-supplied title."""
+    """The default placeholder title for an upload with no user-supplied title.
+
+    "Recording - <file name>", or for a file named like a live session's
+    recording ("Recording 2026-12-03 14-05.webm") or a meeting bot's audio
+    ("Teams meeting 2026-12-03 14-05.mp3") the name without its extension.
+    """
+    stem = os.path.splitext(os.path.basename(original_filename or ''))[0]
+    if _SESSION_NAME.fullmatch(stem):
+        return stem[:TITLE_MAX_LENGTH]
     return f"Recording - {original_filename}"[:TITLE_MAX_LENGTH]
 
 
@@ -29,6 +46,7 @@ def placeholder_titles(original_filename):
     return (
         f"Recording - {original_filename}"[:TITLE_MAX_LENGTH],
         f"Auto-processed - {original_filename}"[:TITLE_MAX_LENGTH],
+        placeholder_title(original_filename),
     )
 
 

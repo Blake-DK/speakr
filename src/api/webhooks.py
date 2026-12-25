@@ -11,20 +11,33 @@ CRUD operations also work for API-token authenticated clients.
 import os
 from datetime import datetime
 
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify
 from flask_login import login_required, current_user
 from src.utils.token_auth import require_scope
 
 from src.database import db
 from src.models import Webhook, WebhookDelivery, WEBHOOK_EVENT_TYPES, generate_webhook_secret
 from src.utils.localization import api_error
+from src.utils.request_body import flag_fields, json_object_body
 from src.services.webhook_dispatch import (
     is_url_safe_for_webhook,
-    emit_webhook_event,
 )
 
 
 webhooks_bp = Blueprint('webhooks', __name__, url_prefix='/api/v1/webhooks')
+
+
+MAX_URL_LENGTH = Webhook.url.type.length
+
+
+def _check_url(url: str, allow_http: bool):
+    """(ok, reason) for a webhook URL: it fits the column and is safe to call.
+
+    A longer URL is refused, not cut: a cut URL is another address.
+    """
+    if len(url) > MAX_URL_LENGTH:
+        return False, f'URL is longer than {MAX_URL_LENGTH} characters'
+    return is_url_safe_for_webhook(url, allow_http=allow_http)
 
 
 def _max_per_user() -> int:
@@ -62,6 +75,19 @@ def list_webhooks():
     })
 
 
+# Flags read like every other flag field: "false" is false (#665)
+_FLAGS = ('allow_http', 'enabled', 'include_shared')
+
+
+def _field_types_error(data):
+    """The 400 for a name or url that is not a string (null is no value),
+    or None (#687)."""
+    for field in ('name', 'url'):
+        if data.get(field) is not None and not isinstance(data[field], str):
+            return jsonify(api_error('field_must_be_string', field=field)), 400
+    return None
+
+
 @webhooks_bp.route('', methods=['POST'])
 @require_scope('webhooks')
 @login_required
@@ -72,12 +98,20 @@ def create_webhook():
     The newly-minted HMAC secret is returned **once** in this response;
     after that it is never exposed.
     """
-    data = request.get_json(silent=True) or {}
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
+    field_error = _field_types_error(data)
+    if field_error:
+        return field_error
+    flags, flag_error = flag_fields(data, _FLAGS)
+    if flag_error:
+        return flag_error
     name = (data.get('name') or '').strip()
     url = (data.get('url') or '').strip()
     events = data.get('events') or []
-    allow_http = bool(data.get('allow_http', False))
-    enabled = bool(data.get('enabled', True))
+    allow_http = flags.get('allow_http', False)
+    enabled = flags.get('enabled', True)
 
     if not name:
         return jsonify(api_error('name_required')), 400
@@ -93,7 +127,7 @@ def create_webhook():
             'allowed': list(WEBHOOK_EVENT_TYPES),
         }), 400
 
-    ok, reason = is_url_safe_for_webhook(url, allow_http=allow_http)
+    ok, reason = _check_url(url, allow_http)
     if not ok:
         return jsonify({'error': reason}), 400
 
@@ -107,10 +141,10 @@ def create_webhook():
     wh = Webhook(
         user_id=current_user.id,
         name=name[:100],
-        url=url[:500],
+        url=url,
         allow_http=allow_http,
         enabled=enabled,
-        include_shared=bool(data.get('include_shared', False)),
+        include_shared=flags.get('include_shared', False),
         secret=generate_webhook_secret(),
     )
     try:
@@ -143,7 +177,15 @@ def update_webhook(webhook_id):
     wh, err = _load_owned(webhook_id)
     if err:
         return err
-    data = request.get_json(silent=True) or {}
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
+    field_error = _field_types_error(data)
+    if field_error:
+        return field_error
+    flags, flag_error = flag_fields(data, _FLAGS)
+    if flag_error:
+        return flag_error
 
     if 'name' in data:
         name = (data.get('name') or '').strip()
@@ -152,27 +194,37 @@ def update_webhook(webhook_id):
         wh.name = name[:100]
     if 'url' in data or 'allow_http' in data:
         new_url = (data.get('url') or wh.url).strip()
-        new_allow_http = bool(data.get('allow_http', wh.allow_http))
-        ok, reason = is_url_safe_for_webhook(new_url, allow_http=new_allow_http)
+        new_allow_http = flags.get('allow_http', wh.allow_http)
+        ok, reason = _check_url(new_url, new_allow_http)
         if not ok:
             return jsonify({'error': reason}), 400
-        wh.url = new_url[:500]
+        wh.url = new_url
         wh.allow_http = new_allow_http
     if 'events' in data:
         events = data.get('events') or []
         if not isinstance(events, list) or not events:
             return jsonify(api_error('invalid_events_list')), 400
+        unknown = [e for e in events if e not in WEBHOOK_EVENT_TYPES]
+        if unknown:
+            return jsonify({
+                **api_error('unknown_event_types', events=', '.join(str(e) for e in unknown)),
+                'allowed': list(WEBHOOK_EVENT_TYPES),
+            }), 400
         try:
             wh.event_list = events
         except ValueError as e:
             return jsonify({'error': str(e)}), 400
     if 'include_shared' in data:
-        wh.include_shared = bool(data.get('include_shared'))
+        wh.include_shared = flags['include_shared']
     if 'enabled' in data:
-        enabled = bool(data.get('enabled'))
+        enabled = flags['enabled']
         wh.enabled = enabled
         if enabled:
-            wh.auto_paused = False  # Manual re-enable resets auto-pause flag
+            # A manual re-enable ends the automatic pause and starts the
+            # failure count again: with the old count kept, one failed
+            # delivery would pause the webhook again at once.
+            wh.auto_paused = False
+            wh.consecutive_failures = 0
 
     db.session.commit()
     return jsonify(wh.to_dict())
@@ -303,7 +355,11 @@ def get_delivery(webhook_id, delivery_id):
 @require_scope('webhooks')
 @login_required
 def replay_delivery(webhook_id, delivery_id):
-    """Re-enqueue the delivery as a brand-new attempt with the same payload."""
+    """Re-enqueue the delivery as a brand-new attempt with the same payload.
+
+    A delivery about a recording that is no longer shared with the user is
+    recorded as refused and not sent.
+    """
     wh, err = _load_owned(webhook_id)
     if err:
         return err
@@ -313,7 +369,7 @@ def replay_delivery(webhook_id, delivery_id):
 
     import uuid
     import json as _json
-    from src.services.webhook_dispatch import serialize_envelope
+    from src.services.webhook_dispatch import refuse_without_access, serialize_envelope
     new_event_id = str(uuid.uuid4())
     # Update the envelope's id field so the receiver sees a fresh delivery id.
     try:
@@ -334,6 +390,7 @@ def replay_delivery(webhook_id, delivery_id):
         status='pending',
         next_retry_at=datetime.utcnow(),
     )
+    refuse_without_access(replay, wh)
     db.session.add(replay)
     db.session.commit()
     return jsonify(replay.to_dict()), 202

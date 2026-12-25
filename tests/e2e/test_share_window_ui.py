@@ -42,14 +42,14 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
 
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
-from browser_checks import PageProblems, check_common, en, login, open_page  # noqa: E402
+from browser_checks import PageProblems, check_common, en, login, open_page, precondition_unmet  # noqa: E402
 from seed_recordings import TITLES  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 SETTING = "user_search_scope"
@@ -131,14 +131,14 @@ def world():
         if MEETING_TITLE not in ids:
             admin.context.close()
             browser.close()
-            pytest.skip("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+            precondition_unmet("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
         w.recording_id = ids[MEETING_TITLE]
         try:
             r = admin.api("POST", "/admin/settings", {"key": "enable_internal_sharing", "value": "true", "setting_type": "boolean"})
             assert r.ok, f"internal sharing: {r.status} {r.text()}"
             for who in ("a", "b", "c"):
                 username = f"{COMMON}{who}"
-                user = {"username": username, "email": f"{username}@example.com", "password": secrets.token_urlsafe(16)}
+                user = {"username": username, "email": f"{username}@example.com", "password": secrets.token_urlsafe(16) + "!Aa1"}
                 r = admin.api("POST", "/admin/users", user)
                 assert r.status == 201, f"user {username}: {r.status} {r.text()}"
                 user["id"] = r.json()["id"]

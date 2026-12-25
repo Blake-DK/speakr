@@ -402,16 +402,6 @@ html[data-ui-theme="workspace"] .tabs-bar .tab:not(.is-active) .tab__count { dis
 html[data-ui-theme="workspace"] .tabs-bar__actions { flex: 0 0 auto; gap: 0; margin-inline-start: auto; }
 html[data-ui-theme="workspace"] .tabs-bar__actions .btn--icon { width: 24px; min-height: 24px; }
 
-/* Stats table: the right pane is narrower here than in the default layout (sidebar rail
-   plus list), so the table uses tighter cell padding and, when it still does not fit,
-   scrolls inside its card instead of running past the card edge. */
-html[data-ui-theme="workspace"] #rightMainColumn div:has(> table.w-full) { overflow-x: auto; }
-html[data-ui-theme="workspace"] #rightMainColumn table.w-full th,
-html[data-ui-theme="workspace"] #rightMainColumn table.w-full td { padding-left: 5px; padding-right: 5px; }
-html[data-ui-theme="workspace"] #rightMainColumn table.w-full .speaker-tablet { line-height: 1.35; }
-html[data-ui-theme="workspace"] #rightMainColumn table.w-full th:first-child,
-html[data-ui-theme="workspace"] #rightMainColumn table.w-full td:first-child { padding-left: 12px; }
-
 /* Events cards: title block and actions wrap instead of pushing the actions out of the card. */
 html[data-ui-theme="workspace"] #rightMainColumn .space-y-4 > div > .flex.justify-between.items-start { flex-wrap: wrap; gap: 8px; }
 
@@ -890,7 +880,7 @@ html[data-ui-theme="workspace"] .ws-row {
     transition: background var(--t-fast) ease;
 }
 html[data-ui-theme="workspace"] .ws-row:hover { background: var(--ws-hover); }
-html[data-ui-theme="workspace"] .ws-row.is-active { background: var(--ws-selected); box-shadow: inset 2px 0 0 var(--text-accent); border-top-left-radius: 2px; border-bottom-left-radius: 2px; }
+html[data-ui-theme="workspace"] .ws-row.is-active { background: var(--ws-selected); }
 html[data-ui-theme="workspace"] .ws-row__lead { width: 14px; flex: 0 0 14px; display: inline-flex; align-items: center; justify-content: center; }
 html[data-ui-theme="workspace"] .ws-row__lead .selection-checkbox { margin: 0; }
 html[data-ui-theme="workspace"] .ws-status {
@@ -947,11 +937,9 @@ html[data-ui-theme="workspace"] button.ws-glyph:hover { color: var(--text-primar
 /* A folder shared by someone else: its folder icon, then a small share mark */
 html[data-ui-theme="workspace"] .ws-glyph--shared { gap: 3px; }
 html[data-ui-theme="workspace"] .ws-glyph--shared > .fa-share-nodes { font-size: 8px; }
-/* The folder glyph overlaps the row's right padding instead of taking meta width, so titles keep their full width. */
-html[data-ui-theme="workspace"] .ws-glyph--folder {
-    position: absolute; top: 0; bottom: 0; right: -4px; width: 10px;
-    justify-content: center; padding: 0; border: 0; background: transparent;
-}
+/* The folder glyph is the first item of the row's meta, inside the row and
+   its selection, like the glyph of a shared folder. */
+html[data-ui-theme="workspace"] .ws-glyph--folder { padding: 0; border: 0; background: transparent; }
 html[data-ui-theme="workspace"] .ws-glyph--star { color: var(--ws-star); }
 html[data-ui-theme="workspace"] .ws-glyph--inbox { color: var(--bg-button); }
 html[data-ui-theme="workspace"] .ws-glyph--inbox i { font-size: 7px; }
@@ -1270,6 +1258,9 @@ html[data-ui-theme="workspace"] .floating-chat-fab {
 @media (min-width: 769px) {
     html[data-ui-theme="workspace"] #rightMainColumn { padding-bottom: 72px; }
 }
+/* so a fold docked in the pane (speaker stats, files) ends above the strip and keeps no room of its own for the button */
+html[data-ui-theme="workspace"] #rightMainColumn .pane-dock { --dock-fab-clear: var(--sp-3); }
+html[data-ui-theme="workspace"] #rightMainColumn .pane-dock:not(.pane-dock--top):not([open]) > summary { margin-inline-end: 0; }
 html[data-ui-theme="workspace"] .floating-chat-header { min-height: 40px; padding: 0 8px 0 12px; background: var(--bg-primary); border-bottom: 1px solid var(--border-primary); }
 
 /* Message bubbles: user in an accent container, assistant on a bordered white
@@ -1687,3 +1678,21 @@ html[data-ui-theme="workspace"] .ph-player { background: var(--bg-primary); }
 html[data-ui-theme="workspace"] .ph-tabs__icon { width: 48px; border-radius: 6px; }
 html[data-ui-theme="workspace"] .ph-fab { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
 html[data-ui-theme="workspace"] .ph-acct__avatar { border-radius: 6px; }
+
+/* New-recording dialog: the pill tab bar sits under the header with the
+   body inset. */
+html[data-ui-theme="workspace"] .upload-tabs { margin: 12px 16px 0; padding: 2px; }
+
+/* Selection mode: the rows of this theme have their checkbox at the start,
+   so the master checkboxes are at the start too, before their labels. */
+html[data-ui-theme="workspace"] .select-master { flex-direction: row-reverse; padding-inline: 14px var(--sp-3); }
+html[data-ui-theme="workspace"] .select-master__all { flex-direction: row-reverse; }
+html[data-ui-theme="workspace"] .sidebar .recording-group-header.is-selecting,
+html[data-ui-theme="workspace"] .recording-group-header.is-selecting { padding-inline-start: calc(14px + 28px); }
+html[data-ui-theme="workspace"] .recording-group-header .recording-group-header__select { inset-inline-start: 14px; inset-inline-end: auto; }
+
+/* Selection mode: the "Select all" row is sticky at the top of the list,
+   and the sticky header of a date group is below that row. */
+html[data-ui-theme="workspace"] .select-master { --select-master-bg: var(--bg-secondary); }
+html[data-ui-theme="workspace"] body .sidebar .recording-group-header.is-selecting,
+html[data-ui-theme="workspace"] body .recording-group-header.is-selecting { top: var(--select-master-height); }

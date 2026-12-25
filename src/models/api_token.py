@@ -12,8 +12,13 @@ from src.database import db
 # Scopes a token can carry (mailr spec section 3). A token with scopes NULL is a
 # full token: every route, as before scopes existed. 'account' covers account
 # settings and is separate from 'write' (decision 2026-10-02).
-TOKEN_SCOPES = ('read', 'write', 'upload', 'process', 'share', 'delete', 'webhooks', 'account')
+TOKEN_SCOPES = ('read', 'write', 'upload', 'process', 'share', 'delete', 'webhooks', 'account', 'voice')
 FULL_SCOPE = 'full'
+# Scopes that a token has only when its scope list names them (#705). A full
+# token (scopes NULL) does not include them, so no token made before they
+# existed gains them, and an SSO access token never has them. 'voice' is
+# voice identification (src/services/voice_identify.py).
+EXPLICIT_SCOPES = frozenset({'voice'})
 
 
 def parse_scopes(value):
@@ -43,7 +48,7 @@ class APIToken(db.Model):
     __tablename__ = 'api_token'
 
     id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     token_hash = db.Column(db.String(64), unique=True, nullable=False, index=True)
     name = db.Column(db.String(100), nullable=True)  # User-friendly label (e.g., "n8n", "CLI")
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)

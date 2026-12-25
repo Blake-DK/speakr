@@ -17,6 +17,7 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,7 +33,8 @@ from src.services.job_queue import FairJobQueue, job_queue
 from src.services.transcription.base import TranscriptionRequest, TranscriptionResponse
 from src.utils.error_formatting import is_transcription_error
 import src.tasks.processing as proc
-from tests.test_asr_async_jobs import BASE, FakeWhisperX, _connector
+from tests.asr_jobs_support import BASE, FakeWhisperX, _connector
+from tests.support import login_client
 
 app.config['WTF_CSRF_ENABLED'] = False
 app.config['TESTING'] = True
@@ -42,17 +44,43 @@ SUMMARY = "The launch moves to the next quarter."
 NOTICES = ('_emit_failure_webhook', '_emit_failure_email', '_emit_completion_webhook',
            '_emit_completion_email', '_emit_started_webhook')
 
+# The rows each test makes, so the test file leaves the shared database as it
+# found it: a queued job left behind is claimed by another file's test.
+_MADE = {'users': [], 'recordings': [], 'jobs': []}
+
+
+def _drop_made_rows():
+    for jid in _MADE['jobs']:
+        row = db.session.get(ProcessingJob, jid)
+        if row is not None:
+            db.session.delete(row)
+    for rid in _MADE['recordings']:
+        ProcessingJob.query.filter_by(recording_id=rid).delete()
+        row = db.session.get(Recording, rid)
+        if row is not None:
+            db.session.delete(row)
+    for uid in _MADE['users']:
+        row = db.session.get(User, uid)
+        if row is not None:
+            db.session.delete(row)
+    db.session.commit()
+
 
 @pytest.fixture(autouse=True)
 def _queue_app():
     job_queue.init_app(app)
+    for ids in _MADE.values():
+        ids.clear()
     with app.app_context():
         # Jobs other test files left waiting would be claimed first.
         ProcessingJob.query.filter(ProcessingJob.status == 'queued').update(
             {'status': 'completed', 'completed_at': datetime(2020, 1, 1)}, synchronize_session=False)
         db.session.commit()
-        yield
-        db.session.rollback()
+        try:
+            yield
+        finally:
+            db.session.rollback()
+            _drop_made_rows()
 
 
 @pytest.fixture
@@ -80,6 +108,7 @@ def _user(admin=False):
     user = User(username=f"jc_{suffix}", email=f"jc_{suffix}@local.test", password='x', is_admin=admin)
     db.session.add(user)
     db.session.commit()
+    _MADE['users'].append(user.id)
     return user
 
 
@@ -90,6 +119,7 @@ def _recording(user=None, status='QUEUED', **fields):
                           audio_path='local://m.wav', status=status, **fields)
     db.session.add(recording)
     db.session.commit()
+    _MADE['recordings'].append(recording.id)
     return recording
 
 
@@ -109,20 +139,11 @@ def _job(recording, job_type='transcribe', status='queued', **fields):
         job.started_at = datetime.utcnow()
     db.session.add(job)
     db.session.commit()
+    _MADE['jobs'].append(job.id)
     return _Ids(job)
 
 
-def _client(user_id):
-    # The tests hold one app context, and flask-login keeps the user of the
-    # last request on it: a request as someone else starts without it.
-    from flask import g, has_app_context
-    if has_app_context():
-        g.pop('_login_user', None)
-    client = app.test_client()
-    with client.session_transaction() as s:
-        s['_user_id'] = str(user_id)
-        s['_fresh'] = True
-    return client
+_client = partial(login_client, app, clear="pop")
 
 
 def _cancel(user_id, job_id):
@@ -172,7 +193,8 @@ def _reprocess_snapshot(recording, kind='transcription'):
 
 def _completed_recording(user=None):
     recording = _recording(user, status='COMPLETED', transcription=TRANSCRIPT, summary=SUMMARY,
-                           resolved_hotwords='Speakr', transcription_requested_language='en')
+                           resolved_hotwords='Speakr', transcription_requested_language='en',
+                           transcript_corrections_applied=4)
     db.session.add(Event(recording_id=recording.id, title='Launch review',
                          start_datetime=datetime(2026, 12, 1, 9, 30), attendees='["Ada"]'))
     db.session.commit()
@@ -198,8 +220,8 @@ def test_a_waiting_first_transcription_is_removed_and_the_recording_is_canceled(
     assert card['t'] == 'Processing canceled' and 'Reprocess' in card['g']
     # The audio is kept and the status is one the reprocess route accepts.
     assert recording.audio_path == 'local://m.wav'
-    from src.services.reprocessing import IN_PROGRESS
-    assert recording.status not in IN_PROGRESS
+    from src.services.reprocessing import is_processing
+    assert not is_processing(recording)
     _assert_no_notice(notices)
 
 
@@ -216,6 +238,8 @@ def test_a_waiting_reprocess_puts_the_recording_back(notices):
     assert recording.transcription == TRANSCRIPT
     assert recording.summary == SUMMARY
     assert recording.resolved_hotwords == 'Speakr'
+    # The count of automatic corrections belongs to the transcript that came back.
+    assert recording.transcript_corrections_applied == 4
     assert recording.error_message is None
     events = Event.query.filter_by(recording_id=recording.id).all()
     assert [(e.title, e.start_datetime, e.attendees) for e in events] == [
@@ -318,8 +342,8 @@ def test_a_canceled_translation_leaves_the_recording_alone():
     assert (recording.status, recording.transcription, recording.summary) == ('COMPLETED', TRANSCRIPT, SUMMARY)
 
 
-@pytest.mark.parametrize('job_type', ['stitch', 'merge'])
-def test_assembly_jobs_are_not_canceled(job_type):
+@pytest.mark.parametrize('job_type', ['stitch', 'merge', 'ingest_upload'])
+def test_jobs_that_still_have_to_produce_the_audio_are_not_canceled(job_type):
     recording = _recording()
     job = _job(recording, job_type=job_type, status='queued')
     response = _cancel(recording.user_id, job.id)
@@ -341,7 +365,8 @@ def test_another_user_gets_403_and_a_missing_job_404():
     assert _cancel(recording.user_id, 987654321).status_code == 404
 
 
-def test_an_administrator_may_cancel_an_active_job_but_not_remove_a_finished_one():
+def test_an_administrator_may_cancel_an_active_job_and_remove_a_finished_one():
+    """The rule of src/services/job_actions.py: the owner, or a full administrator."""
     recording = _recording()
     running = _job(recording, status='processing')
     done = _job(_recording(db.session.get(User, recording.user_id), status='COMPLETED'),
@@ -351,8 +376,8 @@ def test_an_administrator_may_cancel_an_active_job_but_not_remove_a_finished_one
     try:
         assert _cancel(admin_id, running.id).status_code == 202
         assert _fresh(ProcessingJob, running.id).cancel_requested_at is not None
-        assert _cancel(admin_id, done.id).status_code == 403
-        assert _exists(done.id) is not None
+        assert _cancel(admin_id, done.id).status_code == 200
+        assert _exists(done.id) is None
     finally:
         # SHARED-DB: other files count the administrators.
         db.session.rollback()
@@ -474,11 +499,11 @@ def _run_transcription(job, connector, tmp_path, *, chunks=0, converted=None, on
          patch('src.services.transcription.get_connector', return_value=connector), \
          patch.object(proc, 'is_video_file', return_value=False), \
          patch.object(proc, 'convert_if_needed', return_value=conversion), \
-         patch.object(proc, 'client', MagicMock()), \
+         patch.object(proc.llm_config, 'is_configured', return_value=True), \
          patch.object(proc, 'ENABLE_INQUIRE_MODE', False), \
          patch.object(proc, 'ENABLE_AUTO_EXPORT', False), \
          patch.object(proc.time, 'sleep'), \
-         patch.object(proc.transcription_tracker, 'check_budget', return_value=(True, 0, None)), \
+         patch.object(proc.budget, 'check_budget', return_value=(True, 0, None)), \
          patch.object(proc.transcription_tracker, 'record_usage', side_effect=on_usage) as usage, \
          patch.object(proc, 'generate_title_task') as title, \
          patch.object(proc, 'generate_summary_only_task') as summary, \
@@ -625,7 +650,7 @@ def test_a_summary_canceled_before_the_llm_call_puts_the_summary_back(notices):
         _mark(job_id)                                # while the prompt is built
         return real_prompt(*args, **kwargs)
 
-    with patch.object(proc, 'client', MagicMock()), \
+    with patch.object(proc.llm_config, 'is_configured', return_value=True), \
          patch.object(proc, 'build_summary_prompt', side_effect=prompt_then_cancel), \
          patch.object(proc, 'call_llm_completion') as llm:
         job_queue._process_job(claimed)
@@ -649,7 +674,7 @@ def test_a_summary_canceled_during_the_llm_call_drops_the_reply(notices):
         reply.choices[0].finish_reason = 'stop'
         return reply
 
-    with patch.object(proc, 'client', MagicMock()), \
+    with patch.object(proc.llm_config, 'is_configured', return_value=True), \
          patch.object(proc, 'call_llm_completion', side_effect=llm) as call:
         job_queue._process_job(claimed)
     assert call.called
@@ -777,11 +802,34 @@ def test_a_canceled_conversion_queues_no_transcription(notices):
     _assert_no_notice(notices)
 
 
-def test_the_conversion_checks_for_a_cancel_before_it_queues_the_transcription():
-    import inspect
-    from src.services import upload_conversion
-    source = inspect.getsource(upload_conversion.convert_uploaded_recording)
-    assert source.index('check_cancel()') < source.index("job_type='transcribe'")
+def test_a_cancel_during_the_real_conversion_queues_no_transcription(notices):
+    """The conversion itself, not a stand-in: the cancel arrives while the
+    stored file is read, and the job stops before the transcription is queued."""
+    from src.services.storage import get_storage_service
+    name = f'cancel_{uuid.uuid4().hex[:8]}.wav'
+    recording = _recording()
+    recording.audio_path = f'local://{name}'
+    db.session.commit()
+    path = get_storage_service().resolve_local_filesystem_path(recording.audio_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(b'\0' * 64)
+    job = _job(recording, job_type='convert', status='queued', is_new_upload=True,
+               params=json.dumps({'trim_applied': True}))
+    claimed = _claim(job.id, ['convert'], queue='convert')
+
+    def duration_while_canceled(*args, **kwargs):
+        _mark(job.id)
+        return 1.0
+
+    try:
+        with patch('src.utils.ffprobe.get_duration', side_effect=duration_while_canceled):
+            job_queue._process_job(claimed)
+        assert ProcessingJob.query.filter_by(recording_id=recording.id, job_type='transcribe').count() == 0
+        assert _fresh(Recording, recording.id).status == 'FAILED'
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def test_the_cancel_log_lines_hold_ids_only(caplog, tmp_path):

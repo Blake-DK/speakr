@@ -6,9 +6,9 @@ When something goes wrong with Speakr, this guide helps you identify and resolve
 
 ### Container Won't Start
 
-When your Docker container refuses to start or immediately exits, the problem usually lies in your configuration. Check your [environment file](getting-started.md#step-3-configure-your-transcription-service) first - a single typo in API keys or mismatched quotes can prevent startup. Review the [installation guide](getting-started/installation.md) for proper setup. Run `docker compose logs app` to see the actual error messages. Common culprits include port conflicts (another service using 8899), missing volume mounts, or incorrect file permissions on your data directory.
+When your Docker container refuses to start or immediately exits, the problem usually lies in your configuration. Check your [environment file](getting-started.md#step-3-configure-your-api-keys) first - a single typo in API keys or mismatched quotes can prevent startup. Review the [installation guide](getting-started/installation.md) for proper setup. Run `docker compose logs app` to see the actual error messages. Common culprits include port conflicts (another service using 8899), missing volume mounts, or incorrect file permissions on your data directory.
 
-If you see database connection errors, ensure your database file has proper permissions. The container runs as a specific user and needs read/write access to the data directories. On Linux systems, you might need to adjust ownership with `chown -R 1000:1000 ./uploads ./instance`.
+If you see database connection errors, ensure your database file has proper permissions. The stock image runs as root (it sets no user) and needs read/write access to the data directories. If you run the container as another user, adjust ownership on Linux with `chown -R 1000:1000 ./uploads ./instance`, using that user's ids.
 
 ### "table user_new already exists" on Startup (Fixed in v0.10.5-alpha)
 
@@ -34,7 +34,20 @@ Two proxy settings produce this. The proxy may strip the Referer header, either 
 
 If you can't sign in with your [admin credentials](getting-started.md#step-4-configure-admin-account), first verify you're using the exact username and password from your environment file. For user management issues, see the [admin guide](admin-guide/user-management.md). These are case-sensitive and must match exactly. Check the Docker logs for admin user creation messages - you should see "Admin user created successfully" during first startup.
 
-Sometimes the admin user creation fails silently if the password doesn't meet requirements. Ensure your admin password is at least 8 characters long. If the admin user wasn't created, you might need to remove the database file and restart the container to trigger initialization again.
+Admin creation reports why it failed when the variables are present: `scripts/docker_create_admin.py` checks `ADMIN_USERNAME`, `ADMIN_EMAIL` and `ADMIN_PASSWORD`, prints the reason when one is invalid, and exits nonzero, at which point the entrypoint stops startup. When one of the three is empty, however, the entrypoint skips admin creation entirely, so the log has no admin line and the app can start without an admin account. `docker compose logs app` is the first place to look in either case.
+
+Check the following before changing anything:
+
+1. If the log shows `Creating admin user using environment variables...`, the script prints its two header lines next and the reason after them: a username shorter than 3 or longer than 20 characters (the admin dashboard accepts 2, but the container bootstrap script requires at least 3), an invalid email address, or a password shorter than 8 characters.
+2. Confirm what the container receives, quoting included. This works while the container is stopped because it runs a one-off container with the same environment and volumes: `docker compose run --rm --no-deps --entrypoint python app -c "import os; print('username:', repr(os.environ.get('ADMIN_USERNAME'))); print('email:', repr(os.environ.get('ADMIN_EMAIL'))); print('password length:', len(os.environ.get('ADMIN_PASSWORD') or ''))"`. A missing value, a leading space or an unexpected quote shows up here.
+3. Fix the value in `.env`, then start the container again: `docker compose up -d`. The entrypoint reruns the script on every start, so a corrected value is picked up without touching the database. To run only the script, use `docker compose run --rm --no-deps --entrypoint python app scripts/docker_create_admin.py`. A username or email that already exists is reported and left unchanged.
+4. Confirm the log says `Admin user created successfully!`.
+
+Do not delete the database to retry initialization. It also holds every recording, transcript and account, and deleting it cannot fix a missing or malformed credential. If data was already lost some other way, restore the database and uploads from a [backup](getting-started/installation.md#backup-strategy) instead of starting over.
+
+### "Something Went Wrong (Reference ...)"
+
+An unexpected server error is shown with an eight-character reference, for example `Something went wrong (reference 3fa9c21e).` The details are left out of the message because they can include database addresses, file paths or settings. The cause is in the Speakr log under the same reference: run `docker compose logs app | grep 3fa9c21e` to see the error and its traceback.
 
 ## Transcription Problems
 
@@ -53,6 +66,8 @@ When recordings stay in "pending" or "queued" status indefinitely, check these c
 ### Transcription Fails Immediately
 
 A failed transcription is shown in place of the transcript, with the cause, a hint and a **Reprocess transcription** button. **Technical details** opens the error message returned by the transcription service; when you report a problem, copy it with the button beside it.
+
+The message "No default transcription model is configured" means that no entry is marked **Default** under **Admin -> System settings -> Transcription models** and that `.env` configures no transcription service. The administration page shows a notice in this state, and the log has the same error from the start of the app. Add a model and mark it as default, or set the transcription variables in `.env`, then reprocess the recording. See [Transcription without environment variables](admin-guide/model-configuration.md#transcription-without-environment-variables).
 
 Quick failures usually indicate API authentication problems. Double-check your API keys in the environment file. Remember that OpenAI and OpenRouter use different key formats. OpenAI keys start with "sk-" while OpenRouter keys look different. Ensure you're using the right key for your configured service.
 
@@ -77,6 +92,8 @@ With a WhisperX ASR service of version 0.5.0 or later, the audio is submitted as
 
 While a job runs, its status and stage are logged as `ASR job <id>: running ...`. A job that outlasts the ASR timeout fails with `ASR job <id> timed out`; raise the timeout as described under [ASR Timeout on Long Recordings](#asr-timeout-on-long-recordings).
 
+If a transcription fails with `requires an API key` or `did not accept the API key`, see [The API Key Is Required or Not Accepted](admin-guide/whisperx-setup.md#the-api-key-is-required-or-not-accepted).
+
 If transcriptions fail or stall only on the asynchronous path, return to the synchronous request: set `ASR_ASYNC_JOBS=false` in `.env` and restart the container, or turn off `asr_async_jobs` in Admin > System Settings. A job that was saved while the asynchronous path was in use is deleted from the service at the next attempt.
 
 ### No Waveform in the Segment Editor
@@ -95,7 +112,7 @@ Transcription accuracy depends heavily on audio quality. Background noise, multi
 
 Language mismatches cause poor results too. If you've set a specific transcription language in settings but upload audio in a different language, accuracy suffers. Either set the correct language or leave it blank for auto-detection.
 
-For domain-specific terminology, brand names, or acronyms that keep getting misspelled, use the [custom vocabulary (hotwords) and initial prompt](features.md#custom-vocabulary--transcription-hints) features. Set these per-upload in Advanced ASR Options, or configure them on your tags, folders, or user defaults for automatic application. See the [FAQ entry](faq.md#certain-specialized-words-dont-get-transcribed-properly-how-do-i-fix-this) for practical guidance.
+For domain-specific terminology, brand names, or acronyms that keep getting misspelled, use the [custom vocabulary (hotwords) and initial prompt](features.md#custom-vocabulary-transcription-hints) features. Set these per-upload in Advanced ASR Options, or configure them on your tags, folders, or user defaults for automatic application. See the [FAQ entry](faq.md#certain-specialized-words-dont-get-transcribed-properly-how-do-i-fix-this) for practical guidance.
 
 For recordings with multiple speakers, using the [ASR endpoint with speaker diarization](features.md#speaker-diarization) dramatically improves usability. Learn how to [identify speakers](user-guide/transcripts.md#speaker-identification) after transcription, even if the raw transcription accuracy is similar.
 
@@ -192,7 +209,7 @@ Clear your browser cache if the interface gradually becomes slower over time. Sp
 
 If the interface shows blank panels or raw translation keys (console messages like `Translation not found for key: ...`) right after upgrading the Docker image, your browser is serving cached assets from the previous version against the new pages. Clear the site data for your Speakr domain (in Chrome: DevTools → Application → Storage → Clear site data), or unregister the service worker and hard refresh.
 
-From v0.10.3-alpha onward this heals itself: each release installs a service worker with its own cache, the address of every script, stylesheet and translation file carries the release, and pages are never stored, so an image upgrade can no longer strand a stale app shell. Upgrades from versions before v0.10.3-alpha may still need the one-time manual clear described above.
+From v0.10.3-alpha onward this heals itself: each release installs a service worker with its own cache, the address of every script, stylesheet and translation file carries the release, and pages are never stored, so an image upgrade can no longer strand a stale app shell. In a built release, a file requested with the release in its address is kept by the browser for 30 days without revalidation (`Cache-Control: public, max-age=2592000, immutable`), and the content-hashed files of the JavaScript bundle for one year; with `STATIC_IMMUTABLE_CACHE=false`, the files with the release in their address are revalidated on every load again, which is the setting for an installation whose static files are patched or mounted without a version change. Upgrades from versions before v0.10.3-alpha may still need the one-time manual clear described above.
 
 ### App Unresponsive While Media Plays or Chats Stream
 
@@ -204,13 +221,41 @@ Since v0.10.4-alpha the stock image runs threaded gunicorn workers (3 processes 
 
 If a chat or Inquire response stops abruptly with a note that the output token limit was reached, the model hit the configured `CHAT_MAX_TOKENS` ceiling (default 2000). This is common with reasoning models, whose hidden reasoning tokens share the same budget as the visible answer. Ask the model to continue from where it stopped, raise `CHAT_MAX_TOKENS` in your `.env`, or lower the model's reasoning effort with `TEXT_MODEL_EXTRA_BODY` (or `CHAT_MODEL_EXTRA_BODY` for a separate chat model), as described in [Provider-Specific Request Parameters](admin-guide/model-configuration.md#provider-specific-request-parameters). Before v0.10.3-alpha these truncated responses were displayed as if they had completed normally; they are now flagged explicitly.
 
+### "System message must be at the beginning" from the language model
+
+Some chat templates accept a system message only as the first message of a request. Stock Qwen 3.5, 3.6 and 3.8 on vLLM are examples. A chat or Inquire request with a later system message, such as the note about citation numbers after an answer with sources, is refused by such a server with status 400 and the text `System message must be at the beginning.`
+
+A request that is refused with this text is repeated once automatically. In the repeated request, system messages directly after the first are joined to the first, and every other later system message is sent as a user message that starts with the line `[System note]`. The model and its server are then remembered until the next restart, and later requests to that model are sent in this form from the first attempt. One line at INFO level in the log names the model when this mode is turned on.
+
+To send the messages in this form from the first request for every model, turn on `fold_system_messages` in System Settings or set `FOLD_SYSTEM_MESSAGES=true` in `.env`. With the setting off, the messages of all other models are sent unchanged.
+
 ### Speaker Identification Not Working
 
-[Speaker diarization](features.md#speaker-diarization) requires the [ASR endpoint](getting-started.md#option-b-custom-asr-endpoint-configuration), not standard Whisper API. Configure speaker settings in [system settings](admin-guide/system-settings.md). Verify you've configured ASR settings correctly in your environment file. The ASR_BASE_URL should point to a valid ASR service that supports diarization.
+[Speaker diarization](features.md#speaker-diarization) requires a backend that supports it, such as the [ASR endpoint](getting-started.md#transcription-service) or OpenAI's `gpt-4o-transcribe-diarize` model, not the standard Whisper API. Configure speaker settings in [system settings](admin-guide/system-settings.md). Verify you've configured ASR settings correctly in your environment file. The ASR_BASE_URL should point to a valid ASR service that supports diarization.
 
 Even with ASR enabled, you must explicitly request diarization when uploading or reprocessing recordings. Speakr should do this by default, but user settings may override this behavior. Check the speaker count settings - if you set min and max speakers to 1, diarization effectively disables. Use reasonable ranges like 2-6 speakers for most recordings.
 
-After transcription, speakers appear as generic labels (SPEAKER_01, etc.). You must manually [identify speakers](user-guide/transcripts.md#speaker-identification) by clicking the labels and assigning names. Manage your [speaker library](user-guide/settings.md#speakers-management-tab) in account settings.
+After transcription, speakers appear as generic labels (SPEAKER_01, etc.). You must manually [identify speakers](user-guide/transcripts.md#speaker-identification) by clicking the labels and assigning names. Manage your [speaker library](user-guide/settings.md#speakers-tab) in account settings.
+
+### Several Saved Speakers With the Same Name
+
+In v0.12.7 and earlier, with the SQLite database, a saved speaker whose name has a capital letter outside the English alphabet (for example "Иван", "Élodie" or "Östen") was not found by its own name. Each time that name was saved in a recording, another speaker with the same name was created, and no voice sample was stored for it. Later releases find the speaker. The speakers created before stay in the [Speakers tab](user-guide/settings.md#speakers-tab) until they are merged.
+
+A user can merge them by hand with **Merge speakers**. An administrator can merge them for all users with a command in the container. Without `--apply` the command changes nothing and prints what it would merge:
+
+```bash
+docker compose exec app python scripts/merge_duplicate_speakers.py
+```
+
+Each group in the output is one name of one user: the speaker that is kept, then the speakers merged into it, with their ids, voice sample counts and use counts. The speaker with the most voice samples is kept, then the one used most often, then the oldest. Names are compared without regard to case, as Speakr does when a name is saved, so "John Smith" and "john smith" are one group as well. Speakers of different users are never merged, and diarization labels such as `SPEAKER_00` are not touched.
+
+To merge, [back up the database](getting-started/installation.md#backup-strategy) first, then run the command with `--apply`. A merge cannot be undone.
+
+```bash
+docker compose exec app python scripts/merge_duplicate_speakers.py --apply
+```
+
+The voice samples and snippets of the merged speakers move to the kept speaker, the use counts are added, and the recordings show the name of the kept speaker. `--user` with a user id or a username limits the command to one user. The command can run while Speakr is running, and a second run finds nothing to merge.
 
 ### PyTorch 2.6 Weights Loading Error (WhisperX ASR Service)
 
@@ -268,7 +313,7 @@ If WhisperX only shows "UNKNOWN_SPEAKER" instead of numbered speakers (SPEAKER_0
 
 2. **Missing or invalid HF_TOKEN**: The ASR container needs a valid HuggingFace token to download the diarization models. Ensure your `HF_TOKEN` environment variable is set in the ASR container configuration.
 
-3. **ASR_DIARIZE not enabled**: While this should be automatic when `USE_ASR_ENDPOINT=true`, explicitly set `ASR_DIARIZE=true` in your Speakr .env file if speakers aren't being detected.
+3. **ASR_DIARIZE not enabled**: `ASR_BASE_URL` enables ASR mode automatically, and diarization is on by default for ASR endpoints, but you can set `ASR_DIARIZE=true` explicitly in your Speakr .env file if speakers aren't being detected.
 
 4. **Docker networking issues**: If using the Speakr and ASR webservice containers in the same docker-compose, containers must communicate via service names (e.g., `http://whisper-asr:9000`), not localhost or external IPs.
 
@@ -286,17 +331,17 @@ This is a Docker limitation on macOS - GPU passthrough isn't supported because D
 
 ### Sharing Links Don't Work
 
-[Sharing](user-guide/sharing.md) requires your Speakr instance to be accessible from the internet with HTTPS. See [sharing requirements](user-guide/sharing.md#requirements-for-sharing) and [security considerations](user-guide/sharing.md#security-and-privacy-considerations). Local installations or non-SSL setups cannot generate working share links. The share button will be disabled or show an error explaining the requirements.
+Creating a [share link](user-guide/sharing.md) needs three things: public sharing enabled by the administrator, permission on your account to share publicly, and an HTTPS address for the instance. Speakr checks the scheme of `APP_BASE_URL` when it is set, and otherwise requires the request that creates the link to arrive over HTTPS. See [sharing requirements](user-guide/sharing.md#requirements-for-sharing) and [security considerations](user-guide/sharing.md#security-and-privacy-considerations). Without HTTPS the share dialog is unavailable or the API answers `403` with `https_required`.
 
-If your instance meets the requirements but shares still fail, check that your configured URL in the environment matches reality. Mismatched URLs cause share links to point to the wrong location. The URL must be exactly what external users will use to access your instance.
+Speakr does not check that the instance is reachable from the internet. A link that is created successfully still only opens for a recipient whose browser can reach the address in it, so a link from a LAN-only instance works on that network and nowhere else. If creation succeeds but recipients cannot open the link, check that the configured URL in `APP_BASE_URL` matches the address people actually use, including the scheme, and that the deployment itself is reachable from where they are. An expired link, and a link whose owner lost the permission to share publicly or whose instance has public sharing turned off, answers "not found" by design.
 
-### Inquire Mode Returns No Results
+### Ask Ambrose Returns No Results
 
 [Semantic search](user-guide/inquire-mode.md) requires the embedding model to be properly installed and initialized. Check the [Vector Store tab](admin-guide/vector-store.md) in admin settings and review [vector store troubleshooting](admin-guide/vector-store.md#troubleshooting-common-issues) - it should show "Available" status. If not, the sentence-transformers library might be missing or failed to load.
 
 All recordings need processing before they're searchable. The Vector Store tab shows how many recordings are processed versus pending. Use the process button to manually trigger embedding generation if automatic processing has stalled.
 
-Query formulation matters enormously. [Inquire Mode](user-guide/inquire-mode.md) understands context and meaning, not just keywords. Learn [effective search strategies](user-guide/inquire-mode.md#asking-effective-questions) in the user guide. Ask complete questions rather than typing isolated words. "What did we decide about the budget?" works better than just "budget decision".
+Query formulation matters enormously. [Ask Ambrose](user-guide/inquire-mode.md) understands context and meaning, not just keywords. Learn [effective search strategies](user-guide/inquire-mode.md#asking-effective-questions) in the user guide. Ask complete questions rather than typing isolated words. "What did we decide about the budget?" works better than just "budget decision".
 
 ## Additional Considerations
 
@@ -310,7 +355,7 @@ A separate [upload disclaimer](admin-guide/system-settings.md#upload-disclaimer)
 
 Speakr can run completely offline as all dependencies are built into the Docker image. For offline deployments, use local models via Ollama for [text generation](features.md#automatic-summarization) and ensure your ASR endpoint is hosted locally. The system will work without internet access once properly configured.
 
-**Inquire Mode (Semantic Search)**: If you use Inquire Mode with the default local embedding model (all-MiniLM-L6-v2, or any value configured via `EMBEDDING_MODEL`), the model is automatically cached in the persistent `instance/huggingface/` directory on first use. Run Speakr once with internet access to download the model, then it will load from cache on subsequent restarts and no further network access is required. Configurations that use `EMBEDDING_BASE_URL` to offload embeddings to an API provider naturally require network access to that provider on every request.
+**Ask Ambrose (Semantic Search)**: If you use Ask Ambrose with the default local embedding model (all-MiniLM-L6-v2, or any value configured via `EMBEDDING_MODEL`), the model is automatically cached in the persistent `instance/huggingface/` directory on first use. Run Speakr once with internet access to download the model, then it will load from cache on subsequent restarts and no further network access is required. Configurations that use `EMBEDDING_BASE_URL` to offload embeddings to an API provider naturally require network access to that provider on every request.
 
 ### Non-Docker Installation
 

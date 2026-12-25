@@ -1,17 +1,20 @@
 """ScriptBot instead of Speakr, in the files of the image.
 
-Run once by Dockerfile.studio over /app, as a file, so that nothing of the app
-is imported:
+Run once by the "Studio images" workflow over a copy of the repository, as a file,
+so that nothing of the app is imported; upstream's image is then built from that
+copy (STUDIO.md, "The name"):
 
-    python -I src/studio/rebrand.py /app            rewrite in place, print the report and keep
-                                                    it in /app/studio-rebrand.json
+    python -I src/studio/rebrand.py DIR             rewrite in place, print the report and keep
+                                                    it in DIR/studio-rebrand.json
     python -I src/studio/rebrand.py --dry-run DIR   the same report, nothing written
 
 Upstream's files in this repository stay as upstream wrote them: every upstream
 release merges, and upstream's own tests keep reading the text they expect. The
-rewrite runs over the copy in the image, so the asset version (a hash of
-static/, src/studio/asset_version.py) changes with it, and the tests inside the
-"Studio images" workflow see the files as they are served.
+rewrite comes before the build and not after it, because upstream's Dockerfile
+bundles the page scripts into static/dist/ under names made from their content:
+a script changed afterwards would keep its old name in every browser. The asset
+version (a hash of static/, src/studio/asset_version.py) changes with it too, and
+the tests inside the workflow see the files as they are served.
 
 Two kinds of change:
 
@@ -59,7 +62,7 @@ REPORT_NAME = 'studio-rebrand.json'
 # letter, digit, _, - or a property ".x"); in a German compound noun (Speakr-Konto, but not
 # the webhook header names Speakr-Signature and the like, nor Speakr-cache-); in the German
 # genitive (Speakrs). The compound and the genitive keep their ending: ScriptBot-Konto.
-HEADER_WORDS = ('Signature', 'Attempt', 'Delivery', 'Event', 'Timestamp')
+HEADER_WORDS = ('Signature', 'Attempt', 'Delivery', 'Event', 'Timestamp', 'Version')
 NAME_RE = re.compile(
     r'(?<![\w.$/-])Speakr'
     r'(?:(?![\w-])(?!\.\w)'
@@ -74,8 +77,11 @@ ANY_RE = re.compile(r'Speakr')
 PYTHON_FILES = (
     'src/services/email.py',
     'src/utils/assistant_name.py',
+    'src/utils/system_settings.py',
     'src/api/api_v1.py',
+    'src/api/api_v1_parity.py',
     'src/api/auth.py',
+    'src/services/meeting_bots/service.py',
     'src/services/voice_embedding_check.py',
     'src/file_exporter.py',
     'src/utils/localization.py',
@@ -131,21 +137,36 @@ EDITS = (
     Edit("About: Speakr's GitHub, Docker Hub and documentation links give way to the licence line",
          ['templates/account.html'],
          r'<!-- Project Links -->\s*<div class="bg-\[var\(--bg-secondary\)\][^"]*">\s*'
-         r'<h3[^>]*data-i18n="aboutPage\.projectLinks"[^>]*>.*?</h3>\s*<div class="grid[^"]*">.*?</a>\s*</div>\s*</div>',
+         r'<h3[^>]*data-i18n="aboutPage\.projectLinks"[^>]*>.*?</h3>\s*<div class="grid[^"]*">.*?</a>\s*</div>\s*'
+         r'<p class="mt-4">\s*<a href="[^"]*third_party_notices[^"]*".*?</a>\s*</p>\s*</div>',
          "{% include 'studio/about_licence.html' %}"),
     Edit("Transcript templates: the help link into Speakr's documentation site goes",
          ['templates/account.html'],
          r'<!-- Documentation Link -->\s*<div class="mt-8 text-center">\s*'
          r'<a href="https://murtaza-nasir\.github\.io/speakr/user-guide/transcript-templates/".*?</a>\s*</div>',
          ''),
-    Edit("Page feet: Speakr's version goes from the version line",
-         ['templates/account.html', 'templates/admin.html'],
-         r'`Speakr \$\{data\.version\} © \{\{ now\.year \}\}`',
-         '`{name} © {{ now.year }}`'),
-    Edit('About: the studio release that runs instead of Speakr\'s version',
+    Edit("Account: an administrator's help link into Speakr's documentation site goes",
          ['templates/account.html'],
+         r'\s*<a href="https://murtaza-nasir\.github\.io/speakr/admin-guide/[^"]*"[^>]*'
+         r'data-i18n="account\.localVoiceVectorsAdminLink">.*?</a>',
+         ''),
+    Edit("System settings: the help link into Speakr's documentation site goes",
+         ['templates/admin.html'],
+         r'\s*<a v-if="localVoiceStatus\.guide" href="https://murtaza-nasir\.github\.io/speakr/.*?</a>',
+         ''),
+    Edit("Page feet: Speakr's version goes from the version line",
+         ['static/js/modules/utils/system-info.js'],
+         r'`Speakr \$\{version\} © \$\{year\}`',
+         '`{name} © ${year}`'),
+    Edit('About: the studio release for the script that writes the version',
+         ['templates/account.html'],
+         r'<span id="system-version" ',
+         '<span id="system-version" data-studio-release="{{ studio_release }}" '),
+    Edit("About: the studio release that runs instead of Speakr's version",
+         ['static/js/account/main.js'],
          r"document\.getElementById\('system-version'\)\.textContent = data\.version;",
-         "document.getElementById('system-version').textContent = {{ studio_release|tojson }} || data.version;"),
+         "document.getElementById('system-version').textContent = "
+         "document.getElementById('system-version').dataset.studioRelease || data.version;"),
     Edit("Share page: the foot holds one small Source code link and nothing else of Speakr's",
          ['templates/share.html'],
          r'(<footer class="[^"]*">)\s*<div class="max-w-4xl mx-auto flex[^"]*">\s*<div class="flex items-center gap-2">\s*'

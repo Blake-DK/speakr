@@ -34,7 +34,7 @@ The CLA allows us to:
 
 **By submitting a pull request to this repository, you agree to the terms of our [Contributor License Agreement](CLA.md).**
 
-Please review the [CLA document](CLA.md) before submitting your contribution. When you open a PR, our bot will post a reminder about the CLA terms.
+Please review the [CLA document](CLA.md) before submitting your contribution. The statement is also in the template for the description of a pull request, and a reminder about the CLA terms is posted on every open PR within about an hour.
 
 ### Contribution Process
 
@@ -221,6 +221,36 @@ Assert on the duplication itself, not on the lock's return value, and keep the w
 alive at the same time. Started one after another, each wins every election and the test
 passes while proving nothing.
 
+### Routes and Their Callers
+
+A route can be called by a browser session, an API token with some scopes, an SSO
+client, a person a recording is shared with, or nobody at all. No request may give its
+caller more than the caller already has, and no caller may change a row that is outside
+the scope of the token or the level of the share.
+
+`tests/test_route_rules.py` asks every registered route as each kind of caller and
+compares the database before and after. A new route is included without any change to the
+test. The test fails with the name of the route until `tests/route_rules_requests.py` has
+a request that succeeds. If a new route has an effect that the tables of the test do not
+permit, decide first whether the caller may have that effect. Extend the table only when
+the answer is yes.
+
+Each thing a request can do to a recording is an effect in the table of
+`src/services/recording_access.py`, for example `EDIT` or `SHARE_GROUP`. The table states
+who may cause the effect and which token scope it needs. A route names its effect when it
+asks for access with `authorized()`, `can()` or `decide()`, and every job type has its
+effect in `JOB_EFFECTS` in `src/services/job_actions.py`. The tests fail when a route
+changes a recording without the effect that includes the change.
+
+A handler checks what matters for the caller it was written for. A web handler does not
+look at token scopes, because a browser session has all of them. Before you call a
+handler from another module, read what it checks and what it leaves to its caller:
+ownership, share level, scopes, CSRF protection, and the text of error messages. Then add
+the call to the table in `tests/test_reused_handlers.py`, with a test for each point.
+
+A release opens one area of the API at a time. The pull request that opens an area lists
+its routes, the callers of each route, and what each caller may change.
+
 ### Commit Message Guidelines
 
 Follow the format used in the project:
@@ -270,10 +300,21 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install --require-hashes --no-deps -r requirements.lock -r requirements-dev.lock   # the app and the test tools
 python scripts/download_offline_deps.py   # vendor JavaScript, CSS and fonts
 scripts/build_css.sh                      # static/css/tailwind.css (Linux x64/arm64)
-python src/app.py --debug
+python src/app.py --debug                 # the pages load the source modules of static/js
 ```
 
 The Tailwind stylesheet is compiled from the templates and scripts. After a change to the Tailwind classes in a template or script, run `scripts/build_css.sh` again, or keep `scripts/build_css.sh --watch` running. Only complete class names written out in the source are compiled; a class name assembled from parts at runtime (for example `bg-${color}-500`) is missing from the stylesheet.
+
+### JavaScript bundle
+
+The Docker image ships the page scripts as a bundle: `scripts/build_js.sh` runs a pinned esbuild binary (no Node.js) over the module entries of the pages and writes `static/dist/` (gitignored). The output has ES modules with code splitting, content-hashed file names, source maps, and esbuild's metafile as `static/dist/manifest.json`. The templates name an entry by its path under `static/js` with `js_module_url('app.modular.js')` and `js_module_preload('app.modular.js')` (`src/utils/js_bundle.py`).
+
+- Without `static/dist/manifest.json`, the pages load the source modules under `static/js` as `<name>?v=<version>`. A checkout without a build, and a dev container that mounts the tree, therefore need no build step: an edit to a module shows after a reload.
+- With a build in the tree, the pages load the bundle, and an edit shows only after `scripts/build_js.sh` runs again. Keep `scripts/build_js.sh --watch` running, delete `static/dist/`, or set `SPEAKR_JS_BUNDLE=false` to load the source modules.
+- A new page entry goes into the `ENTRIES` list of `scripts/build_js.sh` and is named in its template with `js_module_url()`. `tests/test_js_bundle.py` checks that both lists match.
+- A feature that is used only after a click (the segment editor) is imported with `import()`, so the bundle keeps it in a chunk of its own that loads on first use.
+- The hashed files are served with `Cache-Control: public, max-age=31536000, immutable`, and the service worker answers them from its cache first.
+- The esbuild version and the SHA-256 of each arch package are pinned in `scripts/build_js.sh` and in the js-stage of the `Dockerfile`; a change of the pin updates both places.
 
 ### Dependencies
 
@@ -287,7 +328,7 @@ Every Python package, including the dependencies of dependencies, is pinned with
 
 ## What Happens After You Submit a PR?
 
-1. **CLA Reminder**: Our bot posts a reminder about the CLA terms (by submitting, you've accepted them)
+1. **CLA Reminder**: A reminder about the CLA terms is posted on your PR (by submitting, you've accepted them)
 2. **Automated Tests**: CI/CD pipeline runs (if configured)
 3. **Code Review**: Maintainers review your code
 4. **Feedback**: You may be asked to make changes

@@ -206,6 +206,7 @@
     <script src="{{ url_for('static', filename='vendor/js/purify.min.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/markdown-safe.js', v=app_version) }}"></script>
     {% include 'includes/i18n_bootstrap.html' %}
+    <script src="{{ url_for('static', filename='js/server-instant.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/i18n.js', v=app_version) }}"></script>
     <!-- Service worker registration, and what is removed from the browser at sign-out -->
     <script src="{{ url_for('static', filename='js/service-worker-client.js', v=app_version) }}" data-register></script>
@@ -417,12 +418,15 @@
     </div>
 
     <!-- CSRF Token Management -->
+    <script src="{{ url_for('static', filename='js/csrf-core.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/csrf-refresh.js', v=app_version) }}"></script>
     
     <!-- Shared Components -->
     <script src="{{ url_for('static', filename='js/shared-components.js', v=app_version) }}"></script>
     
-    <!-- Inquire Mode Vue App -->
+    <!-- Inquire Mode Vue App. Its modules (static/js/inquire-modules.js) are
+         preloaded when the bundle is built, so they load with the page. -->
+    {{ js_module_preload('inquire-modules.js') }}
     <script>
         const { createApp, ref, reactive, computed, onMounted, onUnmounted, nextTick } = Vue;
 
@@ -444,16 +448,14 @@
 
         document.addEventListener('DOMContentLoaded', async () => {
             await initializeI18n();
-            // Notifications for the shared header's user menu.
-            const { useNotifications } = await import('/static/js/modules/composables/notifications.js');
-            const { showToast } = await import('/static/js/modules/utils/toast.js');
-            const { responseWithQuestion } = await import('/static/js/modules/utils/chat-turn.js');
-            const { folderMarkColor } = await import('/static/js/modules/utils/colors.js');
-            // The shared Ambrose chat and its library filters (Ambrose 2b)
-            const { useAssistantChat } = await import('/static/js/modules/assistant/chat.js');
-            const { useSearchIn } = await import('/static/js/modules/assistant/search-in.js');
-            // Keyboard shortcuts: the keys of every page, and / for the question field
-            const { installPageShortcuts } = await import('/static/js/modules/utils/shortcut-help.js');
+            // The modules of the page (static/js/inquire-modules.js): the
+            // notifications of the header's user menu, the shared Ambrose
+            // chat and its library filters, and the keyboard shortcuts. The
+            // bundle of static/dist when it is built, else the source module.
+            const {
+                useNotifications, showToast, responseWithQuestion, folderMarkColor,
+                useAssistantChat, useSearchIn, installPageShortcuts,
+            } = await import("{{ js_module_url('inquire-modules.js') }}");
             
             const csrfToken = ref(document.querySelector('meta[name="csrf-token"]')?.getAttribute('content'));
             const i18nInstance = window.i18n;
@@ -721,25 +723,17 @@
                     
                     const formatDate = (dateString) => {
                         if (!dateString) return '';
-                        // meeting_date is naive UTC — parse via the instant
-                        // convention so the date renders in the viewer's timezone
-                        let s = dateString;
-                        if (typeof s === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
-                            s = s.replace(' ', 'T') + 'Z';
-                        }
-                        const date = new Date(s);
+                        // meeting_date is naive UTC — parse via the shared instant
+                        // convention so the date renders in the viewer's timezone.
+                        const date = window.SpeakrInstant.parseServerInstant(dateString);
                         return date.toLocaleDateString(window.i18n?.getIntlLocale?.());
                     };
 
-                    // For INSTANT timestamps (e.g. share created_at): backend sends
-                    // naive UTC, so append 'Z' to read it as UTC and render local.
+                    // For INSTANT timestamps (e.g. share created_at): parse naive
+                    // UTC via the shared convention so it renders in local time.
                     const formatInstant = (dateString) => {
                         if (!dateString) return '';
-                        let s = dateString;
-                        if (typeof s === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
-                            s = s.replace(' ', 'T') + 'Z';
-                        }
-                        const date = new Date(s);
+                        const date = window.SpeakrInstant.parseServerInstant(dateString);
                         return date.toLocaleDateString(window.i18n?.getIntlLocale?.()) + ' ' + date.toLocaleTimeString(window.i18n?.getIntlLocale?.(), { hour: '2-digit', minute: '2-digit' });
                     };
 

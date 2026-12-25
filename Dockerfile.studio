@@ -1,55 +1,90 @@
-# The studio image: upstream Speakr's lite image, built from this repository
-# with the unmodified upstream Dockerfile (so it already holds the studio
-# add-on's code), plus whatever the add-on needs on top. Built and published by
-# .github/workflows/studio-publish.yml; in short:
+# The studio image: upstream Speakr's lite image, built with the unmodified
+# upstream Dockerfile from a copy of this repository in which
+# src/studio/rebrand.py has written the app's name, plus whatever the add-on
+# needs on top. Built and published by .github/workflows/studio-publish.yml; in
+# short:
 #
-#   docker build --build-arg PRODUCTION=1 --build-arg LIGHTWEIGHT=1 -t speakr-base:lite .
+#   mkdir ../context && git archive HEAD | tar -x -C ../context
+#   python3 -I src/studio/rebrand.py ../context
+#   docker build --build-arg PRODUCTION=1 --build-arg LIGHTWEIGHT=1 -t speakr-base:lite ../context
 #   docker build -f Dockerfile.studio --build-arg BASE_IMAGE=speakr-base:lite -t speakr-studio .
 #
 # Keep upstream's Dockerfile untouched; changes for the add-on go here.
 
 ARG BASE_IMAGE=speakr-base:lite
-FROM ${BASE_IMAGE}
+# The base of upstream's image, the same digest as in upstream's Dockerfile
+# (tests/studio/test_image_recipe.py compares them).
+ARG PYTHON_IMAGE=python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+
+###############################################################################
+# Packages: upstream's image has no apt, pip or bash, and keeps none here
+# either. What the add-on needs is installed in this stage, on the same base,
+# and only the installed files are copied into the image.
+###############################################################################
+FROM ${PYTHON_IMAGE} AS packages
 
 # The system libraries WeasyPrint loads for the documents' PDF download: pango
 # (with harfbuzz and fontconfig) and one font family (DejaVu), so a PDF never
-# needs a font from anywhere else. The font cache is built here: the app runs
-# as a user without a writable home, so fontconfig cannot write a cache of its
-# own and would log an error on every PDF. A cache is valid only while each
-# font folder keeps the time it was made with, to the nanosecond, and an image
-# keeps times in whole seconds; the folders' times are rounded first, so the
-# cache is still valid in the shipped image (studio-publish.yml checks that).
-RUN apt-get update \
+# needs a font from anywhere else. /out gets the files of every package that
+# was added, the font settings their install scripts wrote, and dpkg's list, so
+# that the image's package inventory names them. A folder is written by its real
+# path (/usr/lib, not the link /lib), or the copy would replace the link.
+RUN dpkg-query -W -f='${binary:Package}\n' | sort > /tmp/before \
+    && apt-get update \
     && apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
        fontconfig fonts-dejavu-core \
-    && find /usr/share/fonts /usr/local/share/fonts -type d -exec touch -m -d "@$(date +%s)" {} + \
-    && fc-cache -f \
-    && rm -rf /var/lib/apt/lists/*
+    && dpkg-query -W -f='${binary:Package}\n' | sort > /tmp/after \
+    && comm -13 /tmp/before /tmp/after > /tmp/added \
+    && test -s /tmp/added \
+    && mkdir /out \
+    && xargs dpkg -L < /tmp/added | sort -u | while read -r path; do \
+         if [ -L "$path" ] || [ -f "$path" ]; then \
+           printf '%s/%s\n' "$(realpath "$(dirname "$path")")" "$(basename "$path")"; \
+         fi; \
+       done | sort -u > /tmp/files \
+    && tar -c -T /tmp/files | tar -x -C /out \
+    && cp -a --parents /etc/fonts /var/lib/dpkg /out
 
 # The add-on's own Python packages (requirements-studio.txt: python-pptx, anthropic,
 # weasyprint and what they need beyond upstream's lock), pinned and hash-checked like
 # upstream's.
 COPY requirements-studio.txt /tmp/requirements-studio.txt
-RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements-studio.txt \
-    && rm /tmp/requirements-studio.txt \
-    && python -c "import pptx, anthropic, weasyprint; weasyprint.HTML(string='<p>ok</p>').write_pdf()"
+RUN pip install --no-cache-dir --no-compile --prefix=/install --require-hashes --no-deps \
+        -r /tmp/requirements-studio.txt
 
+###############################################################################
+# The image
+###############################################################################
+FROM ${BASE_IMAGE}
+
+COPY --from=packages /out/ /
+COPY --from=packages /install /usr/local
+
+# The font cache is built here: the app runs as a user without a writable home,
+# so fontconfig cannot write a cache of its own and would log an error on every
+# PDF. A cache is valid only while each font folder keeps the time it was made
+# with, to the nanosecond, and an image keeps times in whole seconds; the
+# folders' times are rounded first, so the cache is still valid in the shipped
+# image (studio-publish.yml checks that).
+#
 # whisper/ is a separate service with its own image (whisper/Dockerfile.arc);
 # upstream's "COPY . ." picks it up, but the app does not use it.
-RUN rm -rf /app/whisper
+RUN ldconfig \
+    && find /usr/share/fonts /usr/local/share/fonts -type d -exec touch -m -d "@$(date +%s)" {} + \
+    && fc-cache -f \
+    && PYTHONDONTWRITEBYTECODE=1 python -c "import pptx, anthropic, weasyprint; weasyprint.HTML(string='<p>ok</p>').write_pdf()" \
+    && rm -rf /app/whisper
 
-# ScriptBot instead of Speakr, in the image's copy of upstream's files: the name
-# a person reads, the links to Speakr's GitHub and documentation, the version
-# line, the icons (src/studio/rebrand.py; the repository's copy stays as upstream
-# wrote it). It lists every file it changed in /app/studio-rebrand.json, and stops
-# the build when an upstream release has moved one of the places it edits.
 # STUDIO_RELEASE (set by studio-publish.yml) is the release the About tab shows
-# and the source link points at. Last, so that the layers above stay cached.
+# and the source link points at. STUDIO_APP_NAME is the name the files below
+# were written with: the build stops when rebrand.py has not run over the base
+# image's files, or ran with another name (/app/studio-rebrand.json is its list
+# of what it changed).
 ARG STUDIO_APP_NAME=ScriptBot
 ARG STUDIO_RELEASE=
 ENV STUDIO_APP_NAME=${STUDIO_APP_NAME} \
     STUDIO_RELEASE=${STUDIO_RELEASE}
-RUN python -I /app/src/studio/rebrand.py /app
+RUN python -I -c "import json, os; name = json.load(open('/app/studio-rebrand.json'))['name']; assert name == os.environ['STUDIO_APP_NAME'], name"
 
 LABEL org.opencontainers.image.title="Speakr with the studio add-on" \
       org.opencontainers.image.description="Speakr plus the studio add-on of this fork" \

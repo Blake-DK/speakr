@@ -17,8 +17,6 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-from flask import g, has_app_context
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -28,17 +26,12 @@ from src.models import (APIToken, Event, InternalShare, Recording, RecordingTag,
 from src.services import recording_changes as rc
 from src.utils.token_auth import hash_token
 
+from tests.support import LoginClient as _Client
+
 app.config["WTF_CSRF_ENABLED"] = False
 PAST = datetime(2020, 1, 1, 12, 0, 0)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEGMENTS = [{"speaker": "SPEAKER_00", "sentence": "Launch moves to Q3.", "start_time": 0.0, "end_time": 2.0}]
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        if has_app_context():
-            g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
 
 
 @pytest.fixture
@@ -372,3 +365,22 @@ def test_list_filters_updated_since_and_date_field(world):
     ordered = c.get("/api/v1/recordings?sort_by=updated_at&sort_order=desc", headers=_api(world)).get_json()
     stamps = [r["updated_at"] for r in ordered["recordings"]]
     assert stamps == sorted(stamps, reverse=True)
+
+
+# ------------------------------------------------------------ metadata limits (#624)
+
+def test_save_rejects_oversized_metadata(world):
+    from src.utils.metadata_limits import NOTES_MAX_CHARS
+    c = _session(world["me"])
+    with patch("src.api.recordings.export_recording"):
+        resp = c.post("/save", json={"id": world["rec"], "notes": "x" * (NOTES_MAX_CHARS + 1)})
+        assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+        resp = c.post("/save", json={"id": world["rec"], "summary": {"a": 1}})
+        assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+        with app.app_context():
+            assert db.session.get(Recording, world["rec"]).notes is None
+        resp = c.post("/save", json={"id": world["rec"], "title": "Sync", "participants": None,
+                                     "notes": "short note", "summary": None, "meeting_date": None})
+        assert resp.status_code == 200
+    with app.app_context():
+        assert db.session.get(Recording, world["rec"]).notes == "short note"

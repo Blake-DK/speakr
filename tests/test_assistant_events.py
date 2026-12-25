@@ -12,7 +12,7 @@ import os
 import secrets
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -129,8 +129,9 @@ def test_retrieval_stages_become_translated_steps():
 
 
 def test_agent_events_pass_through_unchanged():
-    raw = [sse({'context_usage': 3}), sse({'agent_step': {'id': 1, 'status': 'running'}}),
-           sse({'agent_summary': {'steps': 1, 'line': 'x', 'label': 'y'}}), sse({'end_of_stream': True})]
+    raw = ['data: {"context_usage": 3}\n\n', 'data: {"agent_step": {"id": 1, "status": "running"}}\n\n',
+           'data: {"agent_summary": {"steps": 1, "line": "x", "label": "y"}}\n\n',
+           'data: {"end_of_stream": true}\n\n']
     assert list(library_events(raw, 'en')) == raw
 
 
@@ -238,7 +239,7 @@ def _web_chat(uid, rec_id, reply, history=None):
         seen.update(kwargs)
         return _stream(reply)
 
-    with patch("src.api.recordings.chat_client", MagicMock()), \
+    with patch("src.services.llm_config.is_configured", return_value=True), \
             patch("src.api.recordings.call_chat_completion", side_effect=fake):
         c = app.test_client()
         with c.session_transaction() as sess:
@@ -271,7 +272,7 @@ def test_the_web_panel_sends_the_builders_prompt(world):
 
 
 def test_a_recipient_gets_their_own_notes_and_the_default_name(world):
-    with patch("src.api.recordings.has_recording_access", lambda recording, user: True):
+    with patch("src.services.recording_access.AccessContext.may_view", True):
         _, seen, _ = _web_chat(world["guest"], world["rec"], "ok")
     system = seen["messages"][0]["content"]
     assert "GUEST NOTE" in system and "OWNER SECRET NOTE" not in system

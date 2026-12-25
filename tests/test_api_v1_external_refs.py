@@ -8,82 +8,25 @@ SHARED-DB: users, tokens, tags, folders, shares, webhooks, recordings and
 stored media are removed afterwards.
 """
 
-import io
 import json
 import os
-import secrets
 import sys
-from contextlib import contextmanager
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app, db
-from src.models import (APIToken, Folder, InternalShare, Recording, RecordingExternalRef, RecordingTag, Tag,
-                        User, Webhook, WebhookDelivery)
-from src.utils.token_auth import hash_token
+from src.models import Recording, RecordingExternalRef, Webhook, WebhookDelivery
 
 EVENT = {"system": "mailr", "kind": "event", "ref": "5f1c@example.com@2026-10-06T15:00:00Z",
          "url": "https://mail.example.com/calendar/event/5f1c", "label": "Weekly sync (6 Oct)"}
 
 
-@pytest.fixture
-def world():
-    with app.app_context():
-        s = secrets.token_hex(4)
-        owner = User(username=f"xr_{s}", email=f"xr_{s}@local.test", password="x")
-        guest = User(username=f"xrg_{s}", email=f"xrg_{s}@local.test", password="x")
-        db.session.add_all([owner, guest])
-        db.session.commit()
-        rec = Recording(user_id=owner.id, title="Sync", status="COMPLETED", original_filename="s.wav")
-        mine = Tag(name=f"mine-{s}", user_id=owner.id)
-        theirs = Tag(name=f"theirs-{s}", user_id=guest.id)
-        folder = Folder(name=f"f-{s}", user_id=owner.id)
-        db.session.add_all([rec, mine, theirs, folder])
-        db.session.commit()
-        db.session.add(InternalShare(recording_id=rec.id, owner_id=owner.id, shared_with_user_id=guest.id, can_edit=True))
-        tokens = {}
-        for who in (owner, guest):
-            p = f"tok-{secrets.token_urlsafe(16)}"
-            db.session.add(APIToken(user_id=who.id, token_hash=hash_token(p), name="xr"))
-            tokens[who.id] = p
-        db.session.commit()
-        ids = dict(owner=owner.id, guest=guest.id, rec=rec.id, mine=mine.id, theirs=theirs.id, folder=folder.id,
-                   tokens=tokens)
-    with patch("src.app.ENABLE_INTERNAL_SHARING", True):
-        yield ids
-    with app.app_context():
-        db.session.rollback()
-        users = [ids["owner"], ids["guest"]]
-        recs = [r.id for r in Recording.query.filter(Recording.user_id.in_(users))]
-        from src.services.storage import get_storage_service
-        for r in Recording.query.filter(Recording.id.in_(recs)):
-            if r.audio_path:
-                try:
-                    get_storage_service().delete(r.audio_path, missing_ok=True)
-                except Exception:
-                    pass
-        RecordingExternalRef.query.filter(RecordingExternalRef.user_id.in_(users)).delete(synchronize_session=False)
-        RecordingTag.query.filter(RecordingTag.recording_id.in_(recs)).delete(synchronize_session=False)
-        InternalShare.query.filter(InternalShare.recording_id.in_(recs)).delete(synchronize_session=False)
-        hooks = [w.id for w in Webhook.query.filter(Webhook.user_id.in_(users))]
-        WebhookDelivery.query.filter(WebhookDelivery.webhook_id.in_(hooks)).delete(synchronize_session=False)
-        Webhook.query.filter(Webhook.id.in_(hooks)).delete(synchronize_session=False)
-        from src.models import ProcessingJob
-        ProcessingJob.query.filter(ProcessingJob.recording_id.in_(recs)).delete(synchronize_session=False)
-        Recording.query.filter(Recording.id.in_(recs)).delete(synchronize_session=False)
-        Tag.query.filter(Tag.user_id.in_(users)).delete(synchronize_session=False)
-        Folder.query.filter(Folder.user_id.in_(users)).delete(synchronize_session=False)
-        APIToken.query.filter(APIToken.user_id.in_(users)).delete(synchronize_session=False)
-        User.query.filter(User.id.in_(users)).delete(synchronize_session=False)
-        db.session.commit()
+from tests.api_v1_external_refs_support import world, _h, _no_media_tools, _upload  # noqa: F401  (fixture)
 
 
-def _h(world, who="owner"):
-    return {"Authorization": f"Bearer {world['tokens'][world[who]]}"}
 
 
 def _url(world, suffix=""):
@@ -186,30 +129,8 @@ def test_a_ref_change_moves_updated_at_and_fires_a_webhook(world):
 
 # ------------------------------------------------------------ upload
 
-@contextmanager
-def _no_media_tools():
-    def _convert(filepath, **kwargs):
-        r = MagicMock()
-        r.output_path = filepath
-        r.was_converted = r.was_compressed = False
-        r.original_codec = r.final_codec = "opus"
-        r.size_reduction_percent = 0.0
-        return r
-    with patch("src.services.recording_ingestion.convert_if_needed", side_effect=_convert), \
-            patch("src.services.recording_ingestion.get_codec_info",
-                  return_value={"has_video": False, "audio_codec": "opus", "video_codec": None, "duration": 5.0}), \
-            patch("src.services.recording_ingestion.get_duration", return_value=5.0), \
-            patch("src.services.recording_ingestion.get_creation_date", return_value=None), \
-            patch("src.services.job_queue.job_queue.enqueue", return_value=1) as enqueue:
-        yield enqueue
 
 
-def _upload(world, who="owner", payload=b"audio", **fields):
-    data = {"file": (io.BytesIO(payload + secrets.token_bytes(8)), "memo.webm")}
-    data.update(fields)
-    with app.test_client() as c:
-        return c.post("/api/v1/recordings/upload", data=data, headers=_h(world, who),
-                      content_type="multipart/form-data")
 
 
 def test_an_upload_with_every_field(world):
@@ -273,3 +194,72 @@ def test_bad_upload_fields(world, fields):
     with _no_media_tools():
         resp = _upload(world, **fields)
     assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+
+
+# ------------------------------------------------------------ metadata limits (#624)
+
+from src.utils.metadata_limits import NOTES_MAX_CHARS, PARTICIPANTS_MAX_CHARS, SUMMARY_MAX_CHARS
+
+
+def _patch(world, body):
+    with app.test_client() as c:
+        return c.patch(f"/api/v1/recordings/{world['rec']}", json=body, headers=_h(world))
+
+
+def _stored(world):
+    with app.app_context():
+        r = db.session.get(Recording, world["rec"])
+        return r.participants, r.notes, r.summary
+
+
+def test_patch_rejects_oversized_participants(world):
+    assert _patch(world, {"participants": "Dana, Omar"}).status_code == 200
+    resp = _patch(world, {"participants": "x" * (PARTICIPANTS_MAX_CHARS + 1)})
+    assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+    assert "participants" in resp.get_json()["error"]
+    assert _stored(world)[0] == "Dana, Omar"
+    assert _patch(world, {"participants": "x" * PARTICIPANTS_MAX_CHARS}).status_code == 200
+    assert _stored(world)[0] == "x" * PARTICIPANTS_MAX_CHARS
+
+
+@pytest.mark.parametrize("field,limit", [("notes", NOTES_MAX_CHARS), ("summary", SUMMARY_MAX_CHARS)])
+def test_patch_rejects_oversized_text_fields(world, field, limit):
+    resp = _patch(world, {field: "x" * (limit + 1)})
+    assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+    assert _stored(world)[1:] == (None, None)
+    assert _patch(world, {field: "x" * limit}).status_code == 200
+
+
+@pytest.mark.parametrize("body", [{"title": {"a": 1}}, {"summary": ["a"]}, {"notes": 123}, {"participants": 5}])
+def test_patch_rejects_non_string_metadata(world, body):
+    resp = _patch(world, body)
+    assert resp.status_code == 400 and resp.is_json and resp.get_json()["code"] == "invalid_parameter"
+    with app.app_context():
+        assert db.session.get(Recording, world["rec"]).title == "Sync"
+
+
+def test_patch_takes_null_and_a_clipped_title(world):
+    resp = _patch(world, {"title": "t" * 300, "notes": None, "summary": None, "participants": None})
+    assert resp.status_code == 200 and len(resp.get_json()["recording"]["title"]) == 200
+
+
+@pytest.mark.skipif(os.environ.get("PYTEST_DATABASE_URI", "").startswith("postgresql"),
+                    reason="participants is VARCHAR(500): PostgreSQL refuses a longer value, SQLite stores it")
+def test_an_unchanged_stored_value_does_not_block_a_patch(world):
+    # The pipeline may store a longer participant list than a client may write.
+    with app.app_context():
+        db.session.get(Recording, world["rec"]).participants = "p" * 600
+        db.session.commit()
+    assert _patch(world, {"participants": "p" * 600, "notes": "n"}).status_code == 200
+
+
+def test_put_notes_and_summary_are_bounded(world):
+    with app.test_client() as c:
+        base = f"/api/v1/recordings/{world['rec']}"
+        for field, limit in (("notes", NOTES_MAX_CHARS), ("summary", SUMMARY_MAX_CHARS)):
+            resp = c.put(f"{base}/{field}", json={field: "x" * (limit + 1)}, headers=_h(world))
+            assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+            resp = c.put(f"{base}/{field}", json={field: ["x"]}, headers=_h(world))
+            assert resp.status_code == 400 and resp.get_json()["code"] == "invalid_parameter"
+            assert c.put(f"{base}/{field}", json={field: "fine"}, headers=_h(world)).status_code == 200
+    assert _stored(world)[1:] == ("fine", "fine")

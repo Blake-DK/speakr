@@ -22,16 +22,59 @@ import tempfile
 # connections / app contexts, which an in-memory SQLite DB would not share.
 _TEST_DIR = tempfile.mkdtemp(prefix="speakr_pytest_")
 _TEST_DB_PATH = os.path.join(_TEST_DIR, "test.db")
+
+
+def _worker_database_uri(base_uri):
+    """Give each pytest-xdist worker a PostgreSQL database of its own.
+
+    Every worker creates the schema and leaves rows behind, so four workers
+    sharing one database would see each other's data and fail at random.
+    Each worker instead uses a database named after the given one and its
+    id (`speakr_suite_gw0`, ...). Like the given database, it belongs to the
+    tests, so it is dropped and created empty at the start of every run;
+    stale rows from an earlier run on the same server cannot reach a test.
+    A run without xdist uses the given database as it is.
+    """
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    if not worker:
+        return base_uri
+
+    import psycopg2
+    from sqlalchemy.engine import make_url
+
+    url = make_url(base_uri)
+    worker_db = f"{url.database}_{worker}"
+    admin = psycopg2.connect(
+        dbname="postgres",
+        user=url.username,
+        password=url.password,
+        host=url.host or "localhost",
+        port=url.port or 5432,
+    )
+    try:
+        admin.autocommit = True
+        with admin.cursor() as cursor:
+            cursor.execute(f'DROP DATABASE IF EXISTS "{worker_db}"')
+            cursor.execute(f'CREATE DATABASE "{worker_db}"')
+    finally:
+        admin.close()
+    return url.set(database=worker_db).render_as_string(hide_password=False)
+
+
 # PYTEST_DATABASE_URI runs the suite against another database, such as the
 # PostgreSQL service of the CI job. That database must be empty and is used
-# only by the tests.
-os.environ["SQLALCHEMY_DATABASE_URI"] = (
-    os.environ.get("PYTEST_DATABASE_URI") or f"sqlite:///{_TEST_DB_PATH}"
-)
+# only by the tests; under pytest-xdist each worker gets a copy of its own.
+_base_uri = os.environ.get("PYTEST_DATABASE_URI")
+if _base_uri and _base_uri.startswith("postgresql"):
+    _base_uri = _worker_database_uri(_base_uri)
+os.environ["SQLALCHEMY_DATABASE_URI"] = _base_uri or f"sqlite:///{_TEST_DB_PATH}"
 
 # The app os.makedirs(UPLOAD_FOLDER) at import time; default is /data/uploads
 # which isn't writable in CI / outside Docker. Point it at the temp dir.
 os.environ["UPLOAD_FOLDER"] = os.path.join(_TEST_DIR, "uploads")
+# The VAPID key pair is written to CONFIG_DIR (default /data/instance) on first use
+# of the push API; keep it in the temp dir too.
+os.environ["CONFIG_DIR"] = os.path.join(_TEST_DIR, "config")
 
 # --- No real external services ----------------------------------------------
 # A developer's container or .env points at real services (an LLM, an
@@ -47,6 +90,8 @@ for _var in (
     "ASR_BASE_URL", "TRANSCRIPTION_MODEL", "TRANSCRIPTION_CONNECTOR",
     "SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD",
     "SSO_CLIENT_SECRET", "SSO_DISCOVERY_URL",
+    # No directory of the host either: LDAP sign-in is off unless a test turns it on.
+    "LDAP_ENABLED", "LDAP_URL", "LDAP_BIND_DN", "LDAP_BIND_PASSWORD",
 ):
     os.environ[_var] = ""
 os.environ["USE_ASR_ENDPOINT"] = "false"
@@ -54,11 +99,25 @@ os.environ["USE_ASR_ENDPOINT"] = "false"
 # service is set; these are harmless placeholders that are never reached.
 os.environ["TEXT_MODEL_API_KEY"] = "test-key"
 os.environ["TRANSCRIPTION_API_KEY"] = "test-key"
+# No secret file of the host either: a NAME_FILE variable from a developer's .env
+# names a path of the container (/run/secrets/...), and a file that is not
+# there would stop the import of src.app (app_config.initialize_config).
+# The names are those of SECRET_NAMES in src/utils/secret_env.py, which is not
+# imported here: the src.utils package reads the environment at import.
+SECRET_FILE_BASE_NAMES = (
+    "ADMIN_PASSWORD", "TEXT_MODEL_API_KEY", "CHAT_MODEL_API_KEY", "TRANSLATION_MODEL_API_KEY",
+    "TRANSCRIPTION_API_KEY", "ASR_API_KEY", "TENCENT_SECRET_KEY", "EMBEDDING_API_KEY",
+    "SMTP_PASSWORD", "SSO_CLIENT_SECRET", "LDAP_BIND_PASSWORD", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY",
+    "S3_SESSION_TOKEN", "MEETING_BOT_API_KEY", "MEETING_BOT_WEBHOOK_SECRET",
+    "MS_CALENDAR_CLIENT_SECRET",
+)
+for _var in SECRET_FILE_BASE_NAMES:
+    os.environ[_var + "_FILE"] = ""
 os.environ["TRANSCRIPTION_BASE_URL"] = "https://api.openai.com/v1"
 
 # --- Quiet, deterministic defaults for tests --------------------------------
 # Only set if the caller hasn't already chosen a value.
-os.environ.setdefault("SECRET_KEY", "pytest-secret-key")
+os.environ.setdefault("SECRET_KEY", "pytest-secret-key-for-tests-only-0123456789")
 os.environ.setdefault("ENABLE_AUTO_PROCESSING", "false")   # no black-hole file monitor
 
 # Run ZERO background job-queue workers during tests. These counts are read at
@@ -83,6 +142,24 @@ os.environ["ENABLE_INQUIRE_AGENT"] = "false"
 # points at: slow, noisy in the logs, and it bills somebody for a transcription
 # nobody asked for. The check has its own tests, which drive it explicitly.
 os.environ["DISABLE_VOICE_EMBEDDING_CHECK"] = "true"
+# The one-time rewrite of escaped transcripts (#622) would run on a thread
+# beside the tests that store escaped rows on purpose, to check that search
+# still finds them. Its own tests call it directly.
+os.environ["DISABLE_TRANSCRIPT_UNICODE_REWRITE"] = "true"
+
+# The webhook dispatcher thread starts with the application and posts every
+# due delivery on its interval (5 seconds by default). In a test process it
+# would run beside the tests that seed a due delivery and call
+# run_dispatcher_pass themselves: a pass of the thread that reads the same row
+# posts it for real, fails without a network and counts a failure on the
+# webhook. The interval is read once when the thread starts, so a day keeps
+# the thread asleep for the whole run.
+os.environ["WEBHOOK_DISPATCHER_INTERVAL_SECONDS"] = "86400"
+# No meeting-bot service: the tests that need one set a fake adapter, and the
+# poller thread sleeps through the run, as the dispatcher above.
+for _var in ("MEETING_BOT_PROVIDER", "MEETING_BOT_API_URL", "MEETING_BOT_API_KEY", "MEETING_BOT_WEBHOOK_SECRET"):
+    os.environ[_var] = ""
+os.environ["MEETING_BOT_POLL_INTERVAL_SECONDS"] = "86400"
 # NB: do NOT force WEBHOOK_GLOBAL_ENABLED=false here — the webhook suite needs
 # delivery enabled (it mocks the actual HTTP POST), so leave the default (true).
 
@@ -109,6 +186,113 @@ def _restore_upload_folder():
     previous = app.config.get("UPLOAD_FOLDER")
     yield
     app.config["UPLOAD_FOLDER"] = previous
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _plain_first_session_version():
+    """New accounts start at session version 0 in tests.
+
+    In the application the first version is random (src/models/user.py), so
+    that a cookie of a deleted account cannot open a new account with the same
+    id. Many tests sign a user in by writing the bare id into the session,
+    which is the sign-in of version 0. The random version itself is tested in
+    tests/test_account_access.py, with the original function.
+    """
+    import src.models.user as user_module
+
+    original = user_module._first_session_version
+    user_module._first_session_version = lambda: 0
+    user_module._first_session_version.original = original
+    yield
+    user_module._first_session_version = original
+
+
+def _drop_llm_overrides():
+    import sys
+
+    llm = sys.modules.get("src.services.llm")
+    if llm is not None:
+        for name in llm.DYNAMIC_ATTRIBUTES:
+            llm.__dict__.pop(name, None)
+        llm.forget_fold_pairs()
+    llm_config = sys.modules.get("src.services.llm_config")
+    if llm_config is not None:
+        llm_config.clear_client_cache()
+
+
+@pytest.fixture(autouse=True)
+def _reset_llm_module_state():
+    """Give each test the live LLM configuration, not one a test left behind.
+
+    The former constants of src.services.llm (client, TEXT_MODEL_NAME, ...)
+    are computed by the module __getattr__ on every read. monkeypatch.setattr
+    reads the value before patching and, on undo, sets that value as a real
+    module attribute, which then shadows the live configuration for every
+    later test. The names are dropped before and after each test, and the
+    cached clients with them.
+    """
+    _drop_llm_overrides()
+    yield
+    _drop_llm_overrides()
+
+
+_summary_job_inserted = False
+_summary_listener_attached = False
+
+
+def _attach_summary_job_listener():
+    global _summary_listener_attached
+    if _summary_listener_attached:
+        return
+    try:
+        from sqlalchemy import event
+        from src.models import ProcessingJob
+
+        @event.listens_for(ProcessingJob, "after_insert")
+        def _mark_summary_job(_mapper, _connection, target):
+            global _summary_job_inserted
+            if getattr(target, "job_type", None) == "summarize":
+                _summary_job_inserted = True
+
+        _summary_listener_attached = True
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _drop_left_summary_jobs():
+    """Remove the summary jobs a test's transcription queued and left behind.
+
+    A transcription queues its summary as a job of its own (D#663). Tests
+    that run a transcription without workers leave that job queued in the
+    shared database, where a later test that claims the next summary job
+    would get it. Only waiting jobs queued by the summary hand-off during
+    this test are removed, and tests that never inserted a summarize job
+    skip the database roundtrip completely.
+    """
+    global _summary_job_inserted
+    from datetime import datetime
+
+    _attach_summary_job_listener()
+    _summary_job_inserted = False
+    started = datetime.utcnow()
+    yield
+    if _summary_listener_attached and not _summary_job_inserted:
+        return
+    try:
+        from src.app import app, db
+        from src.models import ProcessingJob
+
+        with app.app_context():
+            ProcessingJob.query.filter(
+                ProcessingJob.job_type == 'summarize',
+                ProcessingJob.status == 'queued',
+                ProcessingJob.params.like('%after_transcription%'),
+                ProcessingJob.created_at >= started,
+            ).delete(synchronize_session=False)
+            db.session.commit()
+    except Exception:
+        pass
 
 
 @pytest.fixture(scope="session", autouse=True)

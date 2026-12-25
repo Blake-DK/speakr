@@ -7,7 +7,6 @@ produced on the server (flash messages, account emails).
 """
 
 import json
-import os
 import re
 import logging
 from decimal import Decimal, ROUND_HALF_UP
@@ -124,6 +123,7 @@ def format_date_localized(dt: datetime, language: str) -> str:
         'es': '%d de %B de %Y',       # 15 de enero de 2026
         'zh': '%Y年%m月%d日',          # 2026年01月15日
         'ru': '%d %B %Y г.',          # 15 января 2026 г.
+        'lv': '%Y. gada %-d. %B',     # 2026. gada 5. janvāris
     }
 
     # Month names for different languages
@@ -151,11 +151,19 @@ def format_date_localized(dt: datetime, language: str) -> str:
             'April': 'апреля', 'May': 'мая', 'June': 'июня',
             'July': 'июля', 'August': 'августа', 'September': 'сентября',
             'October': 'октября', 'November': 'ноября', 'December': 'декабря'
+        },
+        'lv': {
+            'January': 'janvāris', 'February': 'februāris', 'March': 'marts',
+            'April': 'aprīlis', 'May': 'maijs', 'June': 'jūnijs',
+            'July': 'jūlijs', 'August': 'augusts', 'September': 'septembris',
+            'October': 'oktobris', 'November': 'novembris', 'December': 'decembris'
         }
     }
 
     # Get format for language, default to English
     date_format = date_formats.get(language, date_formats['en'])
+    # Day without a leading zero; strftime's %-d does not work on Windows.
+    date_format = date_format.replace('%-d', str(dt.day))
 
     # Format the date
     formatted = dt.strftime(date_format)
@@ -192,6 +200,7 @@ def format_datetime_localized(dt: datetime, language: str) -> str:
         'es': '%H:%M',          # 14:30
         'zh': '%H:%M',          # 14:30
         'ru': '%H:%M',          # 14:30
+        'lv': '%H:%M',          # 14:30
     }
 
     time_format = time_formats.get(language, time_formats['en'])
@@ -205,6 +214,7 @@ def format_datetime_localized(dt: datetime, language: str) -> str:
         'es': ' a las ',
         'zh': ' ',
         'ru': ' в ',
+        'lv': ' plkst. ',
     }
 
     connector = connectors.get(language, ' at ')
@@ -215,6 +225,20 @@ def format_datetime_localized(dt: datetime, language: str) -> str:
 FALLBACK_LANGUAGE = 'en'
 # {{name}}, the placeholder syntax interpolate() in static/js/i18n.js fills.
 _PLACEHOLDER_RE = re.compile(r'\{\{(\w+)\}\}')
+
+
+# The interface languages as the Account page and the admin page list them:
+# (code of the locale file, name shown in the select).
+UI_LANGUAGES = (
+    ('en', 'English'),
+    ('zh', '中文 (Chinese)'),
+    ('de', 'Deutsch (German)'),
+    ('es', 'Español (Spanish)'),
+    ('fr', 'Français (French)'),
+    ('ru', 'Русский (Russian)'),
+    ('pt-BR', 'Português (Brasil)'),
+    ('lv', 'Latviešu (Latvian)'),
+)
 
 
 @lru_cache(maxsize=1)
@@ -278,7 +302,7 @@ def _lookup(catalog: dict, key: str) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
-def translate(key: str, language: Optional[str] = None, **params) -> str:
+def translate(key: str, /, language: Optional[str] = None, **params) -> str:
     """
     Translate a dotted catalog key on the server, as i18n.t() does in the browser.
 
@@ -352,7 +376,7 @@ def format_percent(percent, language: Optional[str] = None) -> str:
     return babel_format_percent(rounded / 100, format=f'{head}0.#{tail}', locale=locale)
 
 
-def api_error(code: str, language: Optional[str] = None, **params) -> dict:
+def api_error(code: str, /, language: Optional[str] = None, **params) -> dict:
     """
     The body of an API error response (#477): the message from
     server.apiError.<code> in the interface language, and the code itself,
@@ -360,6 +384,16 @@ def api_error(code: str, language: Optional[str] = None, **params) -> dict:
     {'error': 'Aufnahme nicht gefunden', 'code': 'recording_not_found'}.
     """
     return {'error': translate(f'server.apiError.{code}', language, **params), 'code': code}
+
+
+def skipped_entry(item_id, code: str, /, **params) -> dict:
+    """
+    One entry of the skipped list of a bulk reply: the id of an item the
+    request left out, with the api_error body of the reason, e.g.
+    {'id': 7, 'error': 'Recording not found', 'code': 'recording_not_found'}.
+    The web bulk folder move and the web bulk reprocess answer this way.
+    """
+    return {'id': item_id, **api_error(code, **params)}
 
 
 _FILE_SIZE_UNITS = ('bytes', 'kilobytes', 'megabytes', 'gigabytes', 'terabytes')
@@ -381,10 +415,3 @@ def format_file_size(size, language: Optional[str] = None) -> str:
     # No grouping, as in the browser: German "1.023 B" reads as 1.023.
     count = format_number(size / 1024 ** unit, language, max_fraction_digits=1, grouping=False)
     return translate(f'fileSize.{_FILE_SIZE_UNITS[unit]}', language, count=count)
-
-
-def clear_locale_cache():
-    """Clear the locale cache (useful for testing or hot-reloading)."""
-    global _locale_cache
-    _locale_cache = {}
-    available_languages.cache_clear()

@@ -131,7 +131,8 @@
     top: calc(var(--queue-float-top, var(--app-header-height, 56px)) + 6px);   /* measured in app.modular.js */
     right: 12px;
     width: min(400px, calc(100vw - 24px));
-    max-height: calc(var(--app-height, 100vh) - var(--queue-float-top, var(--app-header-height, 56px)) - 28px);
+    /* At most about four rows; a longer queue scrolls inside the panel. */
+    max-height: min(24rem, calc(var(--app-height, 100vh) - var(--queue-float-top, var(--app-header-height, 56px)) - 28px));
     display: flex;
     flex-direction: column;
 }
@@ -139,7 +140,7 @@
 .queue-float--status {
     top: auto;
     bottom: 30px;
-    max-height: calc(var(--app-height, 100vh) - var(--app-header-height, 56px) - 44px);
+    max-height: min(24rem, calc(var(--app-height, 100vh) - var(--app-header-height, 56px) - 44px));
 }
 
 /* ---- 3. Panel --------------------------------------------------------------- */
@@ -148,6 +149,9 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    /* Header, a group label and about four rows, wherever the panel is
+       (dock or float); a longer queue scrolls in .queue-panel__body. */
+    max-height: 24rem;
     overflow: hidden;
     background: var(--pop-bg);
     color: var(--text-primary);
@@ -282,6 +286,8 @@
 .queue-row__detail { flex: 0 100 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .queue-row__num { flex: none; margin-inline-start: auto; padding-inline-start: 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .queue-row__line--failed { flex-direction: column; align-items: stretch; gap: 1px; }
+/* A file the user already has: the notice in full, its button under it */
+.queue-row__line--replayed { flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 2px; }
 .queue-row__error { color: var(--type-error-fg); font-weight: 600; }
 .queue-row__reason {
     display: -webkit-box;
@@ -308,6 +314,13 @@
 .queue-row.is-failed .queue-row__title { grid-column: 2; grid-row: 1; min-width: 0; }
 .queue-row.is-failed > .queue-row__actions { grid-column: 3; grid-row: 1; }
 .queue-row.is-failed .queue-row__line--failed { grid-column: 2 / -1; grid-row: 2; }
+/* A meeting card (meeting_rows in _queue.html): the reason of a failed bot in the error color */
+.meeting-card__reason { color: var(--type-error-fg); }
+/* A person who asks for a recording: the whole name, and the answers under it */
+.meeting-question .queue-row__title { white-space: normal; overflow-wrap: anywhere; }
+.meeting-question__actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+/* A recording refused for a full storage: the whole message, with its numbers (#744) */
+.queue-row__reason.is-full { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
 
 /* Bars: a real number fills the bar; without one a short piece moves */
 .queue-bar {
@@ -332,16 +345,18 @@
     animation: queue-slide 1.6s ease-in-out infinite;
 }
 
+/* One line, lower than a row of the queue. It is seen only for the moment
+   between the last row and the removal of the panel or the sheet. */
 .queue-empty {
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    padding: 22px 16px 24px;
-    text-align: center;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    padding: 10px 16px;
+    font-size: 13px;
     color: var(--text-secondary);
 }
-.queue-empty i { font-size: 24px; color: var(--text-secondary); }
+.queue-empty i { font-size: 13px; color: var(--text-secondary); }
 .queue-empty strong { font-weight: 600; color: var(--text-primary); }
 
 /* ---- 4. Phones -------------------------------------------------------------- */
@@ -377,4 +392,23 @@
     .queue-ind.is-busy::after { animation: none; width: 100%; opacity: 0.45; }
     .queue-bar--moving > i { animation: none; width: 100%; opacity: 0.45; }
     .queue-bar > i { transition: none; }
+}
+
+/* The meeting view (templates/components/meeting-view.html): a bot that
+   records shows a pulsing dot. The audio is captured by the meeting-bot
+   service, so there is no level meter. */
+.meeting-live-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #dc2626;
+    animation: meeting-live-pulse 1.6s ease-out infinite;
+}
+@keyframes meeting-live-pulse {
+    0% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.55); }
+    70% { box-shadow: 0 0 0 10px rgba(220, 38, 38, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .meeting-live-dot { animation: none; }
 }

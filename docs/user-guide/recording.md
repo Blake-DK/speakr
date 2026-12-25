@@ -18,16 +18,16 @@ Click the **+ New Recording** button in the top navigation bar (or from the empt
 
 The upload interface provides a simple drag-and-drop area at the top of the screen. You can either drag audio files directly from your file manager onto this area, or click the area to open a file browser and select files.
 
-Speakr supports a [wide range of audio and video formats](../faq.md#what-audio-formats-does-speakr-support). Common audio formats like MP3, WAV, M4A, FLAC, AAC, OGG, and WebM audio (`.weba`, as browsers save audio-only WebM) work perfectly. You can also upload video files including MP4, MOV, and AVI, and Speakr will extract and process the audio track. Mobile recordings in formats like AMR, 3GP, and 3GPP are also supported. The default file size limit is 500MB, though this can be configured by your administrator in [system settings](../admin-guide/system-settings.md#maximum-file-size). For files over 25MB with OpenAI, see [chunking configuration](../troubleshooting.md#files-over-25mb-fail-with-openai).
+Speakr supports a [wide range of audio and video formats](../faq.md#what-audio-formats-does-speakr-support). Common audio formats like MP3, WAV, M4A, FLAC, AAC, OGG, and WebM audio (`.weba`, as browsers save audio-only WebM) work perfectly. You can also upload video files including MP4, MOV, and AVI, and Speakr will extract and process the audio track. Mobile recordings in formats like AMR, 3GP, and 3GPP are also supported. The default file size limit is 250MB, though this can be configured by your administrator in [system settings](../admin-guide/system-settings.md#maximum-file-size). For files over 25MB with OpenAI, see [chunking configuration](../troubleshooting.md#files-over-25mb-fail-with-openai).
 
 !!! info "Automatic Audio Compression"
-    Speakr automatically compresses lossless uploads (WAV, AIFF) to save storage space. A 500MB WAV file typically becomes ~50MB after compression. This happens transparently on upload - you don't need to pre-convert your files. Already-compressed formats like MP3 are kept as-is. See [audio compression settings](../admin-guide/system-settings.md#audio-compression) for configuration options.
+    Speakr automatically compresses lossless uploads (WAV, AIFF) to save storage space. A 250MB WAV file typically becomes ~50MB after compression. This happens transparently on upload - you don't need to pre-convert your files. Already-compressed formats like MP3 are kept as-is. See [audio compression settings](../admin-guide/system-settings.md#audio-compression) for configuration options.
 
 When you upload a file, it immediately appears in the upload queue with a progress bar showing the upload status. Once uploaded, you can add [tags](settings.md#tag-management-tab), set a custom title, and configure processing options before starting transcription. Tags can include [custom AI prompts](../admin-guide/prompts.md) for specialized processing.
 
 ### Processing Queue
 
-Every file that is uploaded, converted, transcribed, summarized or translated has a row in the processing queue. While the queue has rows, a one-line indicator is shown at the foot of the recording list, for example "2 processing · 1 queued · 1 failed". Failures are counted in red. The indicator cannot be closed. It is removed from the page when the queue is empty.
+Every file that is uploaded, converted, transcribed, summarized or translated has a row in the processing queue. While the queue has rows, a one-line indicator is shown at the foot of the recording list, for example "2 processing · 1 queued · 1 failed". Failures are counted in red. The indicator cannot be closed. The indicator and the open panel are removed from the page when the queue is empty, for example after **Clear finished** on the last rows.
 
 ![Processing queue](../assets/images/screenshots/processing-queue.png)
 
@@ -46,23 +46,27 @@ On a phone, the queue is opened as a sheet:
 
 The rows are grouped in this order: **Active**, **Waiting**, **Failed**, **Recently finished**. The following is given for each row:
 
-- **Stage**: Uploading, Converting, Transcribing, Titling, Summarizing or Translating. For a waiting file, the place in its queue is given, for example "Queued #2 for transcription". A step reported by the transcription service is added after the stage, for example "Transcribing · aligning".
+- **Stage**: Uploading (or Checking while the server processes an upload), Converting, Assembling (joining the parts of an upload), Joining (merging recordings), Transcribing, Titling, Summarizing, Translating, Indexing, Trimming, or Downloading (fetching a meeting bot recording). For a waiting file, the place in its queue is given, for example "Queued #2 for transcription". A step reported by the transcription service is added after the stage, for example "Transcribing · aligning".
 - **Progress**: a number is given only where a measured one exists. These are the uploaded share of a file, the finished parts of a long recording that is transcribed in parts ("3 of 8"), the finished parts of a translation, and the share reported by a transcription service that measures it. In every other case a moving bar is shown with the time since the step started. Remaining time is never estimated.
 - **Result**: finished files stay in the list for an hour, with the time since the end. Failed files are listed with the reason, on up to two lines; the full text is shown when the pointer rests on it. A finished file with the same content as an earlier upload is marked "Duplicate file".
+
+A file with the same content as one of your earlier uploads is stored again by default, and its row is marked "Duplicate file". When the administrator has turned on the replay of duplicate uploads (`replay_duplicate_uploads`), the file is not stored a second time. Its row then stands for the earlier recording, with the notice "Already uploaded. The existing recording was kept.", and a click on the row opens that recording. **Upload as a new copy** on the row stores the file as a second recording. An earlier recording that failed, is archived or has lost its audio is not reused, and neither is one that was made with other upload options (language, speaker counts, hotwords, prompt, model). Files from the watch folder and recordings of meeting bots are always stored.
 
 The actions of a row depend on its group:
 
 | Group | Actions |
 |---|---|
-| Active, Waiting | Open the recording. Cancel. |
-| Failed | **Retry**. Open the recording. **Delete**: the row is removed; for a failed new upload, the recording and its audio are deleted with it. |
+| Active, Waiting | Open the recording. Cancel, where the job allows it (see below). |
+| Failed | **Retry**. Open the recording. **Delete**: the row is removed; for a failed new upload, the recording and its audio are deleted with it. A recording refused because the storage is full has **Upload again** and **Save to Downloads** (see [Uploads When the Storage Is Full](#uploads-when-the-storage-is-full)). |
 | Recently finished | Open the recording, also with a click on the row. Remove the row from the list. |
 
 With **Clear finished** and **Clear failed**, all rows of the group are removed in one step. Cleared failed rows are removed from the list only; the recordings stay in the library, where each can be reprocessed or deleted.
 
+Jobs that another user started on your recording, for example a new summary, are listed as well. You can cancel them and remove them from the list. Only the user who started a failed job, or an administrator, can retry it.
+
 After a reload of the page, the rows that failed or finished within the last hour are listed again.
 
-Processing can be canceled while a file waits or is processed:
+Processing can be canceled while a file waits or is processed, except for jobs that assemble or ingest audio, join merged recordings, or fetch a meeting bot recording: the recording's audio does not exist until those jobs finish, so no Cancel is offered for them.
 
 - A file that waits is removed from the queue at once.
 - A file in processing is stopped at the next safe point: between two parts of a long recording, at the next status check of the transcription service, or before the next request to the language model. A request that is already under way is finished first and its result is discarded. Until then, "Canceling…" is shown as the stage of the row.
@@ -91,17 +95,17 @@ The colors of the four types are the same in every theme and color scheme. On a 
 
 ## Recording Live Audio
 
-The upload modal includes three recording buttons under the drag-and-drop file area. **Microphone** sits as the full-width primary button (the everyday case); **System audio** and **Mic + System** sit on a secondary tier with smaller buttons and coloured icon accents. A small amber dot appears on the System Audio / Mic + System buttons when full system audio isn't expected to work on the platform Speakr detected (more on this in the [platform matrix](#platform-support-matrix) below) — clicking the button still works for tab audio in that case, with a help-modal link explaining the workaround.
+The **New recording** dialog has **Upload files** and **Record** tabs, plus a **Record a meeting** tab when the meeting bot is on for you; the Record tab is hidden when microphone recording is disabled. The tab that was used last is opened the next time. On the **Record** tab, choose the source (**Microphone**, **System audio** or **Microphone + system**) and press **Start recording**. The source is remembered as well. Where the browser can only capture tab audio on the detected platform (see the [platform matrix](#platform-support-matrix) below), a note under the source control links to the help guide. In browsers without display audio capture, the two system sources are disabled.
 
 ![Recording Options](../assets/images/screenshots/recording-single-source.png)
 
 ### Microphone Recording
 
-Captures audio from your selected microphone. Perfect for in-person meetings, personal voice notes, and interviews. The browser will prompt for microphone permission the first time. By default Speakr uses your operating system's default input; pick a specific device via the **Input devices** picker (described below) if you want a USB headset, a virtual audio device, or a Pulse monitor source instead.
+Captures audio from your selected microphone. Perfect for in-person meetings, personal voice notes, and interviews. The browser will prompt for microphone permission the first time. By default Speakr uses your operating system's default input; pick a specific device under **Primary input** (described below) if you want a USB headset, a virtual audio device, or a Pulse monitor source instead.
 
 ### System Audio Recording
 
-Captures audio playing through your computer (or a specific browser tab) via the browser's screen-share API. Ideal for recording online meetings when you're primarily listening, webinars, online presentations, podcasts, or any audio playing locally. When you click the button, the browser shows its share dialog — pick **Entire Screen**, a **Window**, or a **Tab**, then tick the **Share system audio** / **Share tab audio** checkbox in the dialog. The checkbox is the critical step; without it the recording will be silent.
+Captures audio playing through your computer (or a specific browser tab) via the browser's screen-share API. Ideal for recording online meetings when you're primarily listening, webinars, online presentations, podcasts, or any audio playing locally. When you press **Start recording**, the browser shows its share dialog — pick **Entire Screen**, a **Window**, or a **Tab**, then tick the **Share system audio** / **Share tab audio** checkbox in the dialog. The checkbox is the critical step; without it the recording will be silent.
 
 ### Combined Recording (Microphone + System)
 
@@ -109,7 +113,7 @@ Records both your microphone AND system audio simultaneously, mixed into a singl
 
 ### Recording the Video Too (optional)
 
-When the server has video retention enabled (`VIDEO_RETENTION=true`), the two display-capture modes gain an **Also record video** checkbox under the recording buttons. With it ticked, Speakr keeps the shared tab, window, or screen as a video recording alongside the audio — useful for capturing screen shares in meetings without a separate screen recorder.
+When the server has video retention enabled (`VIDEO_RETENTION=true`), an **Also record video** checkbox appears under the source control when one of the two display-capture sources is selected. With it ticked, Speakr keeps the shared tab, window, or screen as a video recording alongside the audio — useful for capturing screen shares in meetings without a separate screen recorder.
 
 - The recording view shows a live preview of the captured surface while recording, and the finished recording plays back with the docked video player (the same one used for uploaded video files).
 - Transcription always uses only the audio track; the video changes nothing about transcripts, summaries, or chat.
@@ -191,28 +195,28 @@ Or use `qpwgraph` / `helvum` to wire it visually.
 
 ## Input Device Picker & Multi-Input Recording
 
-Under the recording buttons is a collapsible **Input devices** section. Expanded, it shows two dropdowns:
+The **Record** tab shows the **Primary input** select for the two microphone sources. **More input settings** beneath it holds the second input and the audio processing switch. Rows that the selected source does not use stay in place and are dimmed, so the dialog keeps its height when the source changes:
 
 ![Input device picker](../assets/images/screenshots/recording-input-device-picker.png)
 
 - **Primary input** — defaults to your OS's default microphone. Pick a specific input here if you want a USB headset, wireless receiver, audio interface, BlackHole, VB-Cable, or a Pulse / PipeWire monitor source as your primary capture device. Virtual / monitor entries are badged. The primary selection is used by both **Microphone** and **Mic + System** recording.
-- **Also mix in (optional)** — pick a second input device and Speakr will capture both streams in parallel and mix them via Web Audio into one MediaRecorder track. This is the canonical solution for **capturing both sides of a meeting** on macOS or Linux where the browser can't capture full system audio natively — set your real mic as Primary, set BlackHole / `speakr_loopback` / VB-Cable as the secondary, and one recording captures your voice plus the remote participants.
+- **Also mix in (optional)** (under **More input settings**) — pick a second input device and Speakr will capture both streams in parallel and mix them via Web Audio into one MediaRecorder track. This is the canonical solution for **capturing both sides of a meeting** on macOS or Linux where the browser can't capture full system audio natively — set your real mic as Primary, set BlackHole / `speakr_loopback` / VB-Cable as the secondary, and one recording captures your voice plus the remote participants.
 
-Opening **New recording** does not request microphone permission. Device labels are normally blank until permission is granted. You can expand the picker and click **Request microphone permission**, or simply press **Microphone** and respond to the browser's normal permission prompt.
+Opening **New recording** does not request microphone permission. Device labels are normally blank until permission is granted. You can click **Request microphone permission** on the **Record** tab, or press **Start recording** and respond to the browser's normal permission prompt.
 
-On mobile, after permission is granted, Speakr checks the labeled inputs. If a likely separate physical microphone is available and you have not already selected one, the existing **Input devices** section expands with an **Another microphone is available** notice before recording starts. Choose the input and continue, or keep the system default. When only the built-in/default microphone is present, recording starts immediately with no extra Speakr prompt. Detection is deliberately conservative: it only triggers on devices whose labels clearly indicate an external input (USB receivers, wireless and headset microphones, webcams, audio interfaces), so a device the browser exposes without a recognisable label starts no prompt — you can still select it manually from the picker. The prompt also never appears when a recording is being resumed after an interruption; a continued session always keeps its original input.
+On mobile, after permission is granted, Speakr checks the labeled inputs. If a likely separate physical microphone is available and you have not already selected one, an **Another microphone is available** notice appears above **Primary input** before recording starts. Choose the input and press **Start recording** again, or keep the system default. When only the built-in/default microphone is present, recording starts immediately with no extra Speakr prompt. Detection is deliberately conservative: it only triggers on devices whose labels clearly indicate an external input (USB receivers, wireless and headset microphones, webcams, audio interfaces), so a device the browser exposes without a recognisable label starts no prompt — you can still select it manually from the picker. The prompt also never appears when a recording is being resumed after an interruption; a continued session always keeps its original input.
 
 ![Mobile external microphone choice](../assets/images/screenshots/recording-external-microphone-mobile.png)
 
-Desktop browsers already provide their own microphone chooser, so Speakr does not automatically open a second selection step there. The collapsed **Input devices** picker remains available for an explicit device choice or multi-input mixing, and any microphone chosen in the browser's permission dialog remains active unless you deliberately override it in Speakr.
+Desktop browsers already provide their own microphone chooser, so Speakr does not automatically open a second selection step there. The **Primary input** select remains available for an explicit device choice or multi-input mixing, and any microphone chosen in the browser's permission dialog remains active unless you deliberately override it in Speakr.
 
-Automatic mobile detection is deliberately conservative. If your browser hides labels or grouping metadata, open **Input devices** and select the device manually. Speakr refreshes the list when the browser reports a device change and again when recording starts. A previously selected device that has been disconnected falls back to the system default with a warning.
+Automatic mobile detection is deliberately conservative. If your browser hides labels or grouping metadata, select the device under **Primary input** manually. Speakr refreshes the list when the browser reports a device change and again when recording starts. A previously selected device that has been disconnected falls back to the system default with a warning.
 
 **Persistence**: the primary + secondary device choices are saved in `localStorage` so you configure them once and they survive across sessions. Choosing to keep the default when Speakr offers another microphone is remembered only for the current browser session and is reconsidered when the candidate device set changes.
 
 ### Disable echo cancellation, noise suppression & auto-gain
 
-A small checkbox below the recording buttons disables Chrome's default audio processing trio:
+A checkbox under **More input settings** disables Chrome's default audio processing trio:
 
 ```
 [ ] Disable echo cancellation, noise suppression & auto-gain
@@ -252,6 +256,8 @@ Once you start recording, the interface transforms to show the active recording 
 
 The recording interface displays live audio visualizers for each active input source. When recording from your microphone, you'll see a real-time waveform showing your voice levels. For system audio recording, a separate visualizer displays the computer audio levels. These visualizers help you confirm that audio is being captured properly and at appropriate levels.
 
+When a source records no sound for 10 seconds, a warning with the name of the source is shown under the visualizers, for example "No sound from the microphone for 10 seconds. Check the input device." With both sources, only the silent one is named. The warning is removed when sound returns, and the count starts again after a pause.
+
 A prominent timer at the top shows the elapsed recording time in minutes and seconds, updating in real-time. Below the timer, you'll see an estimate of the file size based on the current recording duration and quality settings. This helps you stay aware of how much storage space your recording will require.
 
 ### Live Note-Taking with Markdown
@@ -268,21 +274,19 @@ Common use cases for live notes include capturing action items and deadlines dur
 
 ## Finalizing Your Recording
 
-After stopping a recording or dropping a file, the upload modal stays open so you can review and configure before committing. The modal has four main regions:
+After stopping a recording or dropping a file, the dialog stays open so you can review and configure before committing. The **Upload files** tab has three regions:
 
-**1. File picker / queue.** The drag-and-drop file area at the top, plus the queued files list. Each queued file shows its **name**, **size**, and **duration** (probed asynchronously from the container header so it appears within a fraction of a second — no full payload read). Video files get a sky-blue video glyph instead of the audio one so you can tell which files in the queue are video at a glance.
+**1. File picker / queue.** The drag-and-drop file area at the top, plus the queued files list. Each queued file shows its **name**, **size**, and **duration** (probed asynchronously from the container header so it appears within a fraction of a second — no full payload read). Video files get a sky-blue video glyph instead of the audio one so you can tell which files in the queue are video at a glance. Dropping or choosing files switches the dialog to this tab.
 
-**2. Recording buttons + Input devices + processing toggle.** Hidden when files are queued (since you're uploading, not recording). Otherwise: the three recording buttons (Microphone, System Audio, Mic + System), the collapsible Input devices picker, the "Disable echo cancellation" toggle, and platform-aware hints.
+**2. Options.** Two sections are always visible. **Organization** has the folder and the tags: the last entry of the folder list is **New folder**, and the tags field is a search field in which selected tags appear, typing narrows the list, and the last row of the list creates a tag. **Transcription** has the language, the speakers and, where more than one is offered, the model. The group **Transcription hints** beneath them holds the initial prompt and the hotwords; a saved template chosen in its first row fills both fields. With more than one file queued, a note above the sections reads **Options for all files**.
 
-**3. Options group (progressive disclosure).** Folder, tags, prompt variables, and advanced ASR options are tucked behind a single collapsible **Options** row with a **chip summary** of what's currently set. Chips show the folder pill in its colour, an "N tags" count, a language code if set, and a speaker-count chip if min/max are set — each with an inline × to clear individual selections without expanding the editor. Defaults to collapsed because most uploads inherit your last-used selections (see "Last-used defaults auto-restore" below); click the row to expand for editing.
+**3. Sticky modal footer.** Cancel on the left, the action of the active tab on the right. On **Upload files**, the Upload button is disabled until at least one file is queued, then shows "Upload N files", and **Upload & add more** appears beside it. On **Record**, the button is **Start recording**.
 
-**4. Sticky modal footer.** Cancel on the left, Upload on the right. The Upload button is disabled until at least one file is queued, then shows "Upload N files" — always reachable while scrolling through long queues or the expanded Options group.
-
-**Last-used defaults auto-restore**: after every successful upload, your form choices (tag IDs, folder, language, min/max speakers) are memo-ed to `localStorage`. The next time you add a file to the queue, those values restore automatically — only filling slots you haven't already set this session. Each chip's × clears that selection if you want different ones this time.
+**Last-used defaults auto-restore**: after every successful upload, your form choices (tag IDs, folder, language, min/max speakers) are memo-ed to `localStorage`. The next time you add a file to the queue, those values restore automatically — only filling slots you haven't already set this session. Change or clear them in the Options grid if you want different ones this time.
 
 ### Adding Tags
 
-The tag system is one of Speakr's most powerful organizational features. Expand the **Options** group to see the tag picker. Tags appear as colored pills that you can select to categorize your recording. You can apply multiple tags to a single recording, making it easy to cross-reference content across different categories.
+The tag system is one of Speakr's most powerful organizational features. The upload options panel shows its **Organization** and **Transcription** sections directly, with the tag picker in the Organization section. Tags appear as colored pills that you can select to categorize your recording. You can apply multiple tags to a single recording, making it easy to cross-reference content across different categories.
 
 ![Tag Selection and Stacking](../assets/images/screenshots/upload-tag-stacking.png)
 
@@ -294,7 +298,7 @@ As shown in the interface, if you add tags that include summarization instructio
 
 ### Advanced ASR Options
 
-If your administrator has configured ASR endpoints with speaker diarization, you'll see an expandable "Advanced ASR options" section. Here you can specify the transcription language if your content is not in English, set the minimum and maximum number of expected speakers for better diarization accuracy, and configure other ASR-specific settings based on your setup.
+In the upload dialog, the Transcription section shows the language, the minimum and maximum number of expected speakers, and the transcription model directly; only the **Transcription hints** group (saved prompt templates, initial prompt, and hotwords) is collapsible. (The recorder and reprocess dialogs group the same controls under "Advanced ASR options".) Here you can specify the transcription language if your content is not in English, set the minimum and maximum number of expected speakers for better diarization accuracy, and configure other ASR-specific settings based on your setup.
 
 These settings are particularly useful for meetings with known participants, as setting accurate speaker counts improves the AI's ability to separate different voices in the transcription.
 
@@ -306,13 +310,13 @@ The **Hotwords** field lets you provide a comma-separated list of words or phras
 
 The **Initial prompt** field provides context to the transcription engine about what the recording contains. Think of it as a brief description that steers the model's expectations. For example: "This is a meeting about AI-powered audio transcription tools." This helps the model make better word choices when the audio is ambiguous.
 
-Both fields follow a precedence hierarchy: values you set in the upload form override tag defaults, which override folder defaults, which override your personal defaults in [account settings](settings.md#custom-prompts-tab). If you regularly transcribe similar content, set your defaults at the tag or user level so you don't have to enter them every time.
+Both fields follow a precedence hierarchy: values you set in the upload form override tag defaults, which override folder defaults, which override your personal defaults in [account settings](settings.md#prompt-options-tab). If you regularly transcribe similar content, set your defaults at the tag or user level so you don't have to enter them every time.
 
 The same fields, along with the saved-template picker, are also available in the in-app recorder: after stopping a recording, expand **Upload settings**, then **Advanced ASR options**. Values set there travel with the recording through every upload path, including crash recovery and incognito processing.
 
 #### Transcription Model
 
-When your administrator has configured `TRANSCRIPTION_MODELS_AVAILABLE` (or curated a model list from the admin dashboard), the upload form gains a **Transcription model** dropdown that lets you pick the specific model used for this recording. The default option uses whichever model the resolved tag, folder, or admin default specifies. The dropdown is hidden if only one option would be available, since there is no real choice to offer.
+When your administrator has marked at least one model in the **Transcription models** section of the admin settings as visible to users, the upload form gains a **Transcription model** dropdown that lets you pick the model used for this recording. Each entry names a provider and a model, so the choice can switch between, for example, a hosted OpenAI model and a self-hosted WhisperX service. The first option, the default, uses whichever model the resolved tag, folder, or administrator default specifies. With no visible model, the dropdown is hidden and every recording uses the default.
 
 Like hotwords and initial prompt, the resolved model follows the precedence chain: per-upload selection beats tag default beats folder default beats the admin default. This is useful when you want to use a higher-quality model for an important recording without changing your defaults, or to fall back to a faster model for a quick transcript.
 
@@ -345,7 +349,7 @@ On phones the modal becomes a **bottom sheet** that slides up from the bottom of
 - Can be **dragged down to dismiss** — pull the header down past 120 px (or 25 % of viewport height) and the sheet animates fully off-screen
 - Has a sticky Cancel / Upload footer that sits right above the thumb's natural rest position
 
-The recording buttons, Input devices picker, and Options chip summary all behave identically on mobile and desktop.
+The tabs, the source control and the options behave identically on mobile and desktop. On narrow screens the three sources are stacked and the options take one column.
 
 ## Crash Recovery (v0.6.2+)
 
@@ -377,6 +381,24 @@ When you return to Speakr after a crash, you'll see a recovery modal offering to
 
 This feature provides peace of mind for long recordings - you can now record multi-hour sessions without fear of losing everything if something goes wrong.
 
+### Uploads Without a Connection
+
+When the connection or the server is down at the moment a recording is uploaded, the recording is kept in the browser and uploaded once the connection is back: when the browser reports a connection, and at the next start of Speakr. It is uploaded once. The copy kept for crash recovery is removed when the recording is saved for its upload, so no recovery is offered for it at the next start.
+
+When the upload's first request reached the server but its answer was lost, the next attempt is answered with the recording the server already stored, within 24 hours.
+
+### Uploads When the Storage Is Full
+
+When your account has a storage quota, a recording made in the app can be refused at the end because it does not fit. This happens when the recording was not streamed to the server while it was made, and for recordings made on the offline recorder page. The recording is kept in the browser until there is room. Its row in the processing queue stays under **Failed** with the message "Storage full" and the numbers: the space used, the quota, the size of the recording, and how much to free.
+
+- Delete recordings to make room. After a deletion, of one recording or several, the recording is uploaded again. If it still does not fit, the message shows the new numbers.
+- **Upload again** sends it at once.
+- **Save to Downloads** saves the audio file to the Downloads folder and removes the copy kept in the browser.
+
+The recording is also uploaded again at the next start of Speakr. A refusal for storage is not counted as a failed attempt, and the recording is never moved to the Downloads folder without your choice.
+
+With no connection when Speakr is opened, the offline recorder is shown: a page with a **Record** button. Its recordings are uploaded in the same way. See [Without a Connection](pwa.md#without-a-connection).
+
 ### Server-Side Recording Sessions (long recordings)
 
 If your administrator has enabled **server-side recording sessions**, in-app recordings stream their audio chunks to the server as you record, instead of buffering everything in your browser's memory. This unlocks two things:
@@ -395,7 +417,13 @@ If the pieces are still files on your computer, join them while uploading instea
 - **From the sidebar.** Use the "select multiple" button, tick two or more recordings, and choose **Merge**. A dialog opens where you can reorder the sources with the up and down arrows, add more recordings from a searchable list, set a title, and optionally delete the originals once the merged recording is created.
 - **From the recording view.** After you finish an in-app recording, the **Upload recording & notes** button has a small arrow on its right edge. Its menu offers **Merge with an existing recording**, which lets you append the recording you just made onto one or more existing recordings — the common case being an interrupted recording you had to restart. The new recording is added to the end by default, since it continues the earlier one.
 
-Because notes cannot be meaningfully combined, when more than one source has notes the dialog asks which recording's notes to keep (or to keep none). That same recording's prompt-template variables carry over as well, so the merged summary uses the intended context. **Participants and tags are combined from all sources**, and folder membership follows the first recording in the order.
+A merge takes at most 20 recordings. Deleting the originals, and keeping them without their audio, are offered only when you may delete recordings (an administrator can turn deletion off for users).
+
+The merged recording is checked against your storage quota before anything is stored, counting only the net growth over the source audio the merge frees when you delete the originals or keep them without their audio. If the merge would exceed your quota, nothing is stored and the sources keep their audio. When the problem is only that keeping the originals with their audio would not fit, the dialog stays open with a storage notice and keeping the originals without their audio preselected, so you can confirm at once.
+
+When the originals are deleted, their [files](transcripts.md#files) are moved to the merged recording. The dialog says so before you confirm, when one of the selected recordings has a file. Originals that are kept, with or without their audio, keep their files.
+
+Because notes cannot be meaningfully combined, when more than one source has notes the dialog asks which recording's notes to keep (or to keep none). That same recording's prompt-template variables carry over as well, so the merged summary uses the intended context. **Participants and tags are combined from all sources**, and folder membership follows the first recording in the order. When you revoked a group member's access to one of the recordings, or turned off their editing, the group tags and the group folder of the merged recording give that person no more than that.
 
 ## Best Practices for Quality Recordings
 
@@ -485,7 +513,9 @@ These browser configurations reduce security and should only be used for local d
 
 If your microphone isn't detected, first check that your browser has permission to access it. Click the padlock or information icon in the address bar and ensure microphone access is allowed. Verify your microphone is properly connected and selected as the default input device in your system settings. If problems persist, try using a different browser or restarting your current browser.
 
-When system audio recording isn't working, the most common issue is forgetting to check the "Also share system audio" checkbox when selecting what to share. This checkbox appears at the bottom of the screen/tab selection dialog and must be enabled. Make sure you're selecting either the entire screen or a browser tab, not an individual application window, as application audio sharing is often not supported.
+When system audio recording isn't working, the most common issue is forgetting to check the "Also share system audio" checkbox when selecting what to share. This checkbox appears at the bottom of the screen/tab selection dialog and must be enabled. Make sure you're selecting either the entire screen or a browser tab. On Windows and ChromeOS (in Chrome or Edge) an individual application window can be selected instead, as application-window audio sharing is supported there.
+
+On Windows, system audio cannot be recorded with the usual method while some headsets are in surround mode. The message "System audio couldn't be started" is then shown. Start the recording again. In Chrome and Edge, a different recording method is then used until the page is reloaded. Calls in the Microsoft Teams desktop app are not recorded with this method. To record such a call, turn off the surround mode of the headset.
 
 If you're on a locally hosted instance and can't record audio, check whether you're accessing Speakr via HTTP. Browsers block audio recording on insecure connections for security reasons. Either set up HTTPS with a reverse proxy or configure your browser using the instructions above to allow audio recording on your specific HTTP URL.
 

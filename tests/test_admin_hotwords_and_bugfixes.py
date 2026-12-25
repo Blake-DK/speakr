@@ -11,12 +11,11 @@ Validates:
 Run with: docker exec speakr-dev python /app/tests/test_recent_fixes.py
 """
 
-import os
 import sys
 import json
 import secrets
 from pathlib import Path
-from unittest.mock import patch, MagicMock, PropertyMock
+from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -54,7 +53,7 @@ def test_admin_default_hotwords():
     """Test admin_default_hotwords SystemSetting behavior."""
     print("\n=== Testing Admin Default Hotwords ===")
 
-    from src.app import app, db
+    from src.app import app
     from src.models import SystemSetting
 
     def t1():
@@ -174,8 +173,7 @@ def test_chat_api_fix():
                 mock_completion.choices[0].message.content = "This is the AI response"
 
                 with patch('src.services.llm.call_chat_completion', return_value=mock_completion), \
-                     patch('src.services.llm.chat_client', new=MagicMock()), \
-                     patch('src.api.api_v1.has_recording_access', return_value=True):
+                     patch('src.services.llm.chat_client', new=MagicMock()):
                     client = app.test_client()
                     response = client.post(
                         f"/api/v1/recordings/{recording.id}/chat",
@@ -391,7 +389,3 @@ def main():
             print(f"  - {name}: {error}")
 
     return 0 if FAILED == 0 else 1
-
-
-if __name__ == '__main__':
-    sys.exit(main())

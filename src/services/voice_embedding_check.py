@@ -102,16 +102,23 @@ def backend_fingerprint():
     decides; this only says when it is worth running one.
     """
     try:
-        from src.services.transcription.registry import get_registry
-        registry = get_registry()
-        connector = registry.get_active_connector()
+        from src.services import asr_config
+        connector = asr_config.default_connector()
+        if connector is None:
+            raise LookupError('no transcription model is configured')
+        provider_name = getattr(connector, 'PROVIDER_NAME', None)
+        if not isinstance(provider_name, str):
+            provider_name = asr_config.default_connector_name()
+        base_url = getattr(connector, 'base_url', None)
+        if not isinstance(base_url, str):
+            base_url = ''
+        model = getattr(connector, 'model', None)
+        if not isinstance(model, str):
+            model = ''
         parts = [
-            registry.get_active_connector_name() or '',
-            str(getattr(connector, 'base_url', '') or ''),
-            # The model the probe sends. Without an admin default this is the
-            # connector's own model, as before, so stored fingerprints stay
-            # valid; choosing a default model triggers one fresh probe.
-            str(default_transcription_model() or getattr(connector, 'model', '') or ''),
+            provider_name or '',
+            str(base_url or ''),
+            str(default_transcription_model() or model or ''),
         ]
     except Exception as e:
         logger.debug(f"Could not fingerprint the transcription backend: {e}")
@@ -123,8 +130,10 @@ def embeddings_supported():
     """Whether the active connector returns speaker embeddings at all."""
     try:
         from src.services.transcription.base import TranscriptionCapability
-        from src.services.transcription.registry import get_registry
-        connector = get_registry().get_active_connector()
+        from src.services import asr_config
+        connector = asr_config.default_connector()
+        if connector is None:
+            return False
         return bool(connector.supports(TranscriptionCapability.SPEAKER_EMBEDDINGS))
     except Exception as e:
         logger.debug(f"Could not determine speaker-embedding support: {e}")
@@ -140,15 +149,26 @@ def probe_backend():
     """
     from src.services.transcription.base import TranscriptionRequest
     from src.services.transcription.provider_tasks import audio_task_key
-    from src.services.transcription.registry import get_registry
 
     if not os.path.exists(CANARY_PATH):
         raise CanaryUnavailable(f'canary clip missing at {CANARY_PATH}')
 
+    # Use the same default as a recording. A broken profile must not lead
+    # to probing a different backend (#380, #409).
+    from src.services import asr_config
     try:
-        connector = get_registry().get_active_connector()
+        saved_default = asr_config.default_profile_id() is not None
+        connector, model = asr_config.resolve_default()
+    except asr_config.ASRProfileUnavailable as e:
+        raise CanaryUnavailable(str(e)) from e
     except Exception as e:
-        raise CanaryUnavailable(f'no active transcription connector: {e}')
+        raise CanaryUnavailable(f'no active transcription connector: {e}') from e
+    if connector is None:
+        from src.services.transcription.exceptions import NOT_CONFIGURED_MESSAGE
+        raise CanaryUnavailable(NOT_CONFIGURED_MESSAGE)
+    # A profile without a model sends none, and the environment connector
+    # has its own model.
+    model = (model or None) if saved_default else None
 
     try:
         with open(CANARY_PATH, 'rb') as f:
@@ -160,7 +180,7 @@ def probe_backend():
                 diarize=True,
                 min_speakers=1,
                 max_speakers=1,
-                model=default_transcription_model(),
+                model=model,
                 task_key=audio_task_key('speakr-voice-check', CANARY_PATH),
             ))
     except Exception as e:
@@ -213,7 +233,22 @@ def get_status(app=None):
         'detail': reference.get('detail'),
         'supported': embeddings_supported(),
         'spaces': spaces_status(),
+        'local': local_status(),
     }
+
+
+def local_status():
+    """Whether voice vectors are computed on this server, for the admin page.
+
+    {'state', 'enabled', 'model_path', 'space_id'}; the states are those of
+    local_voice_embeddings.state(). Never raises.
+    """
+    try:
+        from src.services import local_voice_embeddings
+        return local_voice_embeddings.status()
+    except Exception as e:
+        logger.debug(f"Could not read the state of the local speaker embeddings: {e}")
+        return {'state': 'off', 'enabled': False, 'model_path': None, 'space_id': None}
 
 
 def check_voice_embeddings(app, force=False):
@@ -230,7 +265,8 @@ def check_voice_embeddings(app, force=False):
         _clear_notification(app)
         _spaces(lambda vp: vp.clear_current_space())
         return {'status': STATUS_UNKNOWN, 'supported': False,
-                'detail': 'the active connector does not return speaker embeddings'}
+                'detail': 'the active connector does not return speaker embeddings',
+                'spaces': spaces_status(), 'local': local_status()}
 
     reference = load_reference()
     fingerprint = backend_fingerprint()
@@ -424,16 +460,23 @@ def _spaces(fn):
 
 def _initialize_spaces(vp, reference):
     from src.models import VoiceEmbeddingSpace
-    if VoiceEmbeddingSpace.query.count() == 0:
+    # A local extractor can have its own row before the first backend check.
+    # It has no canary and must not prevent the legacy profiles being assigned.
+    if not any(space.canary_embedding for space in VoiceEmbeddingSpace.query.all()):
         vp.register_space(reference['embedding'], reference.get('backend_fingerprint'))
 
 
 def spaces_status():
-    """Voice spaces for the admin card: which is current, samples, threshold."""
+    """Voice spaces for the admin card: which is current, samples, threshold.
+
+    current marks the space of this instance (the backend's, or the local
+    model's when the backend returns no vectors).
+    """
     try:
         from src.models import SpeakerVoiceSample, VoiceEmbeddingSpace
         from src.services import voice_profiles as vp
-        current, legacy = vp.current_space_id(), vp.legacy_space_id()
+        current, legacy = vp.storage_space_id(), vp.legacy_space_id()
+        local = (local_status() or {}).get('space_id')
         counts = {}
         for (space_id,) in SpeakerVoiceSample.query.with_entities(SpeakerVoiceSample.space_id).all():
             key = vp.effective_space(space_id)
@@ -451,6 +494,10 @@ def spaces_status():
             item = space.to_dict()
             item['current'] = space.id == current
             item['legacy'] = space.id == legacy
+            # A space of a model on this server: it has a fingerprint and no
+            # canary clip, and only the registered one is in use.
+            item['local'] = space.id == local or (
+                not space.canary_embedding and str(space.backend_fingerprint or '').startswith('local:'))
             item['sample_count'] = counts.get(space.id, 0)
             item['calibrated_threshold'] = vp.calibrated_threshold(space.id)
             out.append(item)

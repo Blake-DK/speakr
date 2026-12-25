@@ -31,6 +31,12 @@ WEBHOOK_EVENT_TYPES = (
     'recording.deleted',
     'recording.share.created',
     'recording.share.revoked',
+    # A meeting bot (src/services/meeting_bots/service.py). Never the
+    # meeting URL or the provider's handle of the bot.
+    'meeting_bot.started',
+    'meeting_bot.recording',
+    'meeting_bot.ended',
+    'meeting_bot.failed',
     'webhook.test',
 )
 
@@ -40,6 +46,7 @@ WEBHOOK_DELIVERY_STATUSES = (
     'success',           # 2xx received
     'failed',            # last attempt was a retryable error; may be re-tried
     'permanent_failure', # retries exhausted, or non-retryable status
+    'refused',           # not sent: the user no longer sees the shared recording
 )
 
 

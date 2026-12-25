@@ -7,7 +7,9 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Optional, List, Dict, Any, BinaryIO, Callable, Set, Type, FrozenSet
+from typing import Optional, List, Dict, Any, BinaryIO, Callable, Set, FrozenSet
+
+import httpx
 
 
 class TranscriptionCapability(Enum):
@@ -23,6 +25,7 @@ class TranscriptionCapability(Enum):
     HOTWORDS = auto()              # Hotword/keyword biasing (or prompt-based equivalent)
     INITIAL_PROMPT = auto()        # Free-text initial prompt / context hint
     STREAMING = auto()             # Real-time streaming transcription
+    LANGUAGE_SELECTION = auto()    # Accepts an explicit language parameter (request.language)
 
 
 @dataclass
@@ -58,6 +61,124 @@ class ConnectorSpecifications:
 
 # Default specifications for connectors that don't define their own
 DEFAULT_SPECIFICATIONS = ConnectorSpecifications()
+
+
+class ProbeUnsupportedError(Exception):
+    """The connector has no cheap authenticated request that proves its config."""
+
+
+@dataclass
+class ProbeResult:
+    """Outcome of a real, cheap request against the provider.
+
+    ``ok`` is True only when the provider authenticated the request. ``models``
+    is the unfiltered model list when the provider reports one. A provider
+    error keeps ``status``; a timeout or a refused connection leaves it None
+    and explains the failure in ``message``. ``code`` names a failure that the
+    admin page words in the language of the interface.
+    """
+
+    ok: bool = False
+    models: List[Dict[str, Any]] = field(default_factory=list)
+    status: Optional[int] = None
+    message: str = ''
+    code: str = ''
+
+
+# A probe must be cheap; the provider gets ten seconds to answer.
+PROBE_TIMEOUT_SECONDS = 10.0
+
+# Time allowed to send a request body that holds a whole audio file (#795).
+UPLOAD_WRITE_TIMEOUT_SECONDS = 1800.0
+
+
+def effective_asr_timeout(config_timeout):
+    """Return the saved/env ``asr_timeout_seconds`` override, else *config_timeout*."""
+    from src.utils import system_settings
+    value = system_settings.explicit('asr_timeout_seconds')
+    return config_timeout if value is None else value
+
+
+def upload_timeout(write: float = UPLOAD_WRITE_TIMEOUT_SECONDS, *, default: float = 60.0,
+                   **limits: Optional[float]) -> httpx.Timeout:
+    """The httpx timeout of a client that sends a whole audio file.
+
+    httpcore writes a request body over TLS in one ``send()`` call, and the
+    socket timeout applies to that whole call. The write timeout therefore
+    limits the total upload time, not a stall between chunks, and a short
+    one fails every file that takes longer to send (#795). The write timeout
+    is ``write``; connect, read and pool are ``default`` unless ``limits``
+    names them.
+    """
+    return httpx.Timeout(default, write=write, **limits)
+
+
+def probe_result_from_response(response: httpx.Response) -> ProbeResult:
+    """Turn an OpenAI-style ``/models`` response into a ProbeResult."""
+    status = response.status_code
+    if status != 200:
+        return ProbeResult(
+            ok=False,
+            status=status,
+            message=_probe_error_detail(response),
+        )
+    models = []
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    data = payload.get('data') if isinstance(payload, dict) else None
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get('id') or item.get('name')
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        entry = {'id': model_id.strip(), 'label': model_id.strip()}
+        if item.get('owned_by'):
+            entry['owned_by'] = item['owned_by']
+        models.append(entry)
+    return ProbeResult(ok=True, models=models, status=status, message='Connected.')
+
+
+def probe_failure(error: Exception) -> ProbeResult:
+    """Turn a transport error into a failed ProbeResult."""
+    if isinstance(error, httpx.TimeoutException):
+        return ProbeResult(ok=False, message='The provider request timed out.')
+    return ProbeResult(ok=False, message=f'Could not reach the provider: {error}')
+
+
+def filter_probe_models(models: List[Dict[str, Any]], filters) -> List[Dict[str, Any]]:
+    """Keep the models whose id contains one of ``filters`` (case-insensitive)."""
+    terms = tuple(term.lower() for term in (filters or ()) if term)
+    if not terms:
+        return list(models)
+    return [
+        model for model in models
+        if any(term in str(model.get('id', '')).lower() for term in terms)
+    ]
+
+
+def _probe_error_detail(response: httpx.Response) -> str:
+    detail = ''
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            error = payload.get('error')
+            if isinstance(error, dict):
+                detail = error.get('message') or error.get('code') or ''
+            elif isinstance(error, str):
+                detail = error
+            detail = detail or payload.get('message') or payload.get('detail') or ''
+    except ValueError:
+        pass
+    if not detail:
+        try:
+            detail = (response.text or '').strip()
+        except Exception:  # noqa: BLE001
+            detail = ''
+    detail = ' '.join(str(detail).split())
+    return detail[:300] or f'HTTP {response.status_code}'
 
 
 @dataclass
@@ -114,6 +235,22 @@ class TranscriptionRequest:
     should_cancel: Optional[Callable[[], bool]] = None
 
 
+def provider_speaker_name(name):
+    """A speaker name returned by a transcription service, in the form that is
+    stored, or None when the value is not a name.
+
+    The rules of the other automatic names apply: whitespace and line breaks
+    are collapsed to one space, the name is cut to the column width
+    (clip_speaker_name), and a diarization label such as SPEAKER_01 or
+    "Unknown Speaker" is refused (is_real_speaker_name).
+    """
+    from src.utils.speaker_labels import clip_speaker_name, is_real_speaker_name
+    if not isinstance(name, str):
+        return None
+    name = clip_speaker_name(' '.join(name.split()))
+    return name if is_real_speaker_name(name) else None
+
+
 @dataclass
 class TranscriptionSegment:
     """Single segment of transcription with optional metadata."""
@@ -123,6 +260,8 @@ class TranscriptionSegment:
     end_time: Optional[float] = None
     confidence: Optional[float] = None
     words: Optional[List[Dict[str, Any]]] = None
+    # Enrolled identity, independent of the anonymous label local to a chunk.
+    identified_speaker: Optional[str] = None
 
 
 @dataclass
@@ -146,6 +285,9 @@ class TranscriptionResponse:
 
     # Raw response for debugging
     raw_response: Optional[Dict[str, Any]] = None
+
+    # Set by the worker for local vectors. Connector vectors use the backend's space.
+    speaker_embeddings_space_id: Optional[int] = None
 
     def normalize_speaker_labels(self) -> Dict[Any, str]:
         """
@@ -197,7 +339,10 @@ class TranscriptionResponse:
         The speaker labels are normalized first (normalize_speaker_labels),
         in place: every stored transcript passes through this method, so the
         segments, `speakers` and `speaker_embeddings` of this result carry
-        the stored labels afterwards.
+        the stored labels afterwards. A name of the service
+        (`identified_speaker`) is stored in place of the label after
+        provider_speaker_name(); a value that is not a name is removed from
+        the segment, which keeps its label.
 
         Returns a JSON string in the format expected by the existing codebase:
         [
@@ -211,16 +356,19 @@ class TranscriptionResponse:
         ]
         """
         self.normalize_speaker_labels()
+        for seg in self.segments or []:
+            if seg.identified_speaker is not None:
+                seg.identified_speaker = provider_speaker_name(seg.identified_speaker)
         if self.segments:
             return json.dumps([
                 {
-                    'speaker': seg.speaker or 'Unknown Speaker',
+                    'speaker': seg.identified_speaker or seg.speaker or 'Unknown Speaker',
                     'sentence': seg.text,
                     'start_time': seg.start_time,
                     'end_time': seg.end_time
                 }
                 for seg in self.segments
-            ])
+            ], ensure_ascii=False)
         # If no segments, return plain text (for non-diarized transcriptions)
         return self.text
 
@@ -228,7 +376,7 @@ class TranscriptionResponse:
         """Check if this response contains diarization data."""
         if not self.segments:
             return False
-        return any(seg.speaker for seg in self.segments)
+        return any(seg.speaker or seg.identified_speaker for seg in self.segments)
 
 
 class BaseTranscriptionConnector(ABC):
@@ -237,6 +385,14 @@ class BaseTranscriptionConnector(ABC):
     # Class-level capability declarations - subclasses should override
     CAPABILITIES: Set[TranscriptionCapability] = set()
     PROVIDER_NAME: str = "unknown"
+
+    # Readable name and one-line description shown by the admin UI.
+    DISPLAY_NAME: str = ""
+    DESCRIPTION: str = ""
+
+    # Substring filters applied by "Discover models" to the probe result.
+    # Empty means every model the provider reports is offered.
+    MODEL_FILTERS: tuple = ()
 
     # Provider-specific constraints - subclasses should override
     SPECIFICATIONS: ConnectorSpecifications = DEFAULT_SPECIFICATIONS
@@ -330,6 +486,11 @@ class BaseTranscriptionConnector(ABC):
         return TranscriptionCapability.INITIAL_PROMPT in self.CAPABILITIES
 
     @property
+    def supports_language_selection(self) -> bool:
+        """Check if connector accepts an explicit transcription language."""
+        return TranscriptionCapability.LANGUAGE_SELECTION in self.CAPABILITIES
+
+    @property
     def specifications(self) -> ConnectorSpecifications:
         """Get connector specifications."""
         return self.SPECIFICATIONS
@@ -355,6 +516,17 @@ class BaseTranscriptionConnector(ABC):
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not implement list_models()"
+        )
+
+    def probe(self) -> 'ProbeResult':
+        """Perform one real, cheap request that proves the configuration.
+
+        Returns a ProbeResult on success or provider error. Connectors without
+        a cheap authenticated request raise ProbeUnsupportedError instead of
+        pretending the configuration works.
+        """
+        raise ProbeUnsupportedError(
+            f"{type(self).__name__} does not implement probe()"
         )
 
     def health_check(self) -> bool:

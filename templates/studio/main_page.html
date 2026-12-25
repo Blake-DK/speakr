@@ -2,8 +2,8 @@
     file with one marked line, at the end of the body, outside the Vue app, so the
     scripts here run).
 
-    - static/js/studio/main-page.js: the "what to share" dialog before the browser's
-      screen-share picker (static/js/studio/share-help.js).
+    - the texts of the "what to share" dialog before the browser's screen-share picker
+      (static/js/studio/main-page.js, which static/js/app.modular.js imports).
     - no placeholder speaker (src/studio/speaker_view.py): the setting for
       static/js/studio/speaker-view.js, and static/css/studio/main-page.css. -#}
 <script>
@@ -15,4 +15,3 @@
 </script>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/studio/main-page.css', v=app_version) }}" data-studio-speaker-css>
 <script src="{{ url_for('static', filename='js/studio/strings.js', v=app_version) }}"></script>
-<script type="module" src="{{ url_for('static', filename='js/studio/main-page.js', v=app_version) }}" data-studio-main-page></script>

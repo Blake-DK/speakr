@@ -5,10 +5,10 @@ import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import contextmanager
 from typing import Optional, Tuple
 from flask import current_app
 from src.utils.log_filters import loggable_error, loggable_path
+from src.utils.media_input import MEDIA_INPUT
 
 
 # Configuration constants
@@ -104,7 +104,7 @@ def convert_to_mp3(
     
     cmd = [
         'ffmpeg',
-        '-i', input_path,
+        *MEDIA_INPUT, '-i', input_path,
         '-y',  # Overwrite output
         '-acodec', 'libmp3lame',
         '-b:a', bitrate,
@@ -124,7 +124,9 @@ def extract_audio_from_video(
     bitrate: str = DEFAULT_MP3_BITRATE,
     cleanup_original: bool = True,
     copy_stream: bool = False,
-    allow_debug_copy: bool = True
+    allow_debug_copy: bool = True,
+    keep_start: Optional[int] = None,
+    keep_end: Optional[int] = None,
 ) -> Tuple[str, str]:
     """
     Extract audio track from video file.
@@ -149,6 +151,7 @@ def extract_audio_from_video(
         FFmpegError: If extraction fails
     """
     base_path = os.path.splitext(video_path)[0]
+    temp_audio_path = None
     
     try:
         if copy_stream or output_format == 'copy':
@@ -166,23 +169,26 @@ def extract_audio_from_video(
                     'opus': {'ext': 'opus', 'mime': 'audio/opus'},
                     'vorbis': {'ext': 'ogg', 'mime': 'audio/ogg'},
                     'flac': {'ext': 'flac', 'mime': 'audio/flac'},
+                    'pcm_s16le': {'ext': 'wav', 'mime': 'audio/wav'},
+                    'pcm_s24le': {'ext': 'wav', 'mime': 'audio/wav'},
+                    'pcm_s32le': {'ext': 'wav', 'mime': 'audio/wav'},
+                    'pcm_f32le': {'ext': 'wav', 'mime': 'audio/wav'},
                 }
                 
                 if audio_codec in codec_map:
                     output_ext = codec_map[audio_codec]['ext']
                     mime_type = codec_map[audio_codec]['mime']
                 else:
-                    # Default to m4a for unknown codecs
-                    current_app.logger.warning(f"Unknown audio codec '{audio_codec}', defaulting to m4a container")
-                    output_ext = 'm4a'
-                    mime_type = 'audio/mp4'
+                    # No container is known for this codec, and m4a refuses
+                    # most of them: the audio is encoded as MP3 below.
+                    raise ValueError(f"no container for a copy of audio codec '{audio_codec}'")
                 
                 temp_audio_path = f"{base_path}_audio_temp.{output_ext}"
                 final_audio_path = f"{base_path}_audio.{output_ext}"
                 
                 cmd = [
                     'ffmpeg',
-                    '-i', video_path,
+                    *MEDIA_INPUT, '-i', video_path,
                     '-y',
                     '-vn',  # No video
                     '-acodec', 'copy',  # Copy audio stream without re-encoding
@@ -195,7 +201,7 @@ def extract_audio_from_video(
                 current_app.logger.info(f"Copying audio stream (codec: {audio_codec}) without re-encoding")
                 
             except Exception as probe_error:
-                current_app.logger.warning(f"Failed to detect audio codec: {probe_error}. Falling back to MP3 encoding.")
+                current_app.logger.warning(f"Audio stream cannot be copied: {loggable_error(probe_error, video_path)}. Falling back to MP3 encoding.")
                 # Fallback to MP3 encoding if we can't detect the codec
                 output_ext = 'mp3'
                 mime_type = 'audio/mpeg'
@@ -204,7 +210,7 @@ def extract_audio_from_video(
                 
                 cmd = [
                     'ffmpeg',
-                    '-i', video_path,
+                    *MEDIA_INPUT, '-i', video_path,
                     '-y',
                     '-vn',
                     '-acodec', 'libmp3lame',
@@ -220,7 +226,7 @@ def extract_audio_from_video(
             final_audio_path = f"{base_path}_audio.mp3"
             cmd = [
                 'ffmpeg',
-                '-i', video_path,
+                *MEDIA_INPUT, '-i', video_path,
                 '-y',
                 '-vn',  # No video
                 '-acodec', 'libmp3lame',
@@ -236,7 +242,7 @@ def extract_audio_from_video(
             final_audio_path = f"{base_path}_audio.wav"
             cmd = [
                 'ffmpeg',
-                '-i', video_path,
+                *MEDIA_INPUT, '-i', video_path,
                 '-y',
                 '-vn',
                 '-acodec', 'pcm_s16le',
@@ -249,7 +255,7 @@ def extract_audio_from_video(
             final_audio_path = f"{base_path}_audio.flac"
             cmd = [
                 'ffmpeg',
-                '-i', video_path,
+                *MEDIA_INPUT, '-i', video_path,
                 '-y',
                 '-vn',
                 '-acodec', 'flac',
@@ -262,7 +268,7 @@ def extract_audio_from_video(
             final_audio_path = f"{base_path}_audio.opus"
             cmd = [
                 'ffmpeg',
-                '-i', video_path,
+                *MEDIA_INPUT, '-i', video_path,
                 '-y',
                 '-vn',
                 '-acodec', 'libopus',
@@ -273,6 +279,7 @@ def extract_audio_from_video(
         else:
             raise ValueError(f"Unsupported output format: {output_format}")
         
+        cmd = _with_keep_span(cmd, keep_start, keep_end)
         _run_ffmpeg_command(cmd, f"Audio extraction from {os.path.basename(video_path)}")
         
         # Optionally preserve temp file for debugging
@@ -294,14 +301,34 @@ def extract_audio_from_video(
         
         return final_audio_path, mime_type
         
-    except Exception as e:
+    except Exception:
         # Clean up temp file on error
-        if os.path.exists(temp_audio_path):
+        if temp_audio_path and os.path.exists(temp_audio_path):
             try:
                 os.remove(temp_audio_path)
-            except:
+            except OSError:
                 pass
         raise
+
+
+def _with_keep_span(cmd, keep_start, keep_end):
+    """Place `-ss` and `-to` before `-i` so the encode keeps that span.
+
+    Both values are whole seconds. A missing end reads through the real end
+    of the input. The command is unchanged when neither value is set.
+    """
+    options = []
+    if keep_start:
+        options.extend(['-ss', str(int(keep_start))])
+    if keep_end is not None:
+        options.extend(['-to', str(int(keep_end))])
+    if not options:
+        return cmd
+    try:
+        input_at = cmd.index('-i')
+    except ValueError:
+        return ['ffmpeg', *options, *cmd[1:]]
+    return [*cmd[:input_at], *options, *cmd[input_at:]]
 
 
 def compress_audio(
@@ -309,7 +336,9 @@ def compress_audio(
     codec: str = 'mp3',
     bitrate: str = DEFAULT_MP3_BITRATE,
     delete_original: bool = True,
-    codec_info: Optional[dict] = None
+    codec_info: Optional[dict] = None,
+    keep_start: Optional[int] = None,
+    keep_end: Optional[int] = None,
 ) -> Tuple[str, str, Optional[dict]]:
     """
     Compress audio file to specified codec.
@@ -364,7 +393,9 @@ def compress_audio(
         # Get original file size for logging
         original_size = os.path.getsize(input_path)
         
-        cmd = ['ffmpeg', '-i', input_path, '-y'] + config['cmd_args'] + [temp_output_path]
+        cmd = _with_keep_span(
+            ['ffmpeg', *MEDIA_INPUT, '-i', input_path, '-y'] + config['cmd_args'] + [temp_output_path],
+            keep_start, keep_end)
         
         _run_ffmpeg_command(cmd, f"Compression of {os.path.basename(input_path)} to {codec}")
         
@@ -386,12 +417,12 @@ def compress_audio(
         # Return codec_info as None since file was converted (codec changed)
         return final_output_path, config['mime'], None
         
-    except Exception as e:
+    except Exception:
         # Clean up temp file if it exists
         if os.path.exists(temp_output_path):
             try:
                 os.remove(temp_output_path)
-            except:
+            except OSError:
                 pass
         # Re-raise with codec_info preservation
         raise
@@ -418,7 +449,7 @@ def extract_audio_segment(
     """
     cmd = [
         'ffmpeg',
-        '-i', input_path,
+        *MEDIA_INPUT, '-i', input_path,
         '-ss', str(start_time),
         '-t', str(duration),
         '-vn',           # Drop video streams (audio segment only)
@@ -428,6 +459,29 @@ def extract_audio_segment(
     ]
     
     _run_ffmpeg_command(cmd, f"Segment extraction from {os.path.basename(input_path)}")
+
+
+def decode_span_to_pcm(input_path: str, start_time: float, duration: float, sample_rate: int = 16000) -> bytes:
+    """
+    Decode one span of a media file to mono PCM on a pipe.
+
+    Returns the samples as little-endian 32-bit floats at sample_rate. No
+    file is written. Only a local file is read (src/utils/media_input.py).
+
+    Raises:
+        FFmpegNotFoundError: If FFmpeg is not installed
+        FFmpegTimeoutError: If the decode runs past FFMPEG_TIMEOUT_SECONDS
+        FFmpegError: If the span cannot be decoded
+    """
+    cmd = [
+        'ffmpeg', '-nostdin', '-v', 'error',
+        '-ss', str(start_time),          # before -i: seek, do not decode up to the span
+        *MEDIA_INPUT, '-i', os.path.abspath(input_path),
+        '-t', str(duration),
+        '-vn', '-ac', '1', '-ar', str(sample_rate),
+        '-f', 'f32le', '-',
+    ]
+    return _run_ffmpeg_command(cmd, "Span decode to PCM")
 
 
 def remux_mp3_in_place(filepath: str) -> None:
@@ -455,7 +509,7 @@ def remux_mp3_in_place(filepath: str) -> None:
         cmd = [
             'ffmpeg',
             '-y',
-            '-i', filepath,
+            *MEDIA_INPUT, '-i', filepath,
             '-map', '0:a:0',
             '-c:a', 'copy',
             '-map_metadata', '0',
@@ -514,7 +568,7 @@ def remux_fragmented_mp4_in_place(filepath: str) -> bool:
     try:
         cmd = [
             'ffmpeg', '-y', '-v', 'error',
-            '-i', filepath,
+            *MEDIA_INPUT, '-i', filepath,
             '-map', '0:v?', '-map', '0:a?', '-map', '0:s?',
             '-c', 'copy',
             '-map_metadata', '0',
@@ -559,45 +613,6 @@ def remux_fragmented_mp4_in_place(filepath: str) -> bool:
                 pass
 
 
-@contextmanager
-def temp_audio_conversion(input_path: str, target_format: str = 'mp3'):
-    """
-    Context manager for temporary audio conversion.
-    Automatically cleans up temp file on exit.
-    
-    Example:
-        with temp_audio_conversion(input_path, 'mp3') as mp3_path:
-            # Use mp3_path
-            process_audio(mp3_path)
-        # mp3_path is automatically deleted
-        
-    Args:
-        input_path: Path to input audio file
-        target_format: Target format ('mp3', 'wav', etc.)
-        
-    Yields:
-        Path to temporary converted file
-    """
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=f'.{target_format}', delete=False) as temp_file:
-            temp_path = temp_file.name
-        
-        if target_format == 'mp3':
-            convert_to_mp3(input_path, temp_path)
-        else:
-            raise ValueError(f"Unsupported target format: {target_format}")
-        
-        yield temp_path
-        
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception as e:
-                current_app.logger.warning(f"Failed to cleanup temp file {temp_path}: {e}")
-
-
 def decode_ffmpeg_output(data) -> str:
     """
     Decode ffmpeg/ffprobe byte output defensively.
@@ -631,13 +646,17 @@ def _command_files(cmd):
     return [arg for arg in cmd if isinstance(arg, str) and os.sep in arg]
 
 
-def _run_ffmpeg_command(cmd: list, operation_description: str) -> None:
+def _run_ffmpeg_command(cmd: list, operation_description: str) -> bytes:
     """
     Execute FFmpeg command with consistent error handling.
 
     Args:
         cmd: FFmpeg command as list of strings
         operation_description: Human-readable description for error messages
+
+    Returns:
+        What FFmpeg wrote to standard output: the data of a command that
+        writes to a pipe, otherwise empty.
 
     Raises:
         FFmpegNotFoundError: If FFmpeg is not installed
@@ -655,6 +674,7 @@ def _run_ffmpeg_command(cmd: list, operation_description: str) -> None:
             timeout=FFMPEG_TIMEOUT_SECONDS,
         )
         current_app.logger.debug(f"FFmpeg {operation_description} completed successfully")
+        return result.stdout
 
     except FileNotFoundError:
         error_msg = "FFmpeg not found. Please ensure FFmpeg is installed and in the system's PATH."

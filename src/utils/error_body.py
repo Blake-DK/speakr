@@ -47,12 +47,45 @@ def looks_like_html(text):
     return stripped.startswith('<') or bool(_HTML_MARK.search(stripped[:2000]))
 
 
+# Element boundaries of a page, where one piece of its text ends
+_HTML_BLOCK = re.compile(
+    r'<\s*/?\s*(?:title|h[1-6]|p|div|center|address|td|th|li|dt|dd|pre|br|hr)\b[^>]*>', re.I)
+# A gateway's signature line: "nginx/1.30.8", "Apache/2.4.62 (Debian) Server at host Port 80"
+_SERVER_SIGNATURE = re.compile(
+    r'(?i)(?:nginx|openresty|apache|caddy|microsoft-iis|envoy|traefik)(?:/[\w.\-]+)?'
+    r'(?:\s*\([^)]*\))?(?:\s+server at\b.*)?')
+# The same signature trailing real text in one fragment ("502 Bad Gateway nginx/1.30.8").
+# It must have a version number ("nginx/1.30.8", "Apache/2.4.62 (Debian) Server at
+# host Port 80") or be "Apache Server at host Port 80", so that a sentence about a
+# server ("could not connect to nginx (connection refused)", "the apache server at
+# 10.0.0.5 refused the connection") and a path or address that ends in a server
+# name ("/etc/nginx/nginx.conf") are kept. Every repetition is bounded: an
+# unbounded one made the search quadratic in the length of the page.
+_SERVER_TRAILING = re.compile(
+    r'(?i)(?<![\w/.\-])(?:nginx|openresty|apache|caddy|microsoft-iis|envoy|traefik)'
+    r'(?:/\d[\w.\-]{0,40}(?:\s?\([^()]{0,80}\))?(?:\s+server at\s.{0,200})?'
+    r'|\s+server at\s\S{1,255}\s+port\s+\d{1,5})$')
+
+
 def html_to_text(text):
-    """The visible text of an HTML page, on one line."""
+    """The visible text of an HTML page, on one line.
+
+    A piece of text that only names the server ("nginx/1.30.8") is dropped,
+    and so is one that repeats the piece before it: a gateway page states its
+    status in <title> and again in <h1> (#757). A signature trailing real text
+    in the same piece is stripped, keeping that text.
+    """
     text = _HTML_DROP.sub(' ', text)
-    text = _HTML_TAG.sub(' ', text)
-    text = html.unescape(text)
-    return re.sub(r'\s+', ' ', text).strip()
+    kept = []
+    for fragment in _HTML_BLOCK.split(text):
+        fragment = re.sub(r'\s+', ' ', html.unescape(_HTML_TAG.sub(' ', fragment))).strip()
+        fragment = _SERVER_TRAILING.sub('', fragment).strip()
+        if not fragment or _SERVER_SIGNATURE.fullmatch(fragment):
+            continue
+        if kept and fragment.casefold() == kept[-1].casefold():
+            continue
+        kept.append(fragment)
+    return ' '.join(kept)
 
 
 def _opaque(match):

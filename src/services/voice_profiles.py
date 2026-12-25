@@ -10,7 +10,9 @@ from the samples, removing a wrongly assigned sample undoes it completely.
 
 Embeddings are only ever compared within one embedding space (one model; see
 models/voice.py and voice_embedding_check.py). A NULL space means the legacy
-space: everything stored before spaces existed.
+space: everything stored before spaces existed. Vectors computed on this
+server (local_voice_embeddings.py) have a space of their own, which is never
+the legacy space and never the space of a transcription backend.
 
 Profiles built before samples existed live in Speaker.average_embedding. They
 are read as one "legacy" sample, weighted by how many recordings built them,
@@ -20,6 +22,7 @@ to date from the samples for the code and API fields that still read them.
 """
 
 import logging
+import math
 import os
 import time
 from datetime import datetime
@@ -52,9 +55,14 @@ LEGACY_MAX_WEIGHT = 5.0
 DEFAULT_SUGGESTION_THRESHOLD = 0.60
 DEFAULT_AUTO_LABEL_THRESHOLDS = {'low': 0.3, 'medium': 0.6, 'high': 0.8}
 AMBIGUITY_MARGIN = 0.05
+# Within one recording, compare each chunk with the voices heard so far. This
+# is the lowest similarity ever taken as the same voice; chunk_match_threshold()
+# raises it to the calibrated threshold of the embedding space.
+CHUNK_MATCH_SIMILARITY = 0.70
 
 SETTING_CURRENT_SPACE = 'voice_space_current'
 SETTING_LEGACY_SPACE = 'voice_space_legacy'
+SETTING_LOCAL_SPACE = 'voice_space_local'
 
 
 # ------------------------------------------------------------------- vectors
@@ -87,6 +95,79 @@ def cosine(a, b):
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
+def chunk_match_threshold(space_id=None):
+    """Similarity from which a chunk label is taken for a voice of an earlier chunk.
+
+    A wrong match puts two people under one label, and that cannot be split
+    afterwards; a missed match leaves one label too many, which can be merged
+    by hand. The rule is therefore the stricter of two values: the threshold
+    calibrated from the samples of the current embedding space, which is the
+    value an automatic profile match uses at the medium level (not the lower
+    suggestion threshold), and CHUNK_MATCH_SIMILARITY. Without a calibration,
+    or when the space cannot be read, CHUNK_MATCH_SIMILARITY applies.
+    """
+    try:
+        calibrated = calibrated_threshold(current_space_id() if space_id is None else space_id)
+    except Exception as err:
+        logger.debug(f"No calibrated threshold for chunk voice matching: {err}")
+        calibrated = None
+    return max(CHUNK_MATCH_SIMILARITY, calibrated or 0.0)
+
+
+def match_chunk_voices(labels, embeddings, voice_sums, threshold=CHUNK_MATCH_SIMILARITY,
+                       seconds_by_label=None):
+    """Return prior labels we can reuse and the unit vectors for this chunk.
+
+    Score the whole chunk against the same snapshot. Two distinct labels in
+    this chunk must never collapse into one, even if both sound like the same
+    earlier voice. Nothing here reads or trains a person's saved profile.
+
+    threshold is the lowest similarity that counts as the same voice (see
+    chunk_match_threshold). seconds_by_label is the speech per label in this
+    chunk, from speech_seconds_by_label(): a label below MIN_SPEECH_SECONDS
+    has a noisy embedding, so it is neither matched nor returned as a vector,
+    and the caller gives it a new number and leaves every centroid as it is.
+    """
+    vectors, matches = {}, {}
+    if not isinstance(embeddings, dict) or not embeddings:
+        return matches, vectors
+
+    centers = {name: normalize(total) for name, total in voice_sums.items()}
+    dimension = next((v.size for v in centers.values()), None)
+    candidates = []
+    for label in sorted(labels):
+        if not enough_speech(seconds_by_label, label):
+            continue
+        value = embeddings.get(label)
+        if not isinstance(value, (list, tuple)) or not value:
+            continue
+        if dimension is not None and len(value) != dimension:
+            continue
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
+            continue
+        try:
+            vector = normalize(value)
+        except OverflowError:
+            continue
+        if vector is None or not vector.any():
+            continue
+        dimension = vector.size
+        vectors[label] = vector
+        scores = sorted(((float(vector @ center), name) for name, center in centers.items()), reverse=True)
+        if not scores or scores[0][0] < threshold:
+            continue
+        if len(scores) > 1 and scores[0][0] - scores[1][0] <= AMBIGUITY_MARGIN:
+            continue
+        candidates.append((*scores[0], label))
+
+    used = set()
+    for _, name, label in sorted(candidates, reverse=True):
+        if name not in used:
+            matches[label] = name
+            used.add(name)
+    return matches, vectors
+
+
 def load_embeddings(recording):
     """The recording's {label: vector} map, whatever form it was stored in."""
     import json
@@ -104,23 +185,40 @@ def load_embeddings(recording):
 def speech_seconds_by_label(segments):
     """Seconds of speech per speaker value in a JSON transcript.
 
-    Returns None when the segments carry no usable timing, so callers can
-    tell "no timing" from "no speech".
+    The segments are the dicts of a stored transcript or the segment objects
+    of a transcription response. Returns None when the segments carry no
+    usable timing, so callers can tell "no timing" from "no speech".
     """
-    totals = {}
-    timed = False
+    intervals = {}
     for seg in segments or []:
+        if not isinstance(seg, dict):
+            seg = {'speaker': getattr(seg, 'speaker', None), 'start_time': getattr(seg, 'start_time', None),
+                   'end_time': getattr(seg, 'end_time', None)}
         start, end = seg.get('start_time', seg.get('startTime')), seg.get('end_time', seg.get('endTime'))
         spk = seg.get('speaker')
         if not spk or start is None or end is None:
             continue
         try:
-            dur = max(0.0, float(end) - float(start))
-        except (TypeError, ValueError):
+            start, end = float(start), float(end)
+        except (TypeError, ValueError, OverflowError):
             continue
-        timed = True
-        totals[spk] = totals.get(spk, 0.0) + dur
-    return totals if timed else None
+        turns = intervals.setdefault(spk, [])
+        if math.isfinite(start) and math.isfinite(end) and end > start:
+            turns.append((start, end))
+    if not intervals:
+        return None
+
+    # A repeated or overlapping turn must not push a short voice over the
+    # speech minimum. Different speakers can still talk at the same time.
+    totals = {}
+    for speaker, turns in intervals.items():
+        covered_until = seconds = 0.0
+        for start, end in sorted(turns):
+            if end > covered_until:
+                seconds += end - max(start, covered_until)
+                covered_until = end
+        totals[speaker] = seconds
+    return totals
 
 
 def enough_speech(seconds_by_label, label):
@@ -151,6 +249,32 @@ def current_space_id():
     if _disabled():
         return None
     return _setting_int(SETTING_CURRENT_SPACE)
+
+
+def storage_space_id():
+    """The space of this instance: the one its recordings belong to, or None.
+
+    The space of the transcription backend when it returns vectors. When it
+    returns none, the space of the local model once one is registered. This
+    is "the model in use" for everything a person sees: the samples counted
+    as their own, the profile summary and suggestions.
+
+    The local space is the answer also while the local extractor is switched
+    off or its model file is missing. New recordings then get no vectors, and
+    the samples a person has are still those of this installation, not of
+    another model.
+    """
+    current = current_space_id()
+    if current is not None:
+        return current
+    try:
+        from src.services import local_voice_embeddings, voice_embedding_check
+        if voice_embedding_check.embeddings_supported():
+            return None
+        return local_voice_embeddings.space_id()
+    except Exception as err:
+        logger.debug(f"Could not read the local voice space: {err}")
+        return None
 
 
 def legacy_space_id():
@@ -197,6 +321,70 @@ def register_space(vector, fingerprint=None, similarity_threshold=0.98):
                               description='Voice embedding space of the transcription backend in use')
     _calibration_cache.clear()
     return space.id
+
+
+class _LocalSpaceTaken(Exception):
+    """Another worker registered the local space first; its row is used."""
+
+
+def local_space(fingerprint, dimension, create=False):
+    """The space of a model that runs on this server, or None.
+
+    Such a space has no canary clip: it is known by the fingerprint of its
+    model, and the voice_space_local setting holds its id. It is neither the
+    current nor the legacy space, and register_space never matches it.
+
+    With create, the space is registered on first use. The row and the
+    setting are written in one short transaction on a connection of their
+    own, so nothing of the caller's session is committed or rolled back. Two
+    workers can register at the same moment: the unique key of the setting
+    lets one of them through, and the other reads the space of the first.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+    from src.models import SystemSetting, VoiceEmbeddingSpace
+    spaces, settings = VoiceEmbeddingSpace.__table__, SystemSetting.__table__
+
+    def lookup(conn):
+        stored = conn.scalar(select(settings.c.value).where(settings.c.key == SETTING_LOCAL_SPACE))
+        try:
+            space_id = int(stored)
+        except (TypeError, ValueError):
+            return None, stored
+        return conn.scalar(select(spaces.c.id).where(
+            spaces.c.id == space_id, spaces.c.backend_fingerprint == fingerprint)), stored
+
+    with db.engine.connect() as conn:
+        found, stored = lookup(conn)
+        has_setting = conn.scalar(select(settings.c.id).where(settings.c.key == SETTING_LOCAL_SPACE)) is not None
+    if found is not None or not create:
+        return found
+    try:
+        with db.engine.begin() as conn:
+            now = datetime.utcnow()
+            new_id = conn.execute(spaces.insert().values(
+                dimension=dimension, backend_fingerprint=fingerprint,
+                created_at=now, last_seen_at=now)).inserted_primary_key[0]
+            if has_setting:
+                # A space of an earlier local model: replaced only when no
+                # other worker replaced it first.
+                swapped = conn.execute(settings.update().where(
+                    settings.c.key == SETTING_LOCAL_SPACE,
+                    settings.c.value.is_(None) if stored is None else settings.c.value == stored,
+                ).values(value=str(new_id), updated_at=now)).rowcount
+                if not swapped:
+                    raise _LocalSpaceTaken()
+            else:
+                conn.execute(settings.insert().values(
+                    key=SETTING_LOCAL_SPACE, value=str(new_id), setting_type='string',
+                    description='Voice embedding space of the vectors computed on this server',
+                    created_at=now, updated_at=now))
+        logger.info(f"Registered local voice embedding space {new_id} ({dimension} dimensions)")
+        _calibration_cache.clear()
+        return new_id
+    except (IntegrityError, _LocalSpaceTaken):
+        with db.engine.connect() as conn:
+            return lookup(conn)[0]
 
 
 def clear_current_space():
@@ -386,24 +574,27 @@ def _trim(speaker, space):
     db.session.flush()
 
 
-def refresh_speaker_summary(speaker):
+def refresh_speaker_summary(speaker, rows=None):
     """Keep the pre-sample columns true to the samples.
 
-    average_embedding: weighted mean of the samples in the current space (or
-    the legacy space when there is no current one), for API fields and any
+    average_embedding: weighted mean of the samples in the space of this
+    instance (storage_space_id; or the legacy space when
+    there is none), for API fields and any
     code that still reads it. embedding_count: samples in all spaces.
     embeddings_history: the last ten sample sources, which the orphaned-speaker
-    cleanup reads. Does not commit.
+    cleanup reads. rows: the samples to count, read from the database when
+    not given. Does not commit.
     """
     from src.models import SpeakerVoiceSample
-    rows = SpeakerVoiceSample.query.filter_by(speaker_id=speaker.id).all()
+    if rows is None:
+        rows = SpeakerVoiceSample.query.filter_by(speaker_id=speaker.id).all()
     if not rows:
         speaker.average_embedding = None
         speaker.embedding_count = 0
         speaker.embeddings_history = None
         speaker.confidence_score = None
         return
-    space = current_space_id()
+    space = storage_space_id()
     chosen = samples_for(speaker, space, rows) or samples_for(speaker, None, rows)
     if chosen:
         dims = chosen[0].vector.shape
@@ -425,11 +616,15 @@ def refresh_speaker_summary(speaker):
 
 
 def voice_summary(speaker, rows=None):
-    """Counts for the speakers list: samples and variants per space."""
+    """Counts for the speakers list: samples and variants per space.
+
+    The samples of the space of this instance (storage_space_id) are the
+    current ones; every other stored sample is from another model.
+    """
     from src.models import SpeakerVoiceSample
     if rows is None:
         rows = SpeakerVoiceSample.query.filter_by(speaker_id=speaker.id).all()
-    space = current_space_id()
+    space = storage_space_id()
     current = samples_for(speaker, space, rows)
     stored_current = len([s for s in current if s.row is not None])
     return {
@@ -461,6 +656,12 @@ def _user_profiles(user_id, space_id, exclude_speaker_ids=()):
             continue
         profiles.append((sp, build_variants(samples), len(samples)))
     return profiles
+
+
+def profile_dimensions(user_id, space_id=None):
+    """The embedding dimensions of the user's voice profiles in one space."""
+    return {int(v['centroid'].shape[0])
+            for _, variants, _ in _user_profiles(user_id, space_id) for v in variants}
 
 
 def find_matches(vector, user_id, space_id=None, threshold=None):
@@ -517,6 +718,30 @@ def forget_recording_samples(recording):
             refresh_speaker_summary(sp)
     if touched:
         _calibration_cache.clear()
+
+
+def drop_recipient_samples(session, recording_id, user_id):
+    """Remove the voice samples a former recipient took from a recording (no flush).
+
+    Their voice profiles are rebuilt from the samples that remain. A profile
+    average from before samples were stored names no recording and stays. For
+    the flush listener: session is the session that ends the share.
+    """
+    from src.models import Recording, Speaker, SpeakerVoiceSample
+    from src.services.recording_access import is_owner
+    if is_owner(session.get(Recording, recording_id), user_id):
+        return
+    leaving = session.query(SpeakerVoiceSample).filter_by(recording_id=recording_id, user_id=user_id).all()
+    if not leaving:
+        return
+    for row in leaving:
+        session.delete(row)
+    for speaker_id in {row.speaker_id for row in leaving}:
+        speaker = session.get(Speaker, speaker_id)
+        if speaker is not None:
+            rows = session.query(SpeakerVoiceSample).filter_by(speaker_id=speaker_id).all()
+            refresh_speaker_summary(speaker, [row for row in rows if row not in session.deleted])
+    _calibration_cache.clear()
 
 
 def suggestions_for_recording(recording, user_id, threshold=None):
@@ -591,7 +816,7 @@ def calibrated_threshold(space_id):
     and the 95th percentile of impostor scores, within [0.45, 0.85]. None
     until there are MIN_CALIBRATION_PAIRS of each.
     """
-    from src.models import Speaker, SpeakerVoiceSample
+    from src.models import SpeakerVoiceSample
     target = effective_space(space_id)
     cached = _calibration_cache.get(target)
     if cached and time.time() - cached[0] < _CALIBRATION_TTL:

@@ -44,6 +44,7 @@ from .base import (
 from .exceptions import (
     TranscriptionError,
     ConfigurationError,
+    TranscriptionNotConfigured,
     ProviderError,
     AudioFormatError,
     ChunkingError,
@@ -78,6 +79,7 @@ __all__ = [
     # Exceptions
     'TranscriptionError',
     'ConfigurationError',
+    'TranscriptionNotConfigured',
     'ProviderError',
     'AudioFormatError',
     'ChunkingError',

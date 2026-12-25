@@ -23,12 +23,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.utils.ffprobe import (
     get_codec_info,
     is_video_file,
-    is_audio_file,
-    get_audio_codec,
-    needs_audio_conversion,
     is_lossless_audio,
     get_duration,
-    FFProbeError,
 )
 
 
@@ -102,9 +98,6 @@ def test_codec_detection():
             assert codec_info['duration'] is not None and codec_info['duration'] > 0, (
                 f"{filename}: duration not detected"
             )
-            # get_audio_codec is a thin wrapper and must agree.
-            assert get_audio_codec(filepath) == codec
-            assert is_audio_file(filepath) is True
 
 
 def test_video_detection():
@@ -147,32 +140,6 @@ def test_lossless_detection():
             assert is_lossless_audio(filepath) is expected_lossless, (
                 f"{codec}: is_lossless_audio returned {not expected_lossless}, "
                 f"expected {expected_lossless}"
-            )
-
-
-def test_conversion_check():
-    """needs_audio_conversion must flag only codecs outside the supported list."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        supported_codecs = ['pcm_s16le', 'mp3', 'flac', 'opus', 'aac']
-
-        test_cases = {
-            'mp3': ('test.mp3', False),    # Supported, no conversion needed
-            'aac': ('test.m4a', False),    # Supported, no conversion needed
-            'opus': ('test.opus', False),  # Supported, no conversion needed
-            'vorbis': ('test.ogg', True),  # Not supported, needs conversion
-        }
-
-        for codec, (filename, should_convert) in test_cases.items():
-            filepath = os.path.join(tmpdir, filename)
-            create_test_audio_file(codec, filepath)
-
-            needs_conversion, detected_codec = needs_audio_conversion(filepath, supported_codecs)
-
-            assert needs_conversion is should_convert, (
-                f"{codec}: needs_conversion={needs_conversion}, expected {should_convert}"
-            )
-            assert detected_codec == codec, (
-                f"{codec}: detected codec {detected_codec}"
             )
 
 
@@ -256,8 +223,6 @@ def main():
     return 1 if failed else 0
 
 
-if __name__ == '__main__':
-    sys.exit(main())
 
 
 def test_a_stream_with_no_sample_rate_or_channels_is_not_audio():
@@ -316,3 +281,82 @@ def test_webm_without_container_duration_measures_packets(tmp_path, caplog):
     assert duration == pytest.approx(2.0, abs=0.1)
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
+
+def test_packet_scan_without_timeout_uses_the_probe_default_bound(monkeypatch):
+    """No timeout (or an explicit None) falls back to the format probe bound."""
+    import io
+
+    from src.utils import ffprobe
+
+    timeouts = []
+
+    class _FakeProcess:
+        def __init__(self):
+            self.stdout = io.BytesIO(b"1.0\n2.5\nN/A\nnot-a-time\n")
+            self.returncode = None
+
+        def wait(self, timeout=None):
+            timeouts.append(timeout)
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            pass
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(ffprobe.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
+    monkeypatch.setenv("FFPROBE_TIMEOUT_SECONDS", "15")
+    assert ffprobe._get_duration_from_packets("clip.webm") == 2.5
+    assert ffprobe._get_duration_from_packets("clip.webm", timeout=None) == 2.5
+    assert ffprobe._get_duration_from_packets("clip.webm", timeout=3) == 2.5
+    monkeypatch.setenv("FFPROBE_TIMEOUT_SECONDS", "not-a-number")
+    assert ffprobe._get_duration_from_packets("clip.webm") == 2.5
+    assert timeouts == [15, 15, 3, 60]
+
+
+def test_packet_scan_timeout_kills_hanging_ffprobe(tmp_path, monkeypatch):
+    """A stub ffprobe that never exits is killed and reaped at the bound."""
+    import signal
+    import time
+
+    from src.utils.ffprobe import _get_duration_from_packets
+
+    pid_file = tmp_path / "ffprobe.pid"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "ffprobe"
+    stub.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec sleep 30\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    pids = []
+    alive_after = []
+    try:
+        for _ in range(3):
+            started = time.monotonic()
+            result = _get_duration_from_packets(str(tmp_path / "clip.webm"), timeout=1)
+            elapsed = time.monotonic() - started
+            assert result is None
+            assert elapsed < 10
+            pid = int(pid_file.read_text().strip())
+            pids.append(pid)
+            alive_after.append(pid_alive(pid))
+    finally:
+        for pid in pids:
+            if pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    assert alive_after == [False, False, False]

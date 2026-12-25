@@ -5,43 +5,35 @@ This blueprint was auto-generated from app.py route extraction.
 """
 
 import os
-import json
-import time
-from datetime import datetime, timedelta
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, Response, current_app
+from datetime import datetime
+from flask import Blueprint, request, jsonify, send_file, current_app
 from flask_login import login_required, current_user
-from werkzeug.utils import secure_filename
+from werkzeug.exceptions import HTTPException
 
+from src.services.recording_access import PLAY, VIEW, allowed_ids, authorized
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import Recording, Speaker
 from src.utils.ffmpeg_utils import extract_audio_segment, FFmpegError, FFmpegNotFoundError
 from src.utils.ffprobe import get_codec_info, FFProbeError
-from src.utils.search import LIKE_ESCAPE, contains_pattern
-from src.services.speaker_embedding_matcher import find_matching_speakers
+from src.utils.search import text_contains
 from src.services.speaker_snippets import get_speaker_snippets, get_speaker_recordings_with_snippets
 from src.services.speaker_merge import merge_speakers, preview_merge, can_merge_speakers
 from src.utils.localization import api_error, translate
 from src.services import audit
-from src.utils.speaker_labels import is_generic_speaker_label
+from src.utils.speaker_labels import MAX_SPEAKER_NAME_LENGTH, is_generic_speaker_label, speaker_name_too_long
+from src.utils.request_body import json_object_body, str_field
 
 # Create blueprint
 speakers_bp = Blueprint('speakers', __name__)
 
-# Configuration from environment
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
-USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
-
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_speakers_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -52,8 +44,16 @@ def init_speakers_helpers(**kwargs):
 @speakers_bp.route('/speakers', methods=['GET'])
 @login_required
 def get_speakers():
-    """Get all speakers for the current user, ordered by usage frequency and recency."""
+    """Get all speakers for the current user, ordered by usage frequency and recency.
+
+    ?fields=name answers with the id and name of each speaker only.
+    """
     try:
+        if request.args.get('fields') == 'name':
+            rows = db.session.query(Speaker.id, Speaker.name).filter_by(user_id=current_user.id)\
+                             .order_by(Speaker.use_count.desc(), Speaker.last_used.desc())
+            return jsonify([{'id': row.id, 'name': row.name} for row in rows
+                            if not is_generic_speaker_label(row.name)])
         speakers = Speaker.query.filter_by(user_id=current_user.id)\
                                .order_by(Speaker.use_count.desc(), Speaker.last_used.desc())\
                                .all()
@@ -73,7 +73,7 @@ def get_speakers():
         return jsonify(out)
     except Exception as e:
         current_app.logger.error(f"Error fetching speakers: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 
@@ -93,7 +93,7 @@ def search_speakers():
 
         stmt = Speaker.query.filter_by(user_id=current_user.id)
         if query:
-            stmt = stmt.filter(Speaker.name.ilike(contains_pattern(query), escape=LIKE_ESCAPE))
+            stmt = stmt.filter(text_contains(Speaker.name, query))
         speakers = stmt.order_by(Speaker.use_count.desc(), Speaker.last_used.desc()).all()
         # Diarization labels are never offered as saved speakers.
         speakers = [s for s in speakers if not is_generic_speaker_label(s.name)][:10]
@@ -101,7 +101,7 @@ def search_speakers():
         return jsonify([speaker.to_dict() for speaker in speakers])
     except Exception as e:
         current_app.logger.error(f"Error searching speakers: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 
@@ -110,13 +110,17 @@ def search_speakers():
 def create_speaker():
     """Create a new speaker or update existing one."""
     try:
-        data = request.json
-        name = data.get('name', '').strip()
-        
-        if not name:
-            return jsonify(api_error('speaker_name_required')), 400
+        data, body_error = json_object_body()
+        if body_error:
+            return body_error
+        # A name is a non-blank string; null or a number is refused (#680)
+        name, name_error = str_field(data, 'name', 'speaker_name_required')
+        if name_error:
+            return name_error
         if is_generic_speaker_label(name):
             return jsonify(api_error('speaker_name_generic')), 400
+        if speaker_name_too_long(name):
+            return jsonify(api_error('speaker_name_too_long', max=MAX_SPEAKER_NAME_LENGTH)), 400
 
         # Check if speaker already exists for this user
         existing_speaker = Speaker.query.filter_by(user_id=current_user.id, name=name).first()
@@ -143,7 +147,7 @@ def create_speaker():
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error creating speaker: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 
@@ -156,13 +160,17 @@ def update_speaker(speaker_id):
         if not speaker:
             return jsonify(api_error('speaker_not_found')), 404
 
-        data = request.json
-        new_name = data.get('name', '').strip()
-
-        if not new_name:
-            return jsonify(api_error('speaker_name_empty')), 400
+        data, body_error = json_object_body()
+        if body_error:
+            return body_error
+        # A name is a non-blank string; null or a number is refused (#680)
+        new_name, name_error = str_field(data, 'name', 'speaker_name_empty')
+        if name_error:
+            return name_error
         if is_generic_speaker_label(new_name):
             return jsonify(api_error('speaker_name_generic')), 400
+        if speaker_name_too_long(new_name):
+            return jsonify(api_error('speaker_name_too_long', max=MAX_SPEAKER_NAME_LENGTH)), 400
 
         # Check if another speaker with this name already exists for this user
         existing_speaker = Speaker.query.filter_by(user_id=current_user.id, name=new_name).first()
@@ -200,7 +208,7 @@ def update_speaker(speaker_id):
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error updating speaker: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/<int:speaker_id>', methods=['DELETE'])
@@ -219,7 +227,7 @@ def delete_speaker(speaker_id):
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error deleting speaker: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 
@@ -243,7 +251,7 @@ def delete_all_speakers():
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error deleting all speakers: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/suggestions/<int:recording_id>', methods=['GET'])
@@ -266,9 +274,9 @@ def get_speaker_suggestions(recording_id):
         }
     """
     try:
-        recording = db.session.get(Recording, recording_id)
-        if not recording or not has_recording_access(recording, current_user):
-            return jsonify(api_error('recording_not_found')), 404
+        recording, error = authorized(recording_id, current_user, VIEW)
+        if error:
+            return error
 
         # Get speaker embeddings from recording
         if not recording.speaker_embeddings:
@@ -290,7 +298,7 @@ def get_speaker_suggestions(recording_id):
 
     except Exception as e:
         current_app.logger.error(f"Error getting speaker suggestions: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/<int:speaker_id>/snippets', methods=['GET'])
@@ -307,7 +315,7 @@ def get_snippets(speaker_id):
         if not speaker:
             return jsonify(api_error('speaker_not_found')), 404
 
-        limit = int(request.args.get('limit', 5))
+        limit = request.args.get('limit', 5, type=int)
         snippets = get_speaker_snippets(speaker_id, limit)
 
         return jsonify({
@@ -319,7 +327,7 @@ def get_snippets(speaker_id):
 
     except Exception as e:
         current_app.logger.error(f"Error getting speaker snippets: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/<int:speaker_id>/recordings', methods=['GET'])
@@ -347,7 +355,7 @@ def get_speaker_recordings(speaker_id):
 
     except Exception as e:
         current_app.logger.error(f"Error getting speaker recordings: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/<int:speaker_id>/voice_samples', methods=['GET'])
@@ -355,7 +363,7 @@ def get_speaker_recordings(speaker_id):
 def list_voice_samples(speaker_id):
     """The samples a person's voice profile is built from, newest first."""
     from src.models import SpeakerVoiceSample
-    from src.services.voice_profiles import voice_summary, effective_space, current_space_id
+    from src.services.voice_profiles import voice_summary, effective_space, storage_space_id
     speaker = Speaker.query.filter_by(id=speaker_id, user_id=current_user.id).first()
     if not speaker:
         return jsonify(api_error('speaker_not_found')), 404
@@ -363,10 +371,10 @@ def list_voice_samples(speaker_id):
     titles = {}
     rec_ids = [r.recording_id for r in rows if r.recording_id]
     if rec_ids:
-        for rec in Recording.query.filter(Recording.id.in_(rec_ids)).all():
-            if has_recording_access(rec, current_user, require_edit=False):
-                titles[rec.id] = rec.title
-    current = effective_space(current_space_id())
+        recordings = Recording.query.filter(Recording.id.in_(rec_ids)).all()
+        viewable = allowed_ids(recordings, current_user, VIEW)
+        titles = {rec.id: rec.title for rec in recordings if rec.id in viewable}
+    current = effective_space(storage_space_id())
     samples = []
     if not rows and speaker.average_embedding:
         # A profile from before samples existed: shown as one entry so it can
@@ -458,7 +466,7 @@ def clear_speaker_embeddings(speaker_id):
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error clearing speaker embeddings: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/snippet-audio/<int:recording_id>', methods=['GET'])
@@ -475,9 +483,8 @@ def get_snippet_audio(recording_id):
     Returns:
         Audio file segment in the original format
     """
+    import io
     import tempfile
-    import os
-    from pathlib import Path
 
     try:
         # Get query parameters
@@ -485,9 +492,9 @@ def get_snippet_audio(recording_id):
         duration = min(float(request.args.get('duration', 4.0)), 5.0)  # Max 5 seconds
 
         # Get the recording
-        recording = db.session.get(Recording, recording_id)
-        if not recording or not has_recording_access(recording, current_user):
-            return jsonify(api_error('recording_not_found')), 404
+        recording, error = authorized(recording_id, current_user, PLAY)
+        if error:
+            return error
 
         if recording.audio_deleted_at:
             return jsonify(api_error('audio_deleted')), 410
@@ -533,44 +540,45 @@ def get_snippet_audio(recording_id):
                     duration
                 )
 
-            # Send the file
-            response = send_file(
-                output_path,
+            # The snippet is at most 5 seconds long: it is read into memory and
+            # the temporary file is removed before the answer is sent. A
+            # callback on the response is not run for a file sent by path.
+            try:
+                with open(output_path, 'rb') as snippet_file:
+                    snippet = io.BytesIO(snippet_file.read())
+            finally:
+                os.unlink(output_path)
+
+            return send_file(
+                snippet,
                 mimetype=snippet_mime,
                 as_attachment=False,
                 download_name=f'snippet_{recording_id}_{start_time:.1f}s{snippet_ext}'
             )
 
-            # Clean up temporary file after sending
-            @response.call_on_close
-            def cleanup():
-                try:
-                    os.unlink(output_path)
-                except:
-                    pass
-
-            return response
-
         except FFmpegNotFoundError as e:
             current_app.logger.error(f"FFmpeg not found: {e}")
             try:
                 os.unlink(output_path)
-            except:
+            except OSError:
                 pass
             return jsonify(api_error('ffmpeg_missing')), 500
         except FFmpegError as e:
             current_app.logger.error(f"FFmpeg error extracting snippet: {e}")
             try:
                 os.unlink(output_path)
-            except:
+            except OSError:
                 pass
             return jsonify(api_error('snippet_extraction_failed')), 500
 
     except ValueError:
         return jsonify(api_error('invalid_snippet_range')), 400
+    except HTTPException:
+        # A range past the end stays a 416 with its Content-Range (#703)
+        raise
     except Exception as e:
         current_app.logger.error(f"Error serving audio snippet: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 @speakers_bp.route('/speakers/merge', methods=['POST'])
@@ -589,7 +597,9 @@ def merge_speaker_profiles():
     Returns merged speaker data or preview statistics.
     """
     try:
-        data = request.json
+        data, body_error = json_object_body()
+        if body_error:
+            return body_error
         target_id = data.get('target_id')
         source_ids = data.get('source_ids', [])
         preview = data.get('preview', False)
@@ -628,14 +638,9 @@ def merge_speaker_profiles():
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error merging speakers: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify(api_error('unexpected_error')), 500
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_INTERNAL_SHARING', 'ENABLE_AUTO_DELETION')

@@ -256,3 +256,15 @@ def test_daily_run_cleans_up_when_auto_deletion_fails(monkeypatch):
     monkeypatch.setattr(ownerless_cleanup, 'run_ownerless_cleanup', lambda: calls.append('cleanup'))
     startup.run_daily_maintenance(app)
     assert calls == ['cleanup']
+
+
+def test_daily_run_cleans_up_old_jobs(monkeypatch):
+    from src.config import startup
+    from src.services.job_queue import job_queue
+    calls = []
+    monkeypatch.setattr(startup, 'scheduled_deletion_due', lambda: False)
+    monkeypatch.setattr(ownerless_cleanup, 'run_ownerless_cleanup', lambda: None)
+    monkeypatch.setattr(job_queue, 'cleanup_old_jobs', lambda **kwargs: calls.append(kwargs))
+    startup.run_daily_maintenance(app)
+    # The defaults: completed after 24 hours, failed after job_failed_retention_hours.
+    assert calls == [{}]

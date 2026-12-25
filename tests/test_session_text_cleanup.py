@@ -162,7 +162,7 @@ def test_dismissing_the_failed_job_of_a_browser_recording_deletes_its_session(us
     db.session.add(job)
     db.session.commit()
     rec_id = rec.id
-    with patch("src.api.recordings._cancel_remote_asr_jobs"):
+    with patch("src.services.job_actions.release_provider_tasks"):
         response = _client(user).delete(f"/api/recordings/jobs/{job.id}")
     assert response.status_code == 200, response.data
     db.session.expire_all()
@@ -274,9 +274,6 @@ def test_cleanup_clears_ended_sessions_and_nothing_else(users):
 
 
 def test_cleanup_is_registered_once_in_the_ledger():
-    source = (ROOT / "src" / "init_db.py").read_text(encoding="utf-8")
-    assert "run_once(engine, '0010_clear_ended_session_text'" in source
-    assert source.count("'0010_") == 1
     with app.app_context():
         assert db.session.execute(text(
             "SELECT COUNT(*) FROM schema_migrations WHERE migration_id = "
@@ -305,6 +302,7 @@ sqlite_only = pytest.mark.skipif(
     reason="boots three processes on a database file of its own")
 
 
+@pytest.mark.slow
 @sqlite_only
 def test_three_concurrent_boots_clear_the_text_once(tmp_path):
     """Three processes run initialize_database() at the same time on a

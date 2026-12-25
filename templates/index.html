@@ -62,7 +62,6 @@
     <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
     <title>Speakr</title>
     <!-- All dependencies bundled locally for offline support -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/css/easymde.min.css', v=app_version) }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/css/fontawesome.min.css', v=app_version) }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v=app_version) }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/primitives.css', v=app_version) }}">
@@ -88,7 +87,7 @@
     <script src="{{ url_for('static', filename='vendor/js/marked.min.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='vendor/js/purify.min.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/markdown-safe.js', v=app_version) }}"></script>
-    <script src="{{ url_for('static', filename='vendor/js/easymde.min.js', v=app_version) }}"></script>
+    <script src="{{ url_for('static', filename='js/safe-html.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/timezone-sync.js', v=app_version) }}" defer></script>
 </head>
 <body class="h-full bg-[var(--bg-primary)] text-[var(--text-primary)] transition-colors duration-300">
@@ -100,7 +99,9 @@
          data-speaker-count-mode="{{ current_user.speaker_count_mode or 'range' if current_user.is_authenticated else 'range' }}"
          data-connector-supports-hotwords="{{ connector_supports_hotwords }}"
          data-connector-supports-initial-prompt="{{ connector_supports_initial_prompt }}"
+         data-connector-supports-language="{{ connector_supports_language }}"
          data-enable-audio-removed-filter="{{ enable_audio_removed_filter }}"
+         data-enable-folders="{{ enable_folders }}"
          data-enable-internal-sharing="{{ enable_internal_sharing }}"
          data-current-user-name="{{ (current_user.name or current_user.username) if current_user.is_authenticated else '' }}"
          data-current-user-id="{{ current_user.id if current_user.is_authenticated else '' }}"
@@ -110,9 +111,14 @@
          data-show-timestamps-simple-view="{{ 'True' if (current_user.is_authenticated and current_user.show_timestamps_simple_view) else 'False' }}"
          data-editor-autosave="{{ 'True' if (current_user.is_authenticated and current_user.editor_autosave) else 'False' }}"
          data-audio-player-position="{{ (current_user.audio_player_position or 'bottom') if current_user.is_authenticated else 'bottom' }}"
+         data-files-position="{{ 'above' if (current_user.is_authenticated and current_user.files_position == 'above') else 'below' }}"
+         data-stats-position="{{ 'above' if (current_user.is_authenticated and current_user.stats_position == 'above') else 'below' }}"
+         data-show-speaker-stats="{{ 'False' if (current_user.is_authenticated and current_user.show_speaker_stats is sameas false) else 'True' }}"
          data-default-recording-sort="{{ (current_user.default_recording_sort or 'created_at') if current_user.is_authenticated else 'created_at' }}"
          data-server-recording-chunks="{{ 'True' if server_recording_chunks_enabled else 'False' }}"
+         data-microphone-disabled="{{ 'True' if microphone_disabled else 'False' }}"
          data-recording-max-hours="{{ recording_max_hours }}"
+         data-remember-cookie-days="{{ remember_cookie_days }}"
          data-recording-chunk-seconds="{{ recording_chunk_seconds }}"
          data-recording-video-kbps="{{ recording_video_kbps }}"
          class="h-full flex flex-col opacity-0 transition-opacity duration-500">
@@ -134,6 +140,9 @@
 
                 <!-- Detail View -->
                 {% include 'components/detail-view.html' %}
+
+                <!-- Meeting View: a meeting bot at work -->
+                {% include 'components/meeting-view.html' %}
             </main>
         </div>
 
@@ -148,7 +157,6 @@
         {% with ui_slot = 'status-area' %}{% include 'themes/slot.html' %}{% endwith %}
 
         <!-- Modals -->
-        {% include 'modals/edit-modal.html' %}
         {% include 'modals/delete-modal.html' %}
         {% include 'modals/delete-audio-modal.html' %}
         {% include 'modals/edit-tags-modal.html' %}
@@ -172,7 +180,6 @@
         {% include 'modals/unified-share-modal.html' %}
         {% include 'modals/share-delete-modal.html' %}
         {% include 'modals/duplicates-modal.html' %}
-        {% include 'modals/global-error.html' %}
         {% include 'modals/toast-container.html' %}
 
         <!-- Bulk Operations Modals -->
@@ -191,10 +198,12 @@
     {% include 'components/asr-editor-timeline.html' %}
 
     <!-- CSRF Token Management -->
+    <script src="{{ url_for('static', filename='js/csrf-core.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/csrf-refresh.js', v=app_version) }}"></script>
 
     <!-- i18n System -->
     {% include 'includes/i18n_bootstrap.html' %}
+    <script src="{{ url_for('static', filename='js/server-instant.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/i18n.js', v=app_version) }}"></script>
     <!-- Service worker registration, and what is removed from the browser at sign-out -->
     <script src="{{ url_for('static', filename='js/service-worker-client.js', v=app_version) }}" data-register></script>
@@ -247,8 +256,10 @@
     <!-- Shared tag/folder modal driver (standalone creation mode) -->
     <script src="{{ url_for('static', filename='js/organizer-modals.js', v=app_version) }}"></script>
 
-    <!-- Vue.js Application Script -->
-    <script type="module" src="{{ url_for('static', filename='js/app.modular.js', v=app_version) }}"></script>
+    <!-- Vue.js Application Script: the bundle of static/dist when it is built,
+         else the source module (src/utils/js_bundle.py) -->
+    {{ js_module_preload('app.modular.js') }}
+    <script type="module" src="{{ js_module_url('app.modular.js') }}"></script>
     {% include 'studio/main_page.html' %}{#- studio add-on (this fork only; src/studio/): its scripts on the main page -#}
 </body>
 </html>

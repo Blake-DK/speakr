@@ -43,7 +43,9 @@ class ProcessingJob(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     recording_id = db.Column(db.Integer, db.ForeignKey('recording.id'), nullable=False)
 
-    # Job type: transcribe, summarize, reprocess_transcription, reprocess_summary
+    # Job type, for example: transcribe, summarize, reprocess_transcription,
+    # reprocess_summary, convert, stitch, ingest_upload, merge,
+    # translate_transcription, index_chunks, trim, meeting_bot_fetch
     job_type = db.Column(db.String(50), nullable=False)
 
     # Status: queued, processing, completed, failed
@@ -55,6 +57,22 @@ class ProcessingJob(db.Model):
     # Error tracking
     error_message = db.Column(db.Text, nullable=True)
     retry_count = db.Column(db.Integer, default=0, nullable=False)
+    retry_after_at = db.Column(db.DateTime, nullable=True)
+
+    # JSON: provider task of a submit-and-poll transcription service
+    provider_task = db.Column(db.Text, nullable=True)
+
+    # Progress and stage reported by the worker
+    progress_done = db.Column(db.Integer, nullable=True)
+    progress_total = db.Column(db.Integer, nullable=True)
+    progress_kind = db.Column(db.String(20), nullable=True)
+    stage = db.Column(db.String(30), nullable=True)
+    stage_detail = db.Column(db.String(30), nullable=True)
+
+    # Set when the owner cancels a running job
+    cancel_requested_at = db.Column(db.DateTime, nullable=True)
+    # JSON: what a reprocess cleared, so a cancel restores it
+    restore_state = db.Column(db.Text, nullable=True)
 
     # Track if this is a new upload (vs reprocessing) - for cleanup on failure
     is_new_upload = db.Column(db.Boolean, default=False, nullable=False)
@@ -165,7 +183,7 @@ if is_new_upload and recording:
 #### Get Job Queue Status
 `GET /api/recordings/job-queue-status`
 
-The jobs of the current user are returned: every waiting or running job, and the jobs completed or failed within the last hour. Inquire chunk jobs are not listed.
+The jobs that the current user started, and those that other users started on the current user's recordings, are returned: every waiting or running job, and the jobs completed or failed within the last hour. Inquire chunk jobs are not listed.
 
 ```json
 {
@@ -191,6 +209,7 @@ The jobs of the current user are returned: every waiting or running job, and the
       "queue": null,
       "cancel_requested": false,
       "can_cancel": true,
+      "can_retry": false,
       "created_at": "2026-11-15T09:30:00Z",
       "started_at": "2026-11-15T09:30:05Z",
       "completed_at": null,
@@ -202,7 +221,7 @@ The jobs of the current user are returned: every waiting or running job, and the
 
 | Field | Meaning |
 |---|---|
-| `stage` | A stable code: `queued`, `converting`, `assembling` (stitch), `joining` (merge), `transcribing`, `titling`, `summarizing`, `translating`, `completed` or `failed`. See [Progress and Stage](#6-progress-and-stage). |
+| `stage` | A stable code: `queued`, `converting`, `assembling` (stitch, ingest_upload), `joining` (merge), `transcribing`, `titling`, `summarizing`, `translating`, `indexing`, `trimming`, `downloading` (meeting_bot_fetch), `completed` or `failed`. See [Progress and Stage](#6-progress-and-stage). |
 | `stage_detail` | The step reported by the transcription service inside `transcribing`: `waiting`, `preparing`, `transcribing`, `aligning` or `diarizing`; `null` when nothing is reported. |
 | `progress` | `{"done", "total"}` or `{"fraction"}` for a running job with a measured number; `null` otherwise. |
 | `progress_kind` | The unit of `progress`: `chunks` or `fraction`; `null` without a number. |
@@ -211,6 +230,7 @@ The jobs of the current user are returned: every waiting or running job, and the
 | `queue` | For a waiting job: `convert`, `transcription` or `summary`. `queue_type` is set for every job. |
 | `cancel_requested` | `true` for a running job between the cancel request and the stop of its worker. |
 | `can_cancel` | `true` when `DELETE` on the job cancels it. |
+| `can_retry` | `true` for a failed job that the current user may retry. |
 | `created_at`, `started_at`, `completed_at` | UTC, with a trailing `Z`. |
 | `finished_at` | The end time of a completed or failed job; `null` for a waiting or running job. |
 | `server_time` | The time of the server, for an elapsed time that does not depend on the clock of the browser. |
@@ -232,22 +252,22 @@ The result depends on the state of the job:
 | `queued` | The job is removed and the recording is settled as described under [Cancel](#7-cancel). | `200`, `canceled: true` |
 | `processing` | The job is marked for cancel and is stopped at the next safe point. The row stays in the queue status, with `cancel_requested: true`, until then. A repeated request gets the same answer. | `202`, `cancel_requested: true` |
 | `completed` | The row is removed. The recording is not changed. | `200` |
-| `failed` | The row is removed. For a failed new upload (`is_new_upload`), the recording and its audio are deleted with it. | `200` |
-| `queued` or `processing`, type `stitch` or `merge` | Nothing is changed: the audio of the recording is not assembled yet. | `409`, `job_not_cancelable` |
+| `failed` | The row is removed. For a failed new upload (`is_new_upload`), the recording and its audio are deleted with it. The permission to delete recordings is required (`403`, `recording_delete_admin_only` otherwise) and, with a scoped API token, the `delete` scope. | `200` |
+| `queued` or `processing`, type `stitch`, `merge`, `ingest_upload` or `meeting_bot_fetch` | Nothing is changed: the audio of the recording is not assembled or ingested yet. | `409`, `job_not_cancelable` |
 | Ended between the request and the cancel | Nothing is canceled; the row stays in the list. | `409`, `job_already_finished` |
 | Unknown id, or a second request for a removed job | | `404`, `job_not_found` |
 
-The request is accepted from the owner of the job. An administrator can cancel a waiting or running job of another user; every other request for a job of another user is answered with `403`.
+The request is accepted from the user who started the job, from the owner of the recording and from a full administrator; any other request is answered with `403`. A retry is accepted only from the user who started the job, while that user may still reprocess the recording, and from a full administrator. The rule and the outcomes are defined once, in `src/services/job_actions.py`, for these routes and for the [Jobs tab](../admin-guide/jobs.md) of the admin page.
 
 #### Clear Completed Jobs
 `POST /api/recordings/jobs/clear-completed`
 
-Removes all completed jobs for the current user.
+Removes all completed jobs from the current user's list.
 
 #### Clear Failed Jobs
 `POST /api/recordings/jobs/clear-failed`
 
-All failed jobs of the current user are removed in one step. The answer is `{"success": true, "deleted": <count>}`. Only the job rows are removed. The recordings stay in the library with the status `FAILED`, where each can be reprocessed or deleted. To delete the recording of a failed new upload together with its job, use `DELETE` on that job.
+All failed jobs in the current user's list are removed in one step. The answer is `{"success": true, "deleted": <count>}`. Only the job rows are removed. The recordings stay in the library with the status `FAILED`, where each can be reprocessed or deleted. To delete the recording of a failed new upload together with its job, use `DELETE` on that job.
 
 #### Cancel an Upload
 `POST /upload/cancel` with `{"client_upload_id": "<id>"}`
@@ -286,7 +306,7 @@ As soon as the service accepts a job, its id is saved in `ProcessingJob.provider
 {"provider": "asr_endpoint", "audio_sha256": "...", "task": {"job_id": "...", "base_url": "http://whisperx:9000"}}
 ```
 
-A saved task is used only for the same provider, the same service URL and the same audio bytes.
+A saved task is used only for the same provider, the same service URL and the same audio bytes. The API key of the service is not saved with the task. A cancel request is sent with the keys configured for exactly this URL, and without a key when there is none.
 
 #### Resume After a Restart
 
@@ -377,6 +397,8 @@ The recording after a cancel:
 | A canceled summary reprocess. | The summary, events and status from before the reprocess are restored. |
 | No transcript is stored and nothing was cleared (a first transcription or a conversion). | `FAILED` with the error message `Processing was canceled.` The audio is kept, and the transcription is started again with Reprocess. |
 
+A job of a user who can no longer edit the recording ends in the same way. The access is checked when the job starts and again before each result is stored. If the share ended or lost its edit permission in between, the result is dropped, the recording is restored as after a cancel, and no webhook or email is sent.
+
 A partial transcript is never stored: the transcript is written in one step after the answer of the transcription service has arrived.
 
 The transcript, summary and events are cleared when a reprocess is queued. A copy of the cleared values is kept in `ProcessingJob.restore_state` while the job waits or runs, and is removed when the job is completed or has failed.
@@ -388,7 +410,7 @@ Race conditions:
 - A failure while a cancel is pending: the job is treated as canceled. No retry is queued and no failure notice is sent.
 - A restart of Speakr before the safe point is reached: the cancel is finished at startup, and the job is not put back in the queue.
 
-`stitch` and `merge` jobs are not canceled. To discard such a recording, delete the recording.
+`stitch`, `merge`, `ingest_upload` and `meeting_bot_fetch` jobs are not canceled. To discard such a recording, delete the recording.
 
 ## Frontend Components
 
@@ -511,13 +533,17 @@ The surface, the borders and the type colors are the tokens of the raised layer 
    └─▶ job.status = 'processing'
    └─▶ Recording.status = 'PROCESSING'
 
-6. Transcription completes
-   └─▶ job.status = 'completed' (if no auto-summary)
-   └─▶ OR Recording.status = 'SUMMARIZING' (if auto-summary)
+6. Transcription completes (transcript and title stored)
+   └─▶ job.status = 'completed', the transcription worker is free
+   └─▶ no auto-summary: Recording.status = 'COMPLETED'
+   └─▶ auto-summary: a 'summarize' job (params after_transcription) is queued
+       on the summary workers; Recording.status = 'SUMMARIZING', transcript readable
 
-7. Summary completes (if applicable)
-   └─▶ Summary job.status = 'completed'
-   └─▶ Recording.status = 'COMPLETED'
+7. Summary job ends (if applicable)
+   └─▶ Recording.status = 'COMPLETED'; events, auto-shares, export
+   └─▶ recording.transcription.completed webhook and the completion email
+   └─▶ a failed summary also leaves the recording COMPLETED, with the error as its summary
+   └─▶ a canceled summary job leaves the recording COMPLETED, without a summary
 ```
 
 ### Reprocessing Flow
@@ -560,16 +586,16 @@ if add_column_if_not_exists(engine, 'processing_job', 'is_new_upload', 'BOOLEAN 
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/recordings/job-queue-status` | GET | Get all jobs for current user |
+| `/api/recordings/job-queue-status` | GET | Get the jobs of the current user and of the current user's recordings |
 | `/api/recordings/jobs/<id>/retry` | POST | Retry a failed job |
 | `/api/recordings/jobs/<id>` | DELETE | Cancel a waiting or running job; remove a finished job (and the recording of a failed new upload) |
 | `/api/recordings/jobs/clear-completed` | POST | Clear all completed jobs |
 | `/api/recordings/jobs/clear-failed` | POST | Clear all failed jobs; the recordings are kept |
+| `/admin/jobs` and below | GET, POST, DELETE | The jobs of every account, for full administrators (see [Jobs](../admin-guide/jobs.md#api)) |
 | `/upload/cancel` | POST | Discard what an aborted upload has left on the server |
 
 ## Future Improvements
 
 1. **WebSocket Support**: Replace polling with WebSocket for real-time updates
 2. **Job Priority**: Add priority levels for urgent jobs
-3. **Batch Operations**: Support batch retry/delete operations
-4. **Distributed Workers**: Support for multiple worker processes/servers
+3. **Distributed Workers**: Support for multiple worker processes/servers

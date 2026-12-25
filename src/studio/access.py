@@ -18,7 +18,7 @@ Everyone else gets "not found" for the project and for everything in it, so
 nothing tells them that it exists (studio routes answer 404, never 403).
 
 Recordings are not decided here: a project lists only the recordings of its
-folder that Speakr itself lets the viewer open (``has_recording_access``), so
+folder that Speakr itself lets the viewer open (``src/services/recording_access.py``), so
 an admin who is not on a project's People list sees its materials but not
 other people's recordings, unless the site switches on
 STUDIO_ADMINS_SEE_RECORDINGS: then every site admin is a member of every
@@ -45,9 +45,9 @@ ADMIN = 'admin'
 
 
 def sharing_enabled():
-    """Speakr's ENABLE_INTERNAL_SHARING (a System Setting, else .env), read as upstream reads it."""
-    import src.app as speakr_app
-    return bool(getattr(speakr_app, 'ENABLE_INTERNAL_SHARING', False))
+    """Speakr's internal sharing switch (a System Setting, else .env), read as upstream reads it."""
+    from src.services.recording_access import sharing_enabled as speakrs_answer
+    return speakrs_answer()
 
 
 def project_group(project):

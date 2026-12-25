@@ -69,6 +69,9 @@ site running this code can get its source.
 
 ### How a project uses Speakr
 
+- Speakr's Folders feature must stay on (Admin, System settings, "Folders"):
+  while it is off, Speakr puts new recordings in no folder, so none reaches its
+  project, and a folder's hints do not apply. A new database has it off.
 - Each project has a Speakr folder of its own, owned by the project's owner.
   Recordings added on the project page go into it through Speakr's own upload
   route, so Speakr's queue transcribes them. The project's transcription
@@ -85,7 +88,11 @@ site running this code can get its source.
   so Speakr shares the folder's recordings with the group itself. This needs
   `ENABLE_INTERNAL_SHARING=true`. Removing a person ends their membership and
   takes the recordings they added out of the folder; removing the last
-  person makes the project private and deletes the group.
+  person makes the project private and deletes the group. When someone deletes
+  the group in Speakr's screens, Speakr deletes the group's folders with it; a
+  project's folder goes back to its owner first (`keep_folders_of` in
+  `src/studio/sharing.py`), so the project becomes private and keeps its
+  recordings.
 - Who sees a project: its owner; the people on its People list who are still
   members of its group; and site admins. Everyone else gets "not found".
   Changes made to the group in Speakr's group screens can narrow that list,
@@ -180,7 +187,7 @@ site running this code can get its source.
   `#` or `##` heading starting a slide. Images are taken out of the text
   before every conversion but Markdown, so no converter fetches an address
   written into a document. WeasyPrint's system libraries (pango, harfbuzz,
-  fontconfig, a font) are installed by `Dockerfile.studio`.
+  fontconfig, a font) come from `Dockerfile.studio`.
 
 ### Generated images
 
@@ -205,16 +212,17 @@ site running this code can get its source.
 | `static/locales-studio/` | the add-on's interface strings |
 | `tests/studio/` | the add-on's tests (run with upstream's suite) |
 | `whisper/` | the transcription service |
-| `Dockerfile.studio` | the app image: upstream's lite image + the add-on's extras, and the name rewritten (below) |
-| `src/studio/brand.py`, `src/studio/rebrand.py`, `src/studio/icons/` | the name ScriptBot, the source link, and the rewrite of upstream's files in the image (see "The name") |
+| `Dockerfile.studio` | the app image: upstream's lite image, built from a copy of this repository with the name written in (below), + the add-on's extras |
+| `src/studio/brand.py`, `src/studio/rebrand.py`, `src/studio/icons/` | the name ScriptBot, the source link, and the rewrite of upstream's files for the image (see "The name") |
 | `scripts/studio_icons.py` | draws `src/studio/icons/` |
 | `requirements-studio.txt` | the add-on's own Python packages, pinned with hashes |
-| `.github/workflows/studio-publish.yml` | builds and publishes both images |
+| `.github/workflows/studio-publish.yml` | builds, tests and publishes both images; on a pull request that touches the app's image, builds and tests that one only |
 
 Upstream files the add-on touches, each in one marked block:
 
 - `src/app.py`: registers the studio blueprint, and replaces upstream's
-  `_app_version` with the asset version (see "The asset version" below);
+  `_app_version` with the asset version, also where upstream keeps a copy for
+  its page scripts (see "The asset version" below);
 - `src/models/__init__.py`: imports `src.studio.models`;
 - `src/api/auth.py` (`sso_login`): what the request to the provider says
   (see "Signing in" below);
@@ -222,17 +230,26 @@ Upstream files the add-on touches, each in one marked block:
   `/studio/recordings`, one line. `url_for` gives it in the image only, where
   the rewrite moves the line (see "One address" below);
 - `templates/components/header-controls.html`: the Projects button;
+- `src/api/groups.py` (`delete_team`): a project keeps its folder when its
+  group is deleted;
+- `src/tasks/processing.py` (`transcribe_with_connector`): a Teams transcript
+  sent with the upload is used as it is, instead of a transcription service
+  (`src/studio/teams_upload.py`);
 - `templates/index.html` (Speakr's main page): one line at the end of the
-  body that includes `templates/studio/main_page.html`, the studio's scripts
-  on that page. Upstream offers no hook for a script there: its theme slots
-  are inside the Vue app, where a script tag does not run.
+  body that includes `templates/studio/main_page.html`, the studio's settings,
+  texts and stylesheet on that page. Upstream offers no hook for a script
+  there: its theme slots are inside the Vue app, where a script tag does not
+  run;
+- `static/js/app.modular.js`: one line that imports
+  `static/js/studio/main-page.js`. Upstream's image bundles the page scripts
+  (`scripts/build_js.sh`), and what the app's module imports is in that bundle.
 - One marked line each, for "No placeholder speaker" (below), every one a call
   into `src/studio/speaker_view.py` or `static/js/studio/speaker-view.js`:
   `src/transcription_prompts.py` (`format_transcription_for_llm`),
   `src/utils/transcript_render.py` (`render_segments`),
-  `src/services/transcript_segments.py` (`segments_of`),
   `src/services/recording_chat.py` (`_marked_transcript`: no "Unknown" when no
-  segment has a speaker), `src/api/shares.py` (`public_transcript`),
+  segment has a speaker; the list of speakers; the segments of a chat's
+  message), `src/api/shares.py` (`public_transcript`),
   `static/js/app.modular.js` (`displayTranscription`, and the import),
   `static/js/modules/composables/ui.js` (`getDisplayedTranscription`, and the
   import), and the Follow player button's `v-if` in
@@ -240,23 +257,29 @@ Upstream files the add-on touches, each in one marked block:
   `mobile-transcript-panel.html` (every timed transcript, not only one with
   speakers).
 - One marked line or two each, for "An administrator acts as the owner"
-  (below), every one a call into `src/studio/admin_owner.py`: `src/app.py`
-  (`has_recording_access`, `editable_recording_ids`), `src/api/recordings.py`
-  (the detail view, the audio rule, the deletes, bulk reprocess,
-  `process_chunks`, the page flags of the list and the detail, "From others",
-  the recording's own notes, the speaker refusals), `src/api/api_v1.py` (the
-  speaker refusals), `src/models/recording.py` and
+  (below), every one a call into `src/studio/admin_owner.py`:
+  `src/services/recording_access.py`, upstream's one access rule (seeing a
+  recording, every effect on it, and what may be granted when sharing it),
+  `src/services/folder_assign.py` (an upload into a project's folder),
+  `src/api/recordings.py` ("From others", the page flags of the list and the
+  detail, the recording's own notes), `src/models/recording.py` and
   `src/services/recording_state.py` (the recording's own notes),
-  `src/models/sharing.py` (sharing inside the site),
-  `src/services/reprocessing.py` (the owner's prompt), `src/api/folders.py`
-  (an upload into a project's folder), `templates/modals/unified-share-modal.html`
-  (no public links), and `docs/admin-guide/audit-log.md` (the studio's events).
+  `src/services/reprocessing.py` (the owner's prompt),
+  `templates/modals/unified-share-modal.html` (no public links), and
+  `docs/admin-guide/audit-log.md` (the studio's events).
+- Upstream's tests that read the whole code, each with a marked line where the
+  add-on is an exception they ask to be listed: `tests/test_route_rules.py`
+  (the studio's routes have tests of their own), `tests/test_folder_assign_owner.py`
+  (a project's folder is not a recording's) and
+  `tests/test_rendered_field_server_html.py` (where a chat's answer is made
+  safe). `tests/conftest.py` switches "An administrator acts as the owner" off
+  for upstream's tests; the add-on's own switch it on.
 
 Rules:
 
 - No column on an upstream table; studio tables point at upstream rows by id.
 - No other upstream file is edited, upstream's locale files and workflows included.
-  The image's copy of upstream's files is rewritten for the name and for the
+  The copy that the image is built from is rewritten for the name and for the
   recordings page's address (see "The name" and "One address"); this
   repository's copy never is.
 - Studio strings are looked up with `st()` / `studio_t()`, never `t()`:
@@ -265,6 +288,10 @@ Rules:
   exists. A later change to a studio table (a column, an index) is a step in
   `src/studio/schema.py`: it runs once per database at start-up, right after
   upstream's own migrations, and is recorded in `studio_schema_step`.
+- Upstream's image has no `apt`, `pip` or `bash`, and the studio's keeps none:
+  `Dockerfile.studio` installs what the add-on needs in a stage of its own, on
+  the same pinned base (`tests/studio/test_image_recipe.py` compares the two),
+  and copies the installed files.
 - The add-on's Python packages are in `requirements-studio.txt` (installed by
   `Dockerfile.studio`). Upstream's test run does not install them, so tests
   that need one skip there; `studio-publish.yml` runs `tests/studio` inside the
@@ -282,7 +309,7 @@ Rules:
   ```
 
 - A fork release is tagged `v<upstream version>-studio.<n>`, for example
-  `v0.11.0-studio.1`. The tag starts `studio-publish.yml`, which publishes
+  `v0.12.17-studio.27`; `<n>` counts on over upstream's releases. The tag starts `studio-publish.yml`, which publishes
   `ghcr.io/<owner>/speakr-studio:<version>` and
   `ghcr.io/<owner>/speakr-whisper-arc:<version>` from GitHub-hosted runners.
 - After each deploy, the pages are looked at in a browser that already
@@ -327,14 +354,19 @@ first studio release it saw against the pages of a later one.
 
 So `src/app.py` (the studio block) sets `_app_version` to upstream's version
 followed by 12 hex digits of a SHA-256 over every file under `static/` as it
-is in the running image, the stylesheet compiled at build time included, for
-example `v0.11.0-1a2b3c4d5e6f` (`src/studio/asset_version.py`). It is
+is in the running image, the stylesheet and the script bundle made at build
+time included, for example `v0.12.17-1a2b3c4d5e6f` (`src/studio/asset_version.py`). It is
 computed once per process at start-up and logged ("Static asset version").
 It changes with every image whose static files differ, and it is the same
 in every worker and after every restart. Upstream's worker and its page
 side are not changed. What's new and the API's version fields still use
 upstream's version (`get_version()`); the About tab shows the studio release
 (see "The name").
+
+The bundle (`static/dist/`, `src/utils/js_bundle.py`) has names of its own, made
+from each file's content, and no `v`; everything else keeps `?v=`, and upstream
+lets a browser hold a file with the running `v` for 30 days without asking
+(`src/utils/static_cache.py`), so the value must change with every image.
 
 A page of the new release asks for its files with the new `v`. A worker of
 an earlier release lets those requests through to the server and stores
@@ -349,12 +381,17 @@ once, in the About tab's licence line, beside the one link to this fork's
 source code (what the AGPL asks of a changed version that people use over a
 network). Upstream's files in this repository keep upstream's text, so every
 upstream release merges and upstream's tests read what they expect.
-`Dockerfile.studio` runs `src/studio/rebrand.py` over the image's copy instead
-(`python -I src/studio/rebrand.py /app`):
+The "Studio images" workflow copies the repository, runs `src/studio/rebrand.py`
+over the copy (`python3 -I src/studio/rebrand.py <copy>`) and builds upstream's
+image from it. It is done before the build because upstream's Dockerfile bundles
+the page scripts under names made from their content. `Dockerfile.studio` stops
+when the rewrite has not run, or ran with another name:
 
 - The edits: the About tab's "Project links" (GitHub, Docker Hub,
-  documentation) give way to `templates/studio/about_licence.html`; the
-  transcript templates' help link into Speakr's documentation site goes; the
+  documentation) give way to `templates/studio/about_licence.html`, which keeps
+  the link to the third-party notices; three help links into Speakr's
+  documentation site go (transcript templates, and voice fingerprints for
+  administrators); the
   share page's foot becomes `templates/studio/share_foot.html` (one small
   Source code link: a public share link is opened by people who are not
   signed in and cannot reach About); the version line in page feet loses
@@ -367,7 +404,8 @@ upstream release merges and upstream's tests read what they expect.
 - The name: the word Speakr where a person reads it, in upstream's templates,
   locale files, manifest, service worker, scripts and stylesheets, and in the
   Python files that write text for people (mail, exports, the assistant's
-  introduction, the API's documentation page). Never inside a longer name in
+  introduction, the system settings' descriptions, the API's documentation
+  page). Never inside a longer name in
   code (`window.SpeakrOrganizer`), a header name (`Speakr-Signature`), an
   address or a storage key. Left as upstream wrote them, because nobody reads
   them in the app: the request headers to the model and speech providers
@@ -426,7 +464,7 @@ included. The reverse proxy sends the paths below here, unchanged, and
 everything else to the other site:
 
 ```
-^/(account|admin|api|ask|audio|auth/sso|change_password|chat|docs|forgot-password|group-management|inquire|label|login|logout|recording|recordings|register|resend-verification|reset-password|robots\.txt|save|share|share-target|speakers|static|status|studio|sw\.js|upload|verify-email)(/|$)
+^/(account|admin|api|ask|audio|auth/sso|calendar|change_password|chat|docs|forgot-password|group-management|inquire|label|login|logout|recording|recordings|register|resend-verification|reset-password|robots\.txt|save|share|share-target|speakers|static|status|studio|sw\.js|third-party-notices|upload|verify-email)(/|$)
 ```
 
 - It is `ROOT_PATHS` in `src/studio/brand.py`.
@@ -510,14 +548,19 @@ it.
   list is unchanged.
 - Stays the owner's alone, refused by the server and not offered by the page
   (`static/css/studio/main-page.css`): public share links (they put a
-  recording in front of people outside the site), the owner's tags and
-  folders (the owner's filing; so moving a recording between folders or
+  recording in front of people outside the site), changing or ending a share
+  somebody made, the owner's tags and folders (the owner's filing; so moving a recording between folders or
   projects too), merging, speaker names and profiles (nothing is written into
-  another person's speaker library), and the job list.
+  another person's speaker library; asking for suggestions, which changes
+  nothing, is allowed), and the job list.
 - Stays the viewer's: star, inbox, archive and an administrator's own marks
   (upstream keys them by viewer). Account pages are not part of it.
-- `has_recording_access` also answers for API v1, so an administrator's API
-  token reaches as far as the administrator does.
+- The rule sits in upstream's one access table
+  (`src/services/recording_access.py`), and every effect of that table is in one
+  of two lists in `src/studio/admin_owner.py`: what an administrator may, and
+  what stays the owner's alone. A test fails when an upstream release adds an
+  effect that is in neither. API v1 asks the same table, so an administrator's
+  API token reaches as far as the administrator does, within its scopes.
 - Audit: upstream already writes the administrator as actor and the owner for
   changes to recordings; whatever an administrator changes in a project that
   is not theirs writes a `studio.project.*` or `studio.item.*` row

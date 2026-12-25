@@ -56,11 +56,12 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy import create_engine, delete, func, select, text
 from sqlalchemy.pool import NullPool
 
 from src.database import db
 from src.models.audit import AuditEvent
+from src.utils import system_settings
 
 logger = logging.getLogger('speakr.audit')
 
@@ -79,8 +80,13 @@ EVENTS = {
     'auth.password.changed': ('auth', _NONE),
     'auth.password.reset_requested': ('auth', _NONE),
     'auth.password.reset': ('auth', _NONE),
+    # The user turned "Sign out of all browsers when I sign out" on or off
+    'auth.sign_out_everywhere.changed': ('auth', frozenset({'enabled'})),
     'auth.sso.linked': ('auth', _NONE),
     'auth.sso.unlinked': ('auth', _NONE),
+    # An existing account was linked to an entry of the LDAP directory at a
+    # sign-in; its local password and API tokens were removed.
+    'auth.ldap.linked': ('auth', _NONE),
     'token.created': ('auth', frozenset({'token_id', 'scopes', 'expires', 'sso_client_id'})),
     'token.changed': ('auth', frozenset({'token_id', 'scopes'})),
     'token.revoked': ('auth', frozenset({'token_id'})),
@@ -92,19 +98,50 @@ EVENTS = {
     'recording.media.downloaded': ('access', _NONE),
     'recording.downloaded': ('access', frozenset({'part', 'format'})),
     'recording.exported': ('access', frozenset({'count'})),
+    # Voice identification through the API (src/services/voice_identify.py):
+    # the token and the number of embeddings, never an embedding or a match.
+    'voice.identified': ('access', frozenset({'token_id', 'count'})),
     # Changes
     'recording.edited': ('change', frozenset({'fields'})),
     'recording.deleted': ('change', frozenset({'reason'})),
     'recording.audio.deleted': ('change', frozenset({'reason'})),
     'recording.reprocessed': ('change', frozenset({'kind'})),
     'recording.job.canceled': ('change', frozenset({'kind'})),
+    'recording.trimmed': ('change', frozenset({'start', 'end', 'removed_segments'})),
+    'recording.merged': ('change', frozenset({'count'})),
+    # A meeting bot sent, told to leave, or failed (src/services/meeting_bots/).
+    # Never the meeting URL or the provider's handle of the bot.
+    # origin: web (sent by hand) or calendar.
+    'meeting_bot.created': ('change', frozenset({'bot_id', 'platform', 'provider', 'origin'})),
+    # A user joins the request for a bot that is in the meeting already;
+    # a user leaves while the bot stays for others.
+    'meeting_bot.joined': ('change', frozenset({'bot_id', 'platform', 'provider', 'origin'})),
+    # A user without the same calendar invitation asks for the recording, and
+    # the answer: the user who asked is the target.
+    'meeting_bot.asked': ('change', frozenset({'bot_id', 'platform', 'provider', 'origin'})),
+    'meeting_bot.accepted': ('change', frozenset({'bot_id', 'platform'})),
+    'meeting_bot.declined': ('change', frozenset({'bot_id', 'platform'})),
+    'meeting_bot.withdrawn': ('change', frozenset({'bot_id', 'platform'})),
+    # No bot was sent: a limit, the storage quota, the transcription budget or
+    # the provider. One row per user, meeting and reason.
+    'meeting_bot.refused': ('change', frozenset({'reason', 'origin', 'platform'})),
+    'meeting_bot.released': ('change', frozenset({'bot_id', 'platform'})),
+    'meeting_bot.left': ('change', frozenset({'bot_id', 'platform'})),
+    'meeting_bot.failed': ('change', frozenset({'bot_id', 'platform', 'reason'})),
+    # A calendar connected for meeting bots (src/services/meeting_calendar/):
+    # never a token, a meeting link, a mailbox address or a meeting title.
+    'calendar.connected': ('auth', frozenset({'provider'})),
+    'calendar.disconnected': ('auth', frozenset({'provider', 'reason'})),
+    'calendar.reauth_required': ('auth', frozenset({'provider'})),
+    'calendar.settings_changed': ('change', frozenset({'mode'})),
+    'calendar.series_paused': ('change', frozenset({'series_id', 'count'})),
     # Sharing
     'share.internal.created': ('share', frozenset({'share_id', 'can_edit', 'can_reshare', 'imported'})),
     'share.internal.changed': ('share', frozenset({
         'share_id', 'can_edit', 'can_reshare', 'old_can_edit', 'old_can_reshare', 'imported'})),
     'share.internal.revoked': ('share', frozenset({'share_id', 'cascade', 'imported'})),
-    'share.public.created': ('share', frozenset({'share_id', 'share_summary', 'share_notes', 'expires'})),
-    'share.public.changed': ('share', frozenset({'share_id', 'share_summary', 'share_notes', 'expires'})),
+    'share.public.created': ('share', frozenset({'share_id', 'share_summary', 'share_notes', 'share_attachments', 'expires'})),
+    'share.public.changed': ('share', frozenset({'share_id', 'share_summary', 'share_notes', 'share_attachments', 'expires'})),
     'share.public.revoked': ('share', frozenset({'share_id'})),
     'share.public.opened': ('share', frozenset({'share_id'})),
     'share.public.media.played': ('share', frozenset({'share_id'})),
@@ -113,11 +150,29 @@ EVENTS = {
     'admin.user.changed': ('admin', frozenset({'fields'})),
     'admin.user.password_set': ('admin', frozenset({'self'})),
     'admin.user.unlocked': ('admin', _NONE),
-    'admin.user.role_changed': ('admin', frozenset({'old', 'new'})),
+    # source: 'sso_groups' or 'ldap_groups' when SSO_ADMIN_GROUPS or
+    # LDAP_ADMIN_GROUPS changed the role at a sign-in.
+    'admin.user.role_changed': ('admin', frozenset({'old', 'new', 'source'})),
     'admin.user.deleted': ('admin', frozenset({'username', 'recordings_deleted'})),
-    'admin.setting.changed': ('admin', frozenset({'key', 'old', 'new'})),
+    'admin.setting.changed': ('admin', frozenset({'key', 'old', 'new', 'users_updated'})),
+    'admin.llm_model.created': ('admin', frozenset({'model', 'fields'})),
+    'admin.llm_model.changed': ('admin', frozenset({'model', 'fields'})),
+    'admin.llm_model.deleted': ('admin', frozenset({'model'})),
+    'admin.llm_role.assigned': ('admin', frozenset({'role', 'model', 'old'})),
+    'admin.llm_role.reverted': ('admin', frozenset({'role', 'old'})),
     'admin.retention.run': ('admin', frozenset({'checked', 'deleted_audio_only', 'deleted_full', 'errors'})),
+    'admin.asr_model.created': ('admin', frozenset({'model', 'fields'})),
+    'admin.asr_model.changed': ('admin', frozenset({'model', 'fields'})),
+    'admin.asr_model.deleted': ('admin', frozenset({'model'})),
+    'admin.asr_model.imported': ('admin', frozenset({'model', 'fields'})),
+    'admin.asr_default.changed': ('admin', frozenset({'old', 'new'})),
     'admin.inquire.processed': ('admin', frozenset({'processed', 'failed', 'total', 'force'})),
+    # A job of another account, or any job through the Jobs tab
+    # (src/services/job_actions.py). The kind is the job type.
+    'admin.job.retried': ('admin', frozenset({'job_id', 'kind', 'action', 'reason'})),
+    'admin.job.canceled': ('admin', frozenset({'job_id', 'kind', 'result', 'reason'})),
+    'admin.job.deleted': ('admin', frozenset({'job_id', 'kind', 'recording_deleted', 'reason'})),
+    'admin.jobs.cleared': ('admin', frozenset({'status', 'count', 'filters', 'action', 'temporary_only'})),
     'group.created': ('admin', _NONE),
     'group.changed': ('admin', frozenset({'fields'})),
     'group.deleted': ('admin', _NONE),
@@ -153,17 +208,13 @@ DEDUP_RESET_REQUESTED = 5 * 60
 DEDUP_ONCE = 10 ** 11
 
 # System settings whose old and new value are stored with a change: booleans,
-# integers and enumerations. For every other key only the name is stored.
+# integers and enumerations. For every other key only the name is stored. The
+# hot settings come from their declaration (src/utils/system_settings.py).
 SETTING_VALUE_KEYS = frozenset({
-    'audit_log_enabled', 'audit_log_retention_days', 'audit_log_store_ip', 'audit_log_record_views',
+    s.key for s in system_settings.SETTINGS
+    if not s.secret and (s.type in (system_settings.BOOLEAN, system_settings.INTEGER) or s.choices)
+} | {
     'audit_log_notice_dismissed',
-    'allow_registration', 'users_can_delete', 'enable_public_sharing', 'enable_internal_sharing',
-    'show_usernames_in_ui', 'user_search_scope', 'enable_incognito_mode', 'incognito_mode_default',
-    'incognito_temp_max_age_hours', 'enable_auto_deletion', 'global_retention_days', 'deletion_mode',
-    'recording_tombstone_days', 'webhook_delivery_retention_days', 'webhook_omit_titles',
-    'auto_export_delete_with_recording', 'video_retention', 'video_passthrough_asr', 'asr_async_jobs',
-    'max_concurrent_uploads', 'enable_email_verification', 'require_email_verification',
-    'session_idle_timeout_minutes', 'api_query_tokens_enabled', 'sso_api_tokens_enabled',
     'login_max_failed_attempts', 'login_lockout_minutes', 'max_file_size_mb',
     'default_storage_quota_mb', 'transcript_length_limit',
 })
@@ -205,15 +256,8 @@ _atexit_registered = False
 # --- Settings ---------------------------------------------------------------
 
 def _setting(key):
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS[key][:2]
-    fallback = env_fallback(env_var, default)
-    try:
-        value = SystemSetting.get_setting(key, fallback)
-    except Exception:
-        return fallback
-    return fallback if value is None else value
+    from src.utils import system_settings
+    return system_settings.get(key)
 
 
 def is_enabled():
@@ -223,16 +267,12 @@ def is_enabled():
 
 def retention_days():
     """audit_log_retention_days; 0 (or less) keeps every row."""
-    try:
-        return max(0, int(_setting('audit_log_retention_days')))
-    except (TypeError, ValueError):
-        return 365
+    return max(0, _setting('audit_log_retention_days'))
 
 
 def ip_mode():
     """audit_log_store_ip: full, truncated or off. An unknown value counts as full."""
-    value = str(_setting('audit_log_store_ip') or '').strip().lower()
-    return value if value in ('full', 'truncated', 'off') else 'full'
+    return _setting('audit_log_store_ip')
 
 
 def views_recorded():
@@ -677,8 +717,9 @@ def _flush_at_exit():
 def flush(timeout=10.0):
     """Wait until every queued event was written (or went to the fallback).
 
-    For tests, the export route and shutdown code. Returns True when the queue
-    is empty and the writer is idle.
+    For tests, the read routes of the admin page and shutdown code. Returns
+    True when the queue is empty and the writer is idle, False when the
+    timeout ended first. Only the queue of this process is covered.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -795,13 +836,31 @@ def page(filters, before_id=None, after_id=None, limit=50):
     return [row_dict(r) for r in rows], has_older, has_newer
 
 
-def stream(filters, chunk=1000):
-    """Every row of the filtered result, oldest first, read in chunks by id."""
+def highest_id(filters):
+    """The highest id of the filtered result, or None when it has no row.
+
+    Built from filtered_query, so the bound of an export and its rows are
+    selected by one predicate.
+    """
     table = AuditEvent.__table__
+    return db.session.execute(
+        filtered_query(filters).with_only_columns(func.max(table.c.id))).scalar()
+
+
+def stream(filters, chunk=1000, max_id=None):
+    """Every row of the filtered result, oldest first, read in chunks by id.
+
+    With max_id, rows with a higher id are left out: the result is then the
+    same whatever is written while it is read.
+    """
+    table = AuditEvent.__table__
+    query = filtered_query(filters)
+    if max_id is not None:
+        query = query.where(table.c.id <= max_id)
     last_id = 0
     while True:
         rows = db.session.execute(
-            filtered_query(filters).where(table.c.id > last_id).order_by(table.c.id.asc()).limit(chunk)).all()
+            query.where(table.c.id > last_id).order_by(table.c.id.asc()).limit(chunk)).all()
         if not rows:
             return
         for row in rows:
@@ -813,7 +872,7 @@ def stream(filters, chunk=1000):
 
 # The only values of recording.edited "fields".
 EDIT_FIELDS = frozenset({'title', 'participants', 'notes', 'summary', 'transcript', 'translation',
-                         'speakers', 'meeting_date', 'deletion_exempt'})
+                         'speakers', 'meeting_date', 'deletion_exempt', 'attachments'})
 
 
 def code(value, allowed, default):
@@ -852,15 +911,6 @@ def emits(*events):
     return decorator
 
 
-_has_recording_access = None
-
-
-def init_access_check(has_recording_access):
-    """The access rule of the application (src/app.py), given at start."""
-    global _has_recording_access
-    _has_recording_access = has_recording_access
-
-
 def media_event():
     """Play or download, by the download parameter of the audio routes."""
     from flask import request
@@ -872,7 +922,7 @@ def media_event():
 MEDIA_EVENTS = ('recording.media.played', 'recording.media.downloaded')
 
 
-def access(event, *, dedup=None, details=None, recording_of=None, also=()):
+def access(event, *, dedup=None, details=None, recording_of=None, also=(), not_modified=False):
     """Record a read of a recording after the view answered.
 
     event: the event name, or a callable returning (name, dedup) for a view
@@ -884,6 +934,11 @@ def access(event, *, dedup=None, details=None, recording_of=None, also=()):
     A 403 or 404 for a recording that exists and that the caller cannot
     access records it with outcome denied, once per minute. Placed directly
     under login_required, above a decorator that can turn the answer into 304.
+
+    A 304 records nothing, because the client received no content. With
+    not_modified=True it records the event as a 200 does: the web app answers
+    a 304 from the copy it holds and shows the recording, so the view took
+    place.
     """
     names = [event] if isinstance(event, str) else list(also)
     for name in names:
@@ -898,7 +953,8 @@ def access(event, *, dedup=None, details=None, recording_of=None, also=()):
             from flask import current_app
             response = current_app.make_response(view(*args, **kwargs))
             try:
-                _record_access(event, dedup, details, recording_of, kwargs, response.status_code)
+                _record_access(event, dedup, details, recording_of, kwargs, response.status_code,
+                               not_modified=not_modified)
             except Exception as exc:
                 if _strict():
                     raise
@@ -909,8 +965,10 @@ def access(event, *, dedup=None, details=None, recording_of=None, also=()):
     return decorator
 
 
-def _record_access(event, dedup, details, recording_of, view_args, status):
-    if status >= 500 or status == 304 or status in (400, 401, 409, 429):
+def _record_access(event, dedup, details, recording_of, view_args, status, not_modified=False):
+    if status >= 500 or status in (400, 401, 409, 429):
+        return
+    if status == 304 and not not_modified:
         return
     ok = status < 400
     if not ok and status not in (403, 404):
@@ -932,19 +990,21 @@ def _record_access(event, dedup, details, recording_of, view_args, status):
         record(event, recording=recording, details=values, dedup=dedup, dedup_extra=extra)
         return
     from flask_login import current_user
-    if _has_recording_access is not None and not _has_recording_access(recording, current_user):
+    from src.services.recording_access import VIEW, can
+    if not can(current_user, recording, VIEW):
         record(event, recording=recording, outcome='denied', details=values,
                dedup=DEDUP_DENIED, dedup_extra=extra)
 
 
 # --- System settings --------------------------------------------------------
 
-_SETTING_ENUMS = {
-    'user_search_scope': ('everyone', 'groups', 'exact'),
-    'deletion_mode': ('audio_only', 'full_recording'),
-    'audit_log_store_ip': ('full', 'truncated', 'off'),
-}
+_SETTING_ENUMS = {s.key: s.choices for s in system_settings.SETTINGS if s.choices}
 _BOOLEAN_WORDS = {'true': 'true', '1': 'true', 'yes': 'true', 'false': 'false', '0': 'false', 'no': 'false'}
+
+
+def _user_default(key):
+    from src.services import user_defaults
+    return user_defaults.get(key)
 
 
 def setting_value(key, raw):
@@ -955,6 +1015,14 @@ def setting_value(key, raw):
         return None
     if isinstance(raw, bool):
         return 'true' if raw else 'false'
+    user_default = _user_default(key)
+    if user_default is not None:
+        # A default for user settings: a value of its list (a theme id, a
+        # language, a time zone, a switch).
+        try:
+            return user_default.clean(raw)
+        except ValueError:
+            return 'other'
     text_value = str(raw).strip().lower()
     if key in _SETTING_ENUMS:
         return text_value if text_value in _SETTING_ENUMS[key] else 'other'
@@ -972,12 +1040,13 @@ def setting_value(key, raw):
 # tests/test_audit_log_admin.py checks that every key of init_db is here.
 _DEFINED_SETTING_KEYS = frozenset({
     'admin_default_contextual_speaker_prompt', 'admin_default_hotwords', 'admin_default_initial_prompt',
-    'admin_default_summary_prompt', 'admin_default_title_prompt', 'asr_timeout_seconds',
+    'admin_default_summary_prompt', 'admin_default_title_prompt',
     'audit_log_notice_dismissed', 'custom_banner', 'default_storage_quota_mb', 'default_timezone',
     'disable_auto_summarization', 'disable_auto_translation', 'embedding_identifier', 'enable_folders',
     'login_lockout_minutes', 'login_max_failed_attempts', 'max_audio_only_video_size_mb',
     'max_file_size_mb', 'recording_disclaimer', 'show_whats_new', 'transcript_length_limit',
     'upload_disclaimer', 'transcription_models_visible_json', 'transcription_default_model',
+    'asr_config_json',
 })
 
 
@@ -987,10 +1056,9 @@ def known_setting_key(key):
     POST /admin/settings accepts any key, so a key is typed text until it is
     found in a list of the code. A key that was merely saved before is not
     known."""
-    from src.utils.system_settings import ENV_BACKED_SETTINGS
     if not isinstance(key, str):
         return False
-    if key in ENV_BACKED_SETTINGS or key in SETTING_VALUE_KEYS or key in _DEFINED_SETTING_KEYS:
+    if system_settings.is_hot(key) or key in SETTING_VALUE_KEYS or key in _DEFINED_SETTING_KEYS:
         return True
     try:
         from src.auth.permissions import permission_for_setting
@@ -1002,8 +1070,11 @@ def known_setting_key(key):
         return False
 
 
-def setting_changed(key, old_raw, new_raw):
+def setting_changed(key, old_raw, new_raw, users_updated=None):
     """admin.setting.changed in the transaction of the change.
+
+    users_updated: for a default for user settings, the number of existing
+    accounts that got the new default (0 when only new accounts get it).
 
     The key is stored when it is a setting the application defines, else as
     'other'. Old and new value are stored for the keys in SETTING_VALUE_KEYS
@@ -1012,8 +1083,64 @@ def setting_changed(key, old_raw, new_raw):
     """
     known = known_setting_key(key)
     details = {'key': key if known else 'other'}
-    if known and key in SETTING_VALUE_KEYS:
+    if known and (key in SETTING_VALUE_KEYS or _user_default(key) is not None):
         details['old'] = setting_value(key, old_raw)
         details['new'] = setting_value(key, new_raw)
+    if known and users_updated is not None:
+        details['users_updated'] = int(users_updated)
     return record_in_tx('admin.setting.changed', details=details,
                         force=known and key.startswith('audit_log_'))
+
+
+def llm_model_created(model_id, fields):
+    """admin.llm_model.created in the transaction of the change."""
+    return record_in_tx('admin.llm_model.created',
+                        details={'model': model_id, 'fields': list(fields)})
+
+
+def llm_model_changed(model_id, fields):
+    """admin.llm_model.changed in the transaction of the change."""
+    return record_in_tx('admin.llm_model.changed',
+                        details={'model': model_id, 'fields': list(fields)})
+
+
+def llm_model_deleted(model_id):
+    """admin.llm_model.deleted in the transaction of the change."""
+    return record_in_tx('admin.llm_model.deleted', details={'model': model_id})
+
+
+def llm_role_assigned(role, model_id, old=None):
+    """admin.llm_role.assigned in the transaction of the change."""
+    return record_in_tx('admin.llm_role.assigned',
+                        details={'role': role, 'model': model_id, 'old': old})
+
+
+def llm_role_reverted(role, old):
+    """admin.llm_role.reverted in the transaction of the change."""
+    return record_in_tx('admin.llm_role.reverted',
+                        details={'role': role, 'old': old})
+
+
+def asr_model_created(model_id, fields):
+    return record_in_tx('admin.asr_model.created',
+                        details={'model': model_id, 'fields': list(fields)})
+
+
+def asr_model_changed(model_id, fields):
+    return record_in_tx('admin.asr_model.changed',
+                        details={'model': model_id, 'fields': list(fields)})
+
+
+def asr_model_deleted(model_id):
+    return record_in_tx('admin.asr_model.deleted',
+                        details={'model': model_id})
+
+
+def asr_model_imported(model_id, fields=None):
+    return record_in_tx('admin.asr_model.imported',
+                        details={'model': model_id, 'fields': list(fields or [])})
+
+
+def asr_default_changed(old, new):
+    return record_in_tx('admin.asr_default.changed',
+                        details={'old': old, 'new': new})

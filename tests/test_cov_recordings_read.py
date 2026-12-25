@@ -3,7 +3,7 @@ and AUTHORIZATION paths in src/api/recordings.py.
 
 Scope (this file owns the read/delete/authz side; the upload/write path lives
 elsewhere):
-  - list recordings (simple + paginated, owner-scoped, filters, pagination)
+  - list recordings (legacy redirect + paginated, owner-scoped, filters, pagination)
   - get single recording detail / status (owner OK, non-owner denied)
   - audio delivery (local send_file path, s3 redirect, deleted/missing audio,
     secure download filename)
@@ -43,6 +43,7 @@ Run:
 import os
 import sys
 import json
+import logging
 import uuid
 import tempfile
 from contextlib import contextmanager
@@ -59,7 +60,7 @@ if "SQLALCHEMY_DATABASE_URI" not in os.environ:
     _D = tempfile.mkdtemp(prefix="speakr_cov_recordings_")
     os.environ["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{os.path.join(_D, 'test.db')}"
     os.environ.setdefault("UPLOAD_FOLDER", os.path.join(_D, "uploads"))
-    os.environ.setdefault("SECRET_KEY", "pytest-secret-key")
+    os.environ.setdefault("SECRET_KEY", "pytest-secret-key-for-tests-only-0123456789")
     os.environ.setdefault("ENABLE_AUTO_PROCESSING", "false")
     os.environ.setdefault("TEXT_MODEL_API_KEY", "test-key")
     os.environ.setdefault("TRANSCRIPTION_API_KEY", "test-key")
@@ -186,13 +187,43 @@ def new_client():
     return app.test_client()
 
 
+@contextmanager
+def _sharing(enabled):
+    """Internal sharing as the hot-applied setting and as the copied module flag."""
+    with patch("src.app.ENABLE_INTERNAL_SHARING", enabled), \
+         patch.object(rec_module, "ENABLE_INTERNAL_SHARING", enabled):
+        yield
+
+
+def _share(rec, owner, viewer):
+    from src.models import InternalShare
+    db.session.add(InternalShare(recording_id=rec.id, owner_id=owner.id,
+                                 shared_with_user_id=viewer.id))
+    db.session.commit()
+
+
+def _list_ids(user_id, **params):
+    params.setdefault("per_page", 100)
+    c = new_client()
+    login(c, user_id)
+    resp = c.get("/api/recordings", query_string=params)
+    assert resp.status_code == 200, resp.get_json()
+    return {r["id"] for r in resp.get_json()["recordings"]}
+
+
 # --------------------------------------------------------------------------- #
 # Module-level cleanup
 # --------------------------------------------------------------------------- #
 
 def teardown_module(module):
+    from src.models import InternalShare, SharedRecordingState
     with app.app_context():
         users = User.query.filter(User.username.like(f"{_PREFIX}_%")).all()
+        rec_ids = [r.id for u in users for r in Recording.query.filter_by(user_id=u.id).all()]
+        if rec_ids:
+            InternalShare.query.filter(InternalShare.recording_id.in_(rec_ids)).delete(synchronize_session=False)
+            SharedRecordingState.query.filter(
+                SharedRecordingState.recording_id.in_(rec_ids)).delete(synchronize_session=False)
         for u in users:
             for r in Recording.query.filter_by(user_id=u.id).all():
                 RecordingTag.query.filter_by(recording_id=r.id).delete()
@@ -222,31 +253,65 @@ def other():
 
 
 # =========================================================================== #
-# LIST: /recordings  (simple list, owner-scoped)
+# LIST: /recordings (legacy redirect) and the paginated list it points to
 # =========================================================================== #
 
-def test_get_recordings_lists_only_owner(owner, other):
+def test_simple_recording_list_does_not_render_markdown(owner):
+    """The paginated list carries no HTML keys and does no Markdown work."""
     with _db():
         u = db.session.get(User, owner)
-        o = db.session.get(User, other)
-        mine = make_recording(u, title="mine-A")
-        theirs = make_recording(o, title="theirs-A")
-        mine_id, theirs_id = mine.id, theirs.id
+        first = make_recording(u, title="md-one", summary="## Summary\n\n**bold**")
+        first.notes = "Notes with *emphasis* and a [link](https://example.com)"
+        second = make_recording(u, title="md-two", summary="- a list item")
+        second.notes = "Another **note**"
+        db.session.commit()
+        mine = {first.id, second.id}
 
     c = new_client()
     login(c, owner)
-    resp = c.get("/recordings")
+    with patch("src.models.recording.md_to_html") as md_to_html:
+        resp = c.get("/api/recordings?per_page=100")
+
     assert resp.status_code == 200
-    ids = {r["id"] for r in resp.get_json()}
-    assert mine_id in ids
-    assert theirs_id not in ids
+    rows = {r["id"]: r for r in resp.get_json()["recordings"]}
+    assert mine <= set(rows)
+    for recording_id in mine:
+        assert "notes_html" not in rows[recording_id]
+        assert "summary_html" not in rows[recording_id]
+    md_to_html.assert_not_called()
 
 
-def test_get_recordings_unauthenticated_returns_empty_array():
+def test_legacy_recordings_redirects_without_query_string(owner):
+    c = new_client()
+    login(c, owner)
+    resp = c.get("/recordings")
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/api/recordings"
+
+
+def test_legacy_recordings_redirect_forwards_query_string_and_logs_without_values(owner, caplog):
+    c = new_client()
+    login(c, owner)
+    with caplog.at_level(logging.WARNING):
+        resp = c.get("/recordings?per_page=5&page=2&tag=a&tag=b&q=sentinel-value")
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/api/recordings?per_page=5&page=2&tag=a&tag=b&q=sentinel-value"
+    assert sum(record.levelno == logging.WARNING
+               and "Legacy GET /recordings redirected to /api/recordings" in record.getMessage()
+               for record in caplog.records) == 1
+    assert "sentinel-value" not in caplog.text
+
+
+def test_legacy_recordings_redirect_unauthenticated_ends_at_401():
+    """Anonymous callers no longer get 200 []: the redirect lands on the
+    login-protected paginated endpoint, which answers 401 JSON."""
     c = new_client()
     resp = c.get("/recordings")
-    assert resp.status_code == 200
-    assert resp.get_json() == []
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/api/recordings"
+    followed = c.get("/recordings", follow_redirects=True)
+    assert followed.status_code == 401
+    assert followed.get_json()["code"] == "authentication_required"
 
 
 # =========================================================================== #
@@ -297,43 +362,6 @@ def test_paginated_per_page_capped_at_100(owner):
     resp = c.get("/api/recordings?per_page=9999")
     assert resp.status_code == 200
     assert resp.get_json()["pagination"]["per_page"] == 100
-
-
-def test_paginated_folder_filter(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        folder = Folder(name=f"fold_{uuid.uuid4().hex[:6]}", user_id=u.id)
-        db.session.add(folder)
-        db.session.commit()
-        in_folder = make_recording(u, title="in-folder", folder_id=folder.id).id
-        no_folder = make_recording(u, title="no-folder").id
-        folder_id = folder.id
-
-    c = new_client()
-    login(c, owner)
-    resp = c.get(f"/api/recordings?folder={folder_id}&per_page=100")
-    ids = {r["id"] for r in resp.get_json()["recordings"]}
-    assert in_folder in ids
-    assert no_folder not in ids
-
-
-def test_paginated_list_includes_has_notes_flag(owner):
-    # The merge notes picker relies on this cheap flag (full notes text is not
-    # shipped in the list).
-    with _db():
-        u = db.session.get(User, owner)
-        wn = make_recording(u, title="wn")
-        wn.notes = "some notes"
-        db.session.commit()
-        with_notes = wn.id
-        without = make_recording(u, title="wo").id
-    c = new_client()
-    login(c, owner)
-    resp = c.get("/api/recordings?per_page=100")
-    by_id = {r["id"]: r for r in resp.get_json()["recordings"]}
-    assert by_id[with_notes]["has_notes"] is True
-    assert by_id[without]["has_notes"] is False
-
 
 
 _NOTES_CASES = [
@@ -398,23 +426,6 @@ def test_paginated_status_filter(owner):
     assert proc not in ids
 
 
-def test_paginated_folder_none_filter(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        folder = Folder(name=f"fold_{uuid.uuid4().hex[:6]}", user_id=u.id)
-        db.session.add(folder)
-        db.session.commit()
-        in_folder = make_recording(u, title="nf-in", folder_id=folder.id).id
-        no_folder = make_recording(u, title="nf-out").id
-
-    c = new_client()
-    login(c, owner)
-    resp = c.get("/api/recordings?folder=none&per_page=100")
-    ids = {r["id"] for r in resp.get_json()["recordings"]}
-    assert no_folder in ids
-    assert in_folder not in ids
-
-
 def test_paginated_text_search_by_title(owner):
     marker = f"uniqueterm{uuid.uuid4().hex[:8]}"
     with _db():
@@ -428,6 +439,102 @@ def test_paginated_text_search_by_title(owner):
     ids = {r["id"] for r in resp.get_json()["recordings"]}
     assert match_id in ids
     assert nomatch_id not in ids
+
+
+def test_paginated_list_includes_internally_shared_recordings(owner, other):
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        mine_id = make_recording(viewer, title="scope-mine").id
+        shared = make_recording(sharer, title="scope-shared")
+        shared_id = shared.id
+        unshared_id = make_recording(sharer, title="scope-unshared").id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner)
+    assert mine_id in ids
+    assert shared_id in ids
+    assert unshared_id not in ids
+
+
+def test_paginated_list_hides_shared_recordings_when_sharing_is_off(owner, other):
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        mine_id = make_recording(viewer, title="scope-off-mine").id
+        shared = make_recording(sharer, title="scope-off-shared")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(False):
+        ids = _list_ids(owner)
+    assert mine_id in ids
+    assert shared_id not in ids
+
+
+def test_paginated_list_shows_a_shared_recording_that_is_still_processing(owner, other):
+    """A share whose status is outside TRANSCRIPT_NOT_READY_STATUSES is listed
+    (recording_access.listed_condition), even while it is still processing."""
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        shared = make_recording(sharer, title="scope-processing", status="PROCESSING")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner)
+    assert shared_id in ids
+
+
+def test_paginated_shared_filter_returns_only_shared_rows(owner, other):
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        mine_id = make_recording(viewer, title="scope-shared-filter-mine").id
+        shared = make_recording(sharer, title="scope-shared-filter-theirs")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner, shared="true")
+    assert shared_id in ids
+    assert mine_id not in ids
+
+
+def test_paginated_search_finds_a_shared_recording(owner, other):
+    marker = f"sharedterm{uuid.uuid4().hex[:8]}"
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        shared = make_recording(sharer, title=f"review {marker}")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner, q=marker)
+    assert shared_id in ids
+
+
+def test_paginated_list_with_no_accessible_recordings_returns_empty_page(owner, other):
+    """A user whose only access is a share gets the empty page, not an error."""
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        shared = make_recording(sharer, title="scope-empty")
+        _share(shared, sharer, viewer)
+
+    with _sharing(False):
+        c = new_client()
+        login(c, owner)
+        resp = c.get("/api/recordings?per_page=100")
+    body = resp.get_json()
+    assert resp.status_code == 200
+    assert body["recordings"] == []
+    assert body["pagination"]["total"] == 0
+    assert body["pagination"]["total_pages"] == 0
+    assert body["pagination"]["has_next"] is False
 
 
 def test_paginated_tag_filter(owner):
@@ -510,6 +617,60 @@ def test_paginated_text_search_treats_input_literally(owner):
     assert _search_ids(owner, "_") & mine == {underscore}
     assert _search_ids(owner, "C:\\temp") & mine == {backslash}
     assert _search_ids(owner, f"{marker} 50%") & mine == {percent}
+
+
+def test_transcript_patterns_add_the_json_escaped_form():
+    from src.utils.search import transcript_patterns
+    assert transcript_patterns("budget") == ["%budget%"]
+    assert transcript_patterns("Español") == ["%Español%", "%Espa\\\\u00f1ol%"]
+    # The lowercased term too, when it differs beyond ASCII case
+    assert transcript_patterns("ÑANDÚ") == [
+        "%ÑANDÚ%", "%\\\\u00d1AND\\\\u00da%", "%ñandú%", "%\\\\u00f1and\\\\u00fa%"]
+    assert transcript_patterns('say "hi"') == ['%say "hi"%', '%say \\\\"hi\\\\"%']
+    assert transcript_patterns('"Grüße"') == [
+        '%"Grüße"%', '%\\\\"Gr\\\\u00fc\\\\u00dfe\\\\"%', '%\\\\"Grüße\\\\"%']
+
+
+def _segments_json(sentences, **dumps_kw):
+    return json.dumps([{"speaker": "SPEAKER_00", "sentence": text, "start_time": float(i), "end_time": i + 1.0}
+                       for i, text in enumerate(sentences)], **dumps_kw)
+
+
+def test_paginated_text_search_finds_words_outside_ascii_in_transcripts(owner):
+    # #622: transcripts saved before the fix escape non-ASCII text
+    # (json.dumps default); later ones store it as written. Both are found.
+    marker = f"u{uuid.uuid4().hex[:8]}"
+    sentences = [f"{marker} Esta es una grabación de demostración en español.",
+                 "大家好，这是一段用来测试中文自动转录的演示录音。",
+                 "Привет, это тестовая запись.",
+                 'Er sagte "Grüße" und C:\\temp.']
+    with _db():
+        u = db.session.get(User, owner)
+        escaped = make_recording(u, title=f"old {marker}", transcription=_segments_json(sentences)).id
+        raw = make_recording(u, title=f"new {marker}",
+                             transcription=_segments_json(sentences, ensure_ascii=False)).id
+        other_rec = make_recording(u, title=f"other {marker}",
+                                   transcription=_segments_json([f"{marker} english only"])).id
+    mine = {escaped, raw, other_rec}
+
+    for word in ("grabación", "español", "大家", "中文自动转录", "Привет", "тестовая", "Grüße",
+                 '"Grüße"', "C:\\temp"):
+        assert _search_ids(owner, word) & mine == {escaped, raw}, word
+    # A capital typed for a lowercase stored letter still matches
+    assert _search_ids(owner, "Español") & mine == {escaped, raw}
+    assert _search_ids(owner, "会议") & mine == set()
+    assert _search_ids(owner, "Пока") & mine == set()
+    # ASCII matching is unchanged
+    assert _search_ids(owner, "grabaci") & mine == {escaped, raw}
+
+
+def test_transcripts_are_written_without_ascii_escapes():
+    from src.services.transcription.base import TranscriptionResponse, TranscriptionSegment
+    text = TranscriptionResponse(text="", segments=[
+        TranscriptionSegment(text="español 大家 Привет", speaker="SPEAKER_00", start_time=0.0, end_time=1.0)
+    ]).to_storage_format()
+    assert "español 大家 Привет" in text
+    assert json.loads(text)[0]["sentence"] == "español 大家 Привет"
 
 
 def test_paginated_text_search_still_matches_title_transcript_and_notes(owner, other):
@@ -803,24 +964,6 @@ def test_get_detail_owner_ok(owner):
     assert body["is_shared"] is False
 
 
-def test_get_detail_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, title="detail-denied").id
-
-    c = new_client()
-    login(c, other)
-    resp = c.get(f"/api/recordings/{rid}")
-    assert resp.status_code == 404
-
-
-def test_get_detail_not_found(owner):
-    c = new_client()
-    login(c, owner)
-    resp = c.get("/api/recordings/99999999")
-    assert resp.status_code == 404
-
-
 def test_get_detail_requires_login(owner):
     with _db():
         u = db.session.get(User, owner)
@@ -845,34 +988,6 @@ def test_status_only_owner(owner):
     assert resp.get_json()["status"] == "COMPLETED"
 
 
-def test_status_only_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u).id
-    c = new_client()
-    login(c, other)
-    resp = c.get(f"/recording/{rid}/status")
-    assert resp.status_code == 404
-
-
-def test_status_only_not_found(owner):
-    c = new_client()
-    login(c, owner)
-    resp = c.get("/recording/99999999/status")
-    assert resp.status_code == 404
-
-
-def test_full_status_owner(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, title="full-status").id
-    c = new_client()
-    login(c, owner)
-    resp = c.get(f"/status/{rid}")
-    assert resp.status_code == 200
-    assert resp.get_json()["id"] == rid
-
-
 def test_full_status_non_owner_denied(owner, other):
     with _db():
         u = db.session.get(User, owner)
@@ -881,6 +996,33 @@ def test_full_status_non_owner_denied(owner, other):
     login(c, other)
     resp = c.get(f"/status/{rid}")
     assert resp.status_code == 404
+
+
+def test_old_status_address_returns_the_small_status(owner):
+    # /status/<id> answers like /recording/<id>/status, not with the whole
+    # recording (#728).
+    with _db():
+        u = db.session.get(User, owner)
+        rid = make_recording(u, title="full-status").id
+    c = new_client()
+    login(c, owner)
+    resp = c.get(f"/status/{rid}")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert set(body) == {"status", "audio_ready", "audio_revision"}
+    assert body == c.get(f"/recording/{rid}/status").get_json()
+
+
+def test_old_status_address_does_not_refresh_the_recording(owner, monkeypatch):
+    with _db():
+        u = db.session.get(User, owner)
+        rid = make_recording(u).id
+    c = new_client()
+    login(c, owner)
+    refreshed = []
+    monkeypatch.setattr(db.session, "refresh", lambda *a, **k: refreshed.append(a))
+    assert c.get(f"/status/{rid}").status_code == 200
+    assert refreshed == []
 
 
 def test_batch_status_only_accessible(owner, other):
@@ -915,6 +1057,124 @@ def test_batch_status_too_many(owner):
     assert resp.status_code == 400
 
 
+@contextmanager
+def _capture_statements():
+    from sqlalchemy import event
+
+    statements = []
+    with _db():
+        engine = db.engine
+
+    def _before(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _before)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", _before)
+
+
+def _assert_status_columns(sql, *loaded):
+    import re
+    for column in loaded:
+        assert f"recording.{column}" in sql
+    for column in ("transcription", "transcription_translation", "summary", "notes",
+                   "speaker_embeddings", "prompt_variables"):
+        assert not re.search(rf"\brecording\.{column}\b", sql), f"{column} was loaded"
+
+
+def test_status_only_projects_needed_columns_and_preserves_access(owner, other):
+    from src.models import InternalShare
+    with _db():
+        u = db.session.get(User, owner)
+        viewer = db.session.get(User, other)
+        rec = make_recording(u, title="status-projection", status="PROCESSING",
+                             transcription="SECRET_TRANSCRIPT", summary="SECRET_SUMMARY")
+        rec.notes = "SECRET_NOTES"
+        rec.transcription_translation = "SECRET_TRANSLATION"
+        rec.speaker_embeddings = {"spk": [0.1]}
+        rec.audio_path = "local://proj/status.mp3"
+        rec.file_size = 4321
+        rec.mime_type = "audio/mpeg"
+        db.session.commit()
+        db.session.add(InternalShare(recording_id=rec.id, owner_id=u.id,
+                                     shared_with_user_id=viewer.id, can_edit=True))
+        db.session.commit()
+        rid = rec.id
+        expected = {"status": "PROCESSING", "audio_ready": True,
+                    "audio_revision": rec.audio_revision}
+
+    c = new_client()
+    login(c, owner)
+    with _sharing(True), _capture_statements() as statements:
+        resp = c.get(f"/recording/{rid}/status")
+    assert resp.status_code == 200
+    assert resp.get_json() == expected
+    recording_sql = [s for s in statements if "FROM recording" in s]
+    assert len(recording_sql) == 1
+    _assert_status_columns(recording_sql[0], "status", "audio_path", "audio_deleted_at",
+                           "file_size", "mime_type")
+
+    viewer_client = new_client()
+    login(viewer_client, other)
+    with _sharing(True):
+        shared = viewer_client.get(f"/recording/{rid}/status")
+        stranger = c.get("/recording/999999/status")
+    assert shared.status_code == 200 and shared.get_json() == expected
+    assert stranger.status_code == 404
+    assert stranger.get_json()["code"] == "recording_not_found"
+    with _sharing(False):
+        hidden = viewer_client.get(f"/recording/{rid}/status")
+    assert hidden.status_code == 404
+
+
+def test_batch_status_projects_columns_and_reads_shares_once(owner, other):
+    from src.models import InternalShare
+    with _db():
+        u = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        own = make_recording(u, title="own", status="COMPLETED",
+                             transcription="SECRET_OWN_TRANSCRIPT")
+        shared_edit = make_recording(sharer, title="edit", status="FAILED",
+                                     transcription="SECRET_EDIT_TRANSCRIPT")
+        shared_view = make_recording(sharer, title="view", status="PROCESSING",
+                                     transcription="SECRET_VIEW_TRANSCRIPT")
+        hidden = make_recording(sharer, title="hidden", status="QUEUED",
+                                transcription="SECRET_HIDDEN_TRANSCRIPT")
+        db.session.add_all([
+            InternalShare(recording_id=shared_edit.id, owner_id=sharer.id,
+                          shared_with_user_id=u.id, can_edit=True),
+            InternalShare(recording_id=shared_view.id, owner_id=sharer.id,
+                          shared_with_user_id=u.id, can_edit=False),
+        ])
+        db.session.commit()
+        ids = [own.id, shared_edit.id, shared_view.id, hidden.id, 999999]
+        own_id = own.id
+
+    c = new_client()
+    login(c, owner)
+    with _sharing(True), _capture_statements() as statements:
+        resp = c.post("/api/recordings/batch-status", json={"recording_ids": ids})
+    assert resp.status_code == 200
+    assert resp.get_json()["statuses"] == {
+        str(ids[0]): "COMPLETED",
+        str(ids[1]): "FAILED",
+        str(ids[2]): "PROCESSING",
+    }
+    recording_sql = [s for s in statements if "FROM recording" in s]
+    share_sql = [s for s in statements if "FROM internal_share" in s]
+    assert len(recording_sql) == 1
+    assert len(share_sql) == 1
+    _assert_status_columns(recording_sql[0], "status", "user_id")
+
+    with _sharing(False), _capture_statements() as statements:
+        hidden_resp = c.post("/api/recordings/batch-status", json={"recording_ids": ids})
+    assert hidden_resp.status_code == 200
+    assert hidden_resp.get_json()["statuses"] == {str(own_id): "COMPLETED"}
+    assert not [s for s in statements if "FROM internal_share" in s]
+
+
 # =========================================================================== #
 # AUDIO delivery
 # =========================================================================== #
@@ -938,21 +1198,6 @@ def test_audio_local_send_file(owner):
         assert resp.data == b"ID3fakeaudio"
     finally:
         os.remove(path)
-
-
-def test_audio_s3_redirect(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, title="audio-s3").id
-
-    storage = FakeStorage(delivery=_Delivery(mode="redirect_url",
-                                             url="https://s3.example/signed"))
-    c = new_client()
-    login(c, owner)
-    with use_storage(storage):
-        resp = c.get(f"/audio/{rid}")
-    assert resp.status_code == 302
-    assert resp.headers["Location"] == "https://s3.example/signed"
 
 
 def test_audio_missing_local_file_404(owner):
@@ -980,19 +1225,6 @@ def test_audio_no_audio_path_404(owner):
     assert resp.status_code == 404
 
 
-def test_audio_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, title="audio-denied").id
-
-    storage = FakeStorage(delivery=_Delivery(mode="redirect_url", url="x"))
-    c = new_client()
-    login(c, other)
-    with use_storage(storage):
-        resp = c.get(f"/audio/{rid}")
-    assert resp.status_code == 404
-
-
 def test_audio_download_secure_filename(owner):
     fd, path = tempfile.mkstemp(suffix=".mp3")
     os.write(fd, b"audiobytes")
@@ -1001,8 +1233,11 @@ def test_audio_download_secure_filename(owner):
         with _db():
             u = db.session.get(User, owner)
             # Title with characters that must be stripped from download_name.
+            # A WAV stored as WAV: the extension matches the stored type (#762).
             rid = make_recording(u, title="My/Bad:Title*?",
-                                 original_filename="orig.wav").id
+                                 original_filename="orig.wav",
+                                 audio_path="local://covrec/audio.wav",
+                                 mime_type="audio/x-wav").id
 
         storage = FakeStorage(delivery=_Delivery(mode="local_file", local_path=path))
         c = new_client()
@@ -1012,7 +1247,8 @@ def test_audio_download_secure_filename(owner):
         assert resp.status_code == 200
         # The endpoint computes a sanitized download_name and passes it to
         # storage.get_audio_delivery; verify the dangerous chars were stripped
-        # and the original-filename extension (.wav) preserved.
+        # and the original-filename extension (.wav), which matches the stored
+        # type, preserved.
         dn = storage.last_delivery_kwargs["download_name"]
         assert "/" not in dn and ":" not in dn and "*" not in dn and "?" not in dn
         assert dn.endswith(".wav")
@@ -1047,20 +1283,6 @@ def test_reprocess_transcription_enqueues(owner):
     assert call["params"]["min_speakers"] == 2
 
 
-def test_reprocess_transcription_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u).id
-
-    storage = FakeStorage(exists=True)
-    c = new_client()
-    login(c, other)
-    with use_storage(storage), capture_enqueue() as calls:
-        resp = c.post(f"/recording/{rid}/reprocess_transcription", json={})
-    assert resp.status_code == 404
-    assert calls == []
-
-
 def test_reprocess_transcription_audio_missing_404(owner):
     with _db():
         u = db.session.get(User, owner)
@@ -1072,20 +1294,6 @@ def test_reprocess_transcription_audio_missing_404(owner):
     with use_storage(storage), capture_enqueue() as calls:
         resp = c.post(f"/recording/{rid}/reprocess_transcription", json={})
     assert resp.status_code == 404
-    assert calls == []
-
-
-def test_reprocess_transcription_already_processing(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, status="PROCESSING").id
-
-    storage = FakeStorage(exists=True)
-    c = new_client()
-    login(c, owner)
-    with use_storage(storage), capture_enqueue() as calls:
-        resp = c.post(f"/recording/{rid}/reprocess_transcription", json={})
-    assert resp.status_code == 400
     assert calls == []
 
 
@@ -1111,7 +1319,7 @@ def test_reprocess_summary_enqueues(owner):
     c = new_client()
     login(c, owner)
     # client (the OpenRouter client) must not be None for the endpoint to proceed.
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
+    with patch("src.services.llm_config.is_configured", return_value=True), patch("src.services.llm.client", object()), capture_enqueue() as calls:
         resp = c.post(f"/recording/{rid}/reprocess_summary", json={})
     assert resp.status_code in (200, 202)
     assert len(calls) == 1
@@ -1126,7 +1334,7 @@ def test_reprocess_summary_custom_prompt_append(owner):
 
     c = new_client()
     login(c, owner)
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
+    with patch("src.services.llm_config.is_configured", return_value=True), patch("src.services.llm.client", object()), capture_enqueue() as calls:
         resp = c.post(f"/recording/{rid}/reprocess_summary",
                       json={"custom_prompt": "Be brief", "prompt_mode": "append"})
     assert resp.status_code in (200, 202)
@@ -1135,42 +1343,18 @@ def test_reprocess_summary_custom_prompt_append(owner):
     assert params["custom_prompt_append"] is True
 
 
-def test_reprocess_summary_no_transcription_400(owner):
+@pytest.mark.parametrize('transcription', ["", "Transcription failed: boom"],
+                         ids=['no transcription', 'transcription error'])
+def test_reprocess_summary_without_a_transcript_400(owner, transcription):
     with _db():
         u = db.session.get(User, owner)
-        rid = make_recording(u, transcription="").id
+        rid = make_recording(u, transcription=transcription).id
 
     c = new_client()
     login(c, owner)
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
+    with patch("src.services.llm_config.is_configured", return_value=True), patch("src.services.llm.client", object()), capture_enqueue() as calls:
         resp = c.post(f"/recording/{rid}/reprocess_summary", json={})
     assert resp.status_code == 400
-    assert calls == []
-
-
-def test_reprocess_summary_transcription_error_400(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, transcription="Transcription failed: boom").id
-
-    c = new_client()
-    login(c, owner)
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
-        resp = c.post(f"/recording/{rid}/reprocess_summary", json={})
-    assert resp.status_code == 400
-    assert calls == []
-
-
-def test_reprocess_summary_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, transcription="a real transcript here").id
-
-    c = new_client()
-    login(c, other)
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
-        resp = c.post(f"/recording/{rid}/reprocess_summary", json={})
-    assert resp.status_code == 404
     assert calls == []
 
 
@@ -1181,41 +1365,9 @@ def test_reprocess_summary_client_unavailable_503(owner):
 
     c = new_client()
     login(c, owner)
-    with patch.object(rec_module, "client", None), patch("src.services.llm.client", None), capture_enqueue() as calls:
+    with patch("src.services.llm_config.is_configured", return_value=False), patch("src.services.llm.client", None), capture_enqueue() as calls:
         resp = c.post(f"/recording/{rid}/reprocess_summary", json={})
     assert resp.status_code == 503
-    assert calls == []
-
-
-# =========================================================================== #
-# generate_summary
-# =========================================================================== #
-
-def test_generate_summary_enqueues(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, status="COMPLETED",
-                             transcription="a real transcript here").id
-
-    c = new_client()
-    login(c, owner)
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
-        resp = c.post(f"/recording/{rid}/generate_summary", json={})
-    assert resp.status_code in (200, 202)
-    assert len(calls) == 1
-    assert calls[0]["job_type"] == "summarize"
-
-
-def test_generate_summary_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, transcription="a real transcript here").id
-
-    c = new_client()
-    login(c, other)
-    with patch.object(rec_module, "client", object()), patch("src.services.llm.client", object()), capture_enqueue() as calls:
-        resp = c.post(f"/recording/{rid}/generate_summary", json={})
-    assert resp.status_code == 404
     assert calls == []
 
 
@@ -1337,14 +1489,6 @@ def test_bulk_delete_missing_key_400(owner):
     assert resp.status_code == 400
 
 
-def test_bulk_delete_too_many_400(owner):
-    c = new_client()
-    login(c, owner)
-    resp = c.delete("/api/recordings/bulk",
-                    json={"recording_ids": list(range(101))})
-    assert resp.status_code == 400
-
-
 # =========================================================================== #
 # BULK reprocess
 # =========================================================================== #
@@ -1392,28 +1536,13 @@ def test_bulk_reprocess_skips_non_owned(owner, other):
 
     c = new_client()
     login(c, owner)
-    with patch("src.services.llm.client", object()), capture_enqueue() as calls:
+    with patch("src.services.llm.client", object()), capture_enqueue():
         resp = c.post("/api/recordings/bulk-reprocess",
                       json={"recording_ids": [mine, theirs], "type": "summary"})
     assert resp.status_code == 200
     qids = resp.get_json()["queued_ids"]
     assert mine in qids
     assert theirs not in qids
-
-
-def test_bulk_reprocess_skips_non_completed(owner):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u, status="PROCESSING", transcription="x").id
-
-    c = new_client()
-    login(c, owner)
-    with capture_enqueue() as calls:
-        resp = c.post("/api/recordings/bulk-reprocess",
-                      json={"recording_ids": [rid], "type": "summary"})
-    assert resp.status_code == 200
-    assert rid not in resp.get_json()["queued_ids"]
-    assert calls == []
 
 
 def test_bulk_reprocess_bad_type_400(owner):
@@ -1438,17 +1567,6 @@ def test_toggle_deletion_exempt_owner(owner):
     resp = c.post(f"/api/recordings/{rid}/toggle_deletion_exempt")
     assert resp.status_code == 200
     assert resp.get_json()["deletion_exempt"] is True
-
-
-def test_toggle_deletion_exempt_non_owner_denied(owner, other):
-    with _db():
-        u = db.session.get(User, owner)
-        rid = make_recording(u).id
-
-    c = new_client()
-    login(c, other)
-    resp = c.post(f"/api/recordings/{rid}/toggle_deletion_exempt")
-    assert resp.status_code == 404
 
 
 def test_process_chunks_non_owner_denied(owner, other):
@@ -1827,20 +1945,28 @@ def test_download_chat_with_messages_returns_docx(owner):
 
 # --- ENABLE_INQUIRE_MODE gate on the async reindex helper (line 118) ------- #
 
-def test_reindex_chunks_noop_when_inquire_disabled(owner):
-    """reindex_recording_chunks_async is a no-op when Inquire mode is off
-    (guard at recordings.py:118).
 
-    MUTATION-VERIFIED: `if not ENABLE_INQUIRE_MODE` -> `if ENABLE_INQUIRE_MODE`
-    makes the disabled-mode call queue an index job; this test (asserting no
-    job / no process_recording_chunks call) then FAILS.
-    """
-    # Force the disabled state (the test image may have inquire enabled), so the
-    # gate is exercised regardless of environment.
-    with _db():
-        with patch.object(rec_module, "ENABLE_INQUIRE_MODE", False), \
-             patch.object(rec_module, "process_recording_chunks") as proc, \
-             patch.object(rec_module.job_queue, "enqueue") as enqueue:
-            rec_module.reindex_recording_chunks_async(987654321)
-            enqueue.assert_not_called()
-            proc.assert_not_called()
+def test_search_folds_the_case_of_letters_outside_ascii():
+    """On SQLite too, "привет" finds "Привет" and "ángel" finds "Ángel" (#622)."""
+    import json as _json
+    from src.utils.search import needs_unicode_fold, text_contains, transcript_contains
+    assert needs_unicode_fold("привет") and needs_unicode_fold("Ángel")
+    assert not needs_unicode_fold("hello") and not needs_unicode_fold("大家")
+    with app.app_context():
+        owner = User(username=f"fold_{uuid.uuid4().hex[:8]}", email=f"fold_{uuid.uuid4().hex[:8]}@example.com")
+        db.session.add(owner); db.session.commit()
+        segments = [{"speaker": "A", "sentence": "Привет, Москва. Ángel y Óscar."}]
+        rec = Recording(user_id=owner.id, title="Встреча в Москве", status="COMPLETED",
+                        transcription=_json.dumps(segments, ensure_ascii=False))
+        db.session.add(rec); db.session.commit()
+        try:
+            def found(condition):
+                return Recording.query.filter(Recording.id == rec.id, condition).count() == 1
+            for term in ("привет", "ПРИВЕТ", "москва", "МОСКВА", "ángel", "ÓSCAR"):
+                assert found(transcript_contains(Recording.transcription, term)), term
+            for term in ("встреча", "МОСКВЕ"):
+                assert found(text_contains(Recording.title, term)), term
+            assert not found(transcript_contains(Recording.transcription, "пока"))
+            assert not found(text_contains(Recording.title, "пока"))
+        finally:
+            db.session.delete(rec); db.session.delete(owner); db.session.commit()

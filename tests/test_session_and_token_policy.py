@@ -5,8 +5,9 @@
   a browser session with no request for that long must sign in again. API
   tokens are not affected, the requests a page sends by itself do not count
   as activity, and the remember-me cookie is not accepted while it is set.
-* api_query_tokens_enabled (API_QUERY_TOKENS_ENABLED, default true): off
-  refuses a token in ?token= on every method.
+* api_query_tokens_enabled (API_QUERY_TOKENS_ENABLED, default false, #688):
+  off refuses a token in ?token= on every method; on accepts it on GET and
+  HEAD.
 * A warning when Speakr is reached over HTTPS, or APP_BASE_URL is https,
   while SESSION_COOKIE_SECURE is false.
 * A warning per service whose address is plain http to another machine.
@@ -14,15 +15,18 @@
 SHARED-DB: the user, the token and the settings are restored.
 """
 
+import json
 import logging
 import os
 import secrets
+import subprocess
 import sys
 import time
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from src.app import app, db
 from src.models import APIToken, SystemSetting, User
@@ -97,7 +101,7 @@ def _timeout(minutes):
 
 def test_defaults():
     assert ENV_BACKED_SETTINGS['session_idle_timeout_minutes'][:3] == ('SESSION_IDLE_TIMEOUT_MINUTES', 0, 'integer')
-    assert ENV_BACKED_SETTINGS['api_query_tokens_enabled'][:3] == ('API_QUERY_TOKENS_ENABLED', True, 'boolean')
+    assert ENV_BACKED_SETTINGS['api_query_tokens_enabled'][:3] == ('API_QUERY_TOKENS_ENABLED', False, 'boolean')
 
 
 def test_with_the_timeout_off_nothing_is_checked_or_written(world):
@@ -200,10 +204,36 @@ def _query_tokens(value):
         SystemSetting.set_setting('api_query_tokens_enabled', value, setting_type='boolean')
 
 
-def test_query_token_is_accepted_on_get_by_default(world):
+def test_query_token_disabled_by_default(world):
+    """#688, #691: with no value saved and nothing in .env, a token in
+    ?token= authenticates nothing, on any method."""
     with app.test_client() as c:
         resp = c.get(f"/api/v1/recordings?token={world['plain']}")
-    assert resp.status_code == 200 and resp.headers.get('Deprecation') == 'true'
+        assert resp.status_code == 401 and resp.get_json()['code'] == 'query_token_disabled'
+        assert c.head(f"/api/v1/recordings?token={world['plain']}").status_code == 401
+        resp = c.post(f"/api/v1/tags?token={world['plain']}", json={'name': 'via-query'})
+        assert resp.status_code == 401 and resp.get_json()['code'] == 'query_token_disabled'
+
+
+@pytest.mark.parametrize("how", ["setting", "env"])
+def test_query_token_still_works_when_opted_in(world, monkeypatch, how):
+    if how == "env":
+        monkeypatch.setenv('API_QUERY_TOKENS_ENABLED', 'true')
+    else:
+        _query_tokens('true')
+    with app.test_client() as c:
+        for method in ('get', 'head'):
+            resp = getattr(c, method)(f"/api/v1/recordings?token={world['plain']}")
+            assert resp.status_code == 200, method
+            assert resp.headers.get('Deprecation') == 'true', method
+
+
+@pytest.mark.parametrize("header", ["Authorization", "X-API-Token", "API-Token"])
+def test_header_token_still_authenticates_by_default(world, header):
+    value = f"Bearer {world['plain']}" if header == "Authorization" else world['plain']
+    with app.test_client() as c:
+        resp = c.get('/api/v1/recordings', headers={header: value})
+    assert resp.status_code == 200 and 'Deprecation' not in resp.headers
 
 
 @pytest.mark.parametrize("how", ["setting", "env"])
@@ -264,6 +294,64 @@ def test_no_https_warning_with_a_secure_cookie(world, caplog, monkeypatch):
     with app.test_client() as c:
         c.get('/login', base_url='https://localhost')
     assert not [r for r in caplog.records if 'SESSION_COOKIE_SECURE' in r.getMessage()]
+
+
+# --- the Secure default, read at import ----------------------------------------
+
+_SECURE_COOKIE_SCRIPT = """
+import json
+from src.app import app
+from src.services.email import get_app_base_url
+from src.services.session_policy import secure_cookie_startup_warning
+warning = secure_cookie_startup_warning(app.config, get_app_base_url())
+print('SECURE_COOKIE_RESULT=' + json.dumps({
+    'session': bool(app.config['SESSION_COOKIE_SECURE']),
+    'remember': bool(app.config['REMEMBER_COOKIE_SECURE']),
+    'warning': warning is not None,
+}))
+"""
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('base_url, explicit, secure', [
+    ('https://speakr.example.com', None, True),
+    ('http://speakr.lan', None, False),
+    (None, None, False),
+    ('https://speakr.example.com', 'false', False),
+    ('https://speakr.example.com', '', False),
+], ids=['https-base-unset', 'http-base-unset', 'no-base-unset',
+        'https-base-explicit-false', 'https-base-explicit-empty'])
+def test_the_secure_cookie_default_at_import(tmp_path, base_url, explicit, secure):
+    """Unset SESSION_COOKIE_SECURE defaults to Secure only for an https APP_BASE_URL.
+
+    The config is set once when src.app is imported, so each case imports it
+    in a subprocess with a controlled environment and reads both cookies.
+    """
+    child = dict(os.environ)
+    child.pop('SESSION_COOKIE_SECURE', None)
+    child.pop('APP_BASE_URL', None)
+    if base_url is not None:
+        child['APP_BASE_URL'] = base_url
+    if explicit is not None:
+        child['SESSION_COOKIE_SECURE'] = explicit
+    child.update({
+        'SQLALCHEMY_DATABASE_URI': f"sqlite:///{tmp_path / 'cookies.db'}",
+        'UPLOAD_FOLDER': str(tmp_path / 'uploads'),
+        'CONFIG_DIR': str(tmp_path / 'config'),
+        'SPEAKR_SKIP_BACKGROUND_TASKS': 'true',
+    })
+    result = subprocess.run([sys.executable, '-c', _SECURE_COOKIE_SCRIPT], cwd=ROOT, env=child,
+                            capture_output=True, text=True, timeout=120, check=False)
+    assert result.returncode == 0, result.stderr[-2000:]
+    lines = [line for line in result.stdout.splitlines() if line.startswith('SECURE_COOKIE_RESULT=')]
+    assert len(lines) == 1, result.stdout[-2000:]
+    values = json.loads(lines[0].split('=', 1)[1])
+    assert values['session'] is secure
+    assert values['remember'] is secure
+    # The startup warning fires exactly for an https base without Secure:
+    # an explicit false keeps it, the new default on silences it.
+    expect_warning = bool(base_url and base_url.startswith('https://') and not secure)
+    assert values['warning'] is expect_warning
 
 
 # --- plain http to another machine ---------------------------------------------

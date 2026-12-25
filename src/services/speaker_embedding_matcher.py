@@ -16,10 +16,6 @@ import json
 import logging
 import numpy as np
 from datetime import datetime
-try:
-    from sklearn.metrics.pairwise import cosine_similarity
-except ImportError:
-    cosine_similarity = None
 from src.database import db
 from src.models import Speaker
 
@@ -52,26 +48,6 @@ def deserialize_embedding(binary_data):
     return np.frombuffer(binary_data, dtype=np.float32)
 
 
-def calculate_similarity(embedding1, embedding2):
-    """
-    Compute cosine similarity between two 256-dimensional voice embeddings.
-
-    Args:
-        embedding1: numpy array, list, or binary data
-        embedding2: numpy array, list, or binary data
-
-    Returns:
-        float: Similarity score (0-1, where 1 is identical)
-    """
-    # Convert to numpy arrays if needed
-    e1 = np.array(embedding1, dtype=np.float32).reshape(1, -1)
-    e2 = np.array(embedding2, dtype=np.float32).reshape(1, -1)
-
-    # Cosine similarity returns values from -1 to 1
-    # For voice embeddings, we typically see 0.6-0.99 range
-    return float(cosine_similarity(e1, e2)[0][0])
-
-
 def find_matching_speakers(target_embedding, user_id, threshold=0.70, space_id=None):
     """
     Find speakers matching a target voice embedding for a specific user.
@@ -86,164 +62,6 @@ def find_matching_speakers(target_embedding, user_id, threshold=0.70, space_id=N
     """
     from src.services.voice_profiles import find_matches
     return find_matches(target_embedding, user_id, space_id=space_id, threshold=threshold)
-
-
-def update_speaker_embedding(speaker, new_embedding, recording_id):
-    """
-    Update a speaker's average embedding and history with a new sample.
-
-    Uses weighted moving average to update the profile:
-    - New embeddings get 30% weight
-    - Existing average gets 70% weight
-
-    Args:
-        speaker: Speaker model instance
-        new_embedding: New voice embedding (256-dim array/list)
-        recording_id: ID of the recording this embedding came from
-
-    Returns:
-        float: Similarity between new embedding and previous average (None if first)
-    """
-    new_emb_array = np.array(new_embedding, dtype=np.float32)
-    similarity_to_avg = None
-
-    if speaker.average_embedding is None:
-        # First embedding for this speaker
-        speaker.average_embedding = serialize_embedding(new_emb_array)
-        speaker.embedding_count = 1
-        speaker.embeddings_history = [{
-            'recording_id': recording_id,
-            'timestamp': datetime.utcnow().isoformat(),
-            'similarity': 100.0  # Perfect match to itself
-        }]
-    else:
-        # Update existing average
-        current_avg = deserialize_embedding(speaker.average_embedding)
-        similarity_to_avg = calculate_similarity(new_emb_array, current_avg)
-
-        # Weighted average: 30% new, 70% existing
-        # This prevents sudden shifts while still adapting to voice changes
-        weight = 0.3
-        updated_avg = (1 - weight) * current_avg + weight * new_emb_array
-
-        speaker.average_embedding = serialize_embedding(updated_avg)
-        speaker.embedding_count += 1
-
-        # Add to history (keep last 10 entries)
-        history = speaker.embeddings_history or []
-        history.append({
-            'recording_id': recording_id,
-            'timestamp': datetime.utcnow().isoformat(),
-            'similarity': round(similarity_to_avg * 100, 1)
-        })
-        speaker.embeddings_history = history[-10:]  # Keep most recent 10
-
-    # Recalculate confidence score
-    speaker.confidence_score = calculate_confidence(speaker)
-
-    # Commit changes
-    db.session.commit()
-
-    return similarity_to_avg
-
-
-def calculate_confidence(speaker):
-    """
-    Calculate confidence score based on embedding consistency.
-
-    Confidence is based on:
-    - Number of samples (more is better)
-    - Consistency of embeddings (high similarity scores = high confidence)
-
-    Args:
-        speaker: Speaker model instance with embeddings_history
-
-    Returns:
-        float: Confidence score (0-1)
-    """
-    if speaker.embedding_count is None or speaker.embedding_count < 1:
-        return 0.0
-
-    if speaker.embedding_count == 1:
-        return 0.5  # Medium confidence with single sample
-
-    # Get recent similarity scores from history
-    history = speaker.embeddings_history or []
-    if len(history) < 2:
-        return 0.5
-
-    # Use last 5 samples
-    recent_history = history[-5:]
-    similarities = [h.get('similarity', 0) / 100.0 for h in recent_history]
-
-    # Average similarity to the profile
-    avg_similarity = sum(similarities) / len(similarities)
-
-    # Penalize if we have very few samples
-    sample_factor = min(1.0, speaker.embedding_count / 5.0)
-
-    # Confidence = average similarity × sample factor
-    confidence = avg_similarity * sample_factor
-
-    return min(1.0, max(0.0, confidence))
-
-
-def get_speaker_voice_profile_summary(speaker):
-    """
-    Get a human-readable summary of a speaker's voice profile.
-
-    Args:
-        speaker: Speaker model instance
-
-    Returns:
-        dict: Profile summary with statistics and status
-    """
-    if not speaker.average_embedding:
-        return {
-            'has_profile': False,
-            'message': 'No voice profile yet'
-        }
-
-    return {
-        'has_profile': True,
-        'embedding_count': speaker.embedding_count or 0,
-        'confidence_score': speaker.confidence_score or 0.0,
-        'confidence_level': _get_confidence_level(speaker.confidence_score),
-        'last_updated': speaker.embeddings_history[-1]['timestamp'] if speaker.embeddings_history else None,
-        'recordings': len(speaker.embeddings_history or [])
-    }
-
-
-def _get_confidence_level(score):
-    """
-    Convert numeric confidence score to human-readable level.
-
-    Args:
-        score: float (0-1)
-
-    Returns:
-        str: 'low', 'medium', or 'high'
-    """
-    if score is None or score < 0.6:
-        return 'low'
-    elif score < 0.8:
-        return 'medium'
-    else:
-        return 'high'
-
-
-# Threshold mapping for auto-labelling
-AUTO_LABEL_THRESHOLDS = {
-    'low': 0.3,      # Aggressive, may have more false positives
-    'medium': 0.6,   # Default, balanced approach
-    'high': 0.8      # Only auto-label well-established speakers
-}
-
-# Base similarity threshold for finding matches (70%)
-BASE_SIMILARITY_THRESHOLD = 0.70
-
-# Ambiguity threshold: if top 2 matches are within 5% similarity, skip
-AMBIGUITY_MARGIN = 0.05
 
 
 def apply_auto_speaker_labels(recording, user):
@@ -283,8 +101,9 @@ def apply_speaker_names_to_transcription(recording, speaker_map):
     logger = logging.getLogger(__name__)
 
     # Only real names are applied: a diarization label is not a name.
-    from src.utils.speaker_labels import is_real_speaker_name
-    speaker_map = {label: name for label, name in (speaker_map or {}).items() if is_real_speaker_name(name)}
+    from src.utils.speaker_labels import clip_speaker_name, is_real_speaker_name
+    speaker_map = {label: clip_speaker_name(name) for label, name in (speaker_map or {}).items()
+                   if is_real_speaker_name(name)}
 
     if not speaker_map or not recording.transcription:
         logger.warning(f"Auto-label: No speaker_map or transcription (map={bool(speaker_map)}, trans={bool(recording.transcription)})")
@@ -321,7 +140,7 @@ def apply_speaker_names_to_transcription(recording, speaker_map):
     recording.participants = participants_from_segments(segments)
 
     # Save updated transcription
-    recording.transcription = json.dumps(segments)
+    recording.transcription = json.dumps(segments, ensure_ascii=False)
     db.session.commit()
 
     return True
@@ -342,10 +161,15 @@ def update_speaker_profiles_from_recording(recording, speaker_map, user):
         return 0
     from src.services.voice_profiles import apply_names_to_profiles
     stats = apply_names_to_profiles(recording, dict(speaker_map), None, user, source='auto')
-    for name in set(speaker_map.values()):
-        speaker = Speaker.query.filter_by(user_id=user.id, name=name).first()
-        if speaker:
+    names = list(set(speaker_map.values()))
+    if names:
+        now = datetime.utcnow()
+        speakers = Speaker.query.filter(
+            Speaker.user_id == user.id,
+            Speaker.name.in_(names),
+        ).all()
+        for speaker in speakers:
             speaker.use_count = (speaker.use_count or 0) + 1
-            speaker.last_used = datetime.utcnow()
+            speaker.last_used = now
     db.session.commit()
     return stats['stored']

@@ -9,7 +9,7 @@ browser that is not signed in. It checks that the page stays small at the
 top, in the middle and at the end, that the find bar (Ctrl+F and its button)
 goes to a match far away, that a click on a line plays the audio from there,
 that the playing line is followed until the reader scrolls and again after
-"Follow", the bubble view, copying, printing the whole transcript, a phone
+"Follow", the single view, copying, printing the whole transcript, a phone
 width in light and dark, and that the page receives nothing beyond what it
 shows. A short transcript is rendered whole. Text in shared notes that looks
 like a template expression stays text.
@@ -41,14 +41,14 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
 
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
-from browser_checks import PageProblems, check_common, en, login  # noqa: E402
+from browser_checks import PageProblems, check_common, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import AUDIO_SECONDS, TITLES, meeting_segments  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 LONG_TITLE, MEETING_TITLE = TITLES
@@ -71,7 +71,7 @@ BOX = ".transcription-box"
 MEDIA = "document.querySelector('audio, video')"
 # What the page may receive (src/api/shares.py, view_shared_recording)
 DATA_KEYS = {"public_id", "title", "transcript", "summary", "summary_raw", "notes", "notes_raw",
-             "meeting_date", "mime_type", "audio_deleted_at", "audio_duration"}
+             "meeting_date", "mime_type", "audio_revision", "audio_deleted_at", "audio_duration"}
 NOTES = "Shared notes. A probe: ${ 7 * 7 } and ${ recording.public_id }."
 
 WORDS = "this is a sentence of a long meeting with a few more words in it so that some rows wrap".split()
@@ -141,7 +141,7 @@ class Owner:
         response = self.post(f"/api/recording/{recording_id}/share",
                              {"share_summary": True, "share_notes": notes, "force_new": True}, headers=https)
         if response.status == 403:
-            pytest.skip(f"public links cannot be made on this instance: {response.text()[:200]}")
+            precondition_unmet(f"public links cannot be made on this instance: {response.text()[:200]}")
         assert response.ok, f"could not share: HTTP {response.status} {response.text()[:200]}"
         body = response.json()
         self.shares.append(body["share"]["id"])
@@ -241,7 +241,7 @@ def owner(browser):
     session = Owner(browser)
     if set(session.ids) != set(TITLES):
         session.close()
-        pytest.skip("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+        precondition_unmet("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
     yield session
     session.close()
 
@@ -467,30 +467,28 @@ def test_a_click_plays_from_a_line_and_the_playing_line_is_followed(visitor, lon
     visitor.check("share page seek and follow")
 
 
-def test_the_bubble_view_copy_and_summary(visitor, long_link, segments):
+def test_one_view_copy_and_summary(visitor, long_link, segments):
     page = visitor.page
     visitor.open(long_link)
-    visitor.scroll_to(0.5)
-    reading = visitor.state()["visible"][0]
 
-    # The other view shows the place that was being read
-    toggle = page.locator(".view-mode-toggle .toggle-button")
-    toggle.nth(1).click()
-    page.locator(f"{LIST} .speaker-bubble").first.wait_for(state="visible", timeout=10000)
-    page.wait_for_timeout(600)
-    bubbles = visitor.state()
-    assert_small(bubbles, "bubble view")
-    assert abs(bubbles["visible"][0] - reading) <= 3, f"the bubble view shows segment {bubbles['visible'][0]}, the simple view showed {reading}"
-    index = bubbles["visible"][2]
-    assert visitor.segment(index).inner_text().strip() == segments[index]["sentence"]
-    assert f"speaker-color-{index % 4 + 1}" in visitor.segment(index).get_attribute("class")
-    assert page.locator(".speaker-legend .speaker-legend-item").count() == 4
-    visitor.shot("share-page-test-bubbles")
-    visitor.scroll_to(1)
-    visitor.scroll_to(1)
-    assert visitor.state()["visible"][-1] == LARGE_COUNT - 1
-    toggle.nth(0).click()
-    page.locator(f"{LIST} .speaker-segment").first.wait_for(state="visible", timeout=10000)
+    # The speaker turns are the only view: no view switch, no bubbles
+    assert page.locator(".view-mode-toggle").count() == 0
+    assert page.locator(".speaker-bubble, .speaker-legend").count() == 0
+
+    # Every button of the controls row has one height, with find closed and open
+    heights = """() => [...document.querySelectorAll('.share-controls button')]
+        .filter(b => b.offsetParent).map(b => Math.round(b.getBoundingClientRect().height))"""
+    closed = page.evaluate(heights)
+    assert closed and len(set(closed)) == 1, closed
+    page.locator("[data-share-find]").click()
+    page.locator(f"{FIND} input").wait_for(state="visible", timeout=5000)
+    opened = page.evaluate(heights)
+    assert len(set(opened)) == 1 and opened[0] == closed[0], opened
+    # It opens in the controls row, not in a row of its own
+    assert page.locator(f".share-controls {FIND}").count() == 1
+    visitor.shot("share-page-test-controls-find")
+    page.keyboard.press("Escape")
+    page.locator(FIND).wait_for(state="detached", timeout=5000)
 
     # Copy puts the whole transcript on the clipboard
     page.locator("[data-share-copy]").click()
@@ -509,7 +507,7 @@ def test_the_bubble_view_copy_and_summary(visitor, long_link, segments):
     page.locator("button", has_text=en("transcription.title")).first.click()
     page.locator(SEGMENT).first.wait_for(state="visible", timeout=5000)
     assert_small(visitor.state(), "back on the transcript tab")
-    visitor.check("share page bubble view, copy and summary")
+    visitor.check("share page view, copy and summary")
 
 
 def test_printing_prints_the_whole_transcript(visitor, long_link, segments):
@@ -624,11 +622,26 @@ def test_the_speaker_turns_are_those_of_the_ui_theme(browser, long_link, segment
         # Nothing of the owner's page: no hint to edit, and a double click opens nothing
         line = session.segment(2)
         assert line.get_attribute("title") is None
+        # The lines are a few milliseconds long, so the line that is playing when the
+        # pause arrives depends on the load of the machine. The position of each seek
+        # is read at the seek itself, and the marked line is compared with the position
+        # at which the player stopped.
+        page.evaluate(f"""() => {{ window.__seeks = [];
+            ({MEDIA}).addEventListener('seeking', (e) => window.__seeks.push(e.target.currentTime)); }}""")
         line.dblclick()
-        page.wait_for_function(f"(time) => Math.abs(({MEDIA}).currentTime - time) < 0.5", arg=segments[2]["start_time"], timeout=10000)
+        page.wait_for_function("() => window.__seeks.length > 0", timeout=10000)
+        page.wait_for_function(f"() => !({MEDIA}).paused", timeout=10000)
         page.evaluate(f"() => ({MEDIA}).pause()")
         assert page.locator(".modal-overlay").count() == 0
-        assert session.playing() == 2
+        seeks = page.evaluate("() => window.__seeks")
+        half_a_line = (segments[3]["start_time"] - segments[2]["start_time"]) / 2
+        assert all(abs(time - segments[2]["start_time"]) < half_a_line for time in seeks), seeks
+        stopped_at = page.evaluate(f"() => ({MEDIA}).currentTime")
+        stopped_on = max(i for i, segment in enumerate(segments) if segment["start_time"] <= stopped_at)
+        assert stopped_on >= 2
+        page.wait_for_function(
+            """(index) => { const el = document.querySelector('[data-tv-list] .active-playing-segment');
+                return !!el && Number(el.dataset.segmentIndex) === index; }""", arg=stopped_on, timeout=10000)
         session.scroll_to(1)
         session.scroll_to(1)
         end = session.state()

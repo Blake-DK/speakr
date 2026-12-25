@@ -1,12 +1,17 @@
 <!-- Desktop Notes Tab. Flex-column shell so editing mode's textarea
      fills the rail with its own scrollbar instead of stretching the
      outer container (which pushed the tab-bar save buttons offscreen
-     for long notes). Per-tab actions live in the right-rail tab-bar. -->
-<div v-if="selectedTab === 'notes'" class="h-full flex flex-col overflow-hidden">
+     for long notes). Per-tab actions live in the right-rail tab-bar.
+     The pane is a column of two regions (.pane-split): the notes, which
+     scroll on their own, and the files of the recording (attachments.html),
+     a fold docked at the bottom or the top edge of the pane, also while the
+     notes are edited. -->
+<div v-if="selectedTab === 'notes'" class="pane-split">
+    {% with files_place = 'above' %}{% include 'components/detail/attachments.html' %}{% endwith %}
 
     <!-- Reading mode — single flex-1 scroll surface. -->
     <div v-if="!editingNotes"
-         class="flex-1 overflow-y-auto px-4 pt-4 pb-20 prose-flush"
+         class="pane-split__main overflow-y-auto px-4 pt-4 pb-20 prose-flush"
          tabindex="0" role="region" :aria-label="t('notes.title')"
          @click="clickToEditNotes">
         <div v-if="notesHtml"
@@ -25,7 +30,7 @@
     <!-- Editing mode — see desktop-summary-tab.html for the rationale
          behind the .markdown-editor-container wrapper; without it
          EasyMDE renders un-themed and auto-grows past the viewport. -->
-    <div v-else class="flex-1 flex flex-col overflow-hidden px-4 py-4">
+    <div v-else class="pane-split__main flex flex-col overflow-hidden px-4 py-4">
         <div class="markdown-editor-container flex-1 min-h-0 flex flex-col">
             <textarea ref="notesMarkdownEditor"
                       v-model="selectedRecording.notes"
@@ -37,4 +42,5 @@
             <span>${ t('summary.editingSaveHint') }</span>
         </div>
     </div>
+    {% with files_place = 'below' %}{% include 'components/detail/attachments.html' %}{% endwith %}
 </div>

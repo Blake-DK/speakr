@@ -39,12 +39,13 @@ import uuid
 import wave
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from flask import g
-from flask.testing import FlaskClient
+
+from tests.support import LoginClient as _Client, login_client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -62,7 +63,8 @@ pytestmark = pytest.mark.slow
 app.config["WTF_CSRF_ENABLED"] = False
 
 EXAMPLE = os.path.join(ROOT, "config", "env.whisperx.example")
-MODEL_SETTINGS = ("transcription_default_model", "transcription_models_visible_json")
+MODEL_SETTINGS = ("transcription_default_model", "transcription_models_visible_json",
+                  "asr_config_json")
 
 # Settings in the example that decide what reaches the ASR service. Anything
 # else the example adds under these prefixes must be handled here too (the
@@ -116,12 +118,6 @@ def test_the_example_names_no_transcription_model():
 
 # --------------------------------------------------------------- set-up
 
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        g.pop("_login_user", None)
-        return super().open(*args, **kwargs)
-
-
 @contextmanager
 def documented_speakr(service, admin_default=None, embeddings=None):
     """Speakr on the example's ASR settings, pointed at a fake service."""
@@ -141,11 +137,21 @@ def documented_speakr(service, admin_default=None, embeddings=None):
             os.environ["TRANSCRIPTION_API_KEY"] = ""
             for key in MODEL_SETTINGS:
                 SystemSetting.set_setting(key, "", setting_type="string")
-            if admin_default:
-                SystemSetting.set_setting("transcription_default_model", admin_default, setting_type="string")
             with patch("src.config.app_config.TRANSCRIPTION_MODELS_AVAILABLE", []), \
                     patch("src.tasks.processing.call_llm_completion", side_effect=_fake_llm):
                 assert get_registry().reinitialize().__class__.__name__ == "ASREndpointConnector"
+                if admin_default:
+                    # The documented "admin default" is now an explicitly
+                    # marked profile over the environment connector.
+                    from src.services import asr_config as ac
+                    environment = ac.environment_profile()
+                    change = ac.create_profile({
+                        "label": f"Documented {admin_default}",
+                        "connector": environment["connector"],
+                        "config": {**environment["config"], "model": admin_default},
+                        "visible": True,
+                    })
+                    ac.set_default(change.model["id"])
                 yield asr
         finally:
             db.session.rollback()
@@ -181,12 +187,7 @@ def _user(admin=False):
     return u
 
 
-def _client(user):
-    c = _Client(app, app.response_class)
-    with c.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    return c
+_client = partial(login_client, app, client_class=_Client)
 
 
 def _wav_bytes(seconds=4, freq=330):
@@ -200,13 +201,24 @@ def _wav_bytes(seconds=4, freq=330):
     return buf.getvalue()
 
 
+def _stub_summary(app_context, recording_id, **kwargs):
+    """The summary step without an LLM: these tests are about the ASR requests."""
+    from src.tasks.processing import finish_processing
+    with app_context:
+        recording = db.session.get(Recording, recording_id)
+        recording.summary = "Summary."
+        db.session.commit()
+        finish_processing(recording_id, extract_events=False)
+
+
 def _drain(recording_ids):
-    """Run the queued transcription-side jobs of these recordings, in order."""
+    """Run the queued jobs of these recordings, in order: the transcription
+    side, then the summary that follows a transcript (D#663)."""
     for _ in range(12):
         jobs = (ProcessingJob.query
                 .filter(ProcessingJob.recording_id.in_(recording_ids),
                         ProcessingJob.status == "queued",
-                        ProcessingJob.job_type.in_(TRANSCRIPTION_JOBS))
+                        ProcessingJob.job_type.in_(TRANSCRIPTION_JOBS + ["summarize"]))
                 .order_by(ProcessingJob.id).all())
         if not jobs:
             return
@@ -214,7 +226,8 @@ def _drain(recording_ids):
             job.status = "processing"
             job.started_at = datetime.utcnow()
             db.session.commit()
-            job_queue._process_job(job)
+            with patch("src.tasks.processing.generate_summary_only_task", _stub_summary):
+                job_queue._process_job(job)
             db.session.expire_all()
 
 

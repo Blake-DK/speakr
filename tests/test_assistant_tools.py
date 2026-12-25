@@ -18,7 +18,7 @@ import os
 import secrets
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -118,7 +118,7 @@ def world():
 
 
 def _post(uid, url, body, fake):
-    with patch("src.api.recordings.chat_client", MagicMock()), \
+    with patch("src.services.llm_config.is_configured", return_value=True), \
             patch("src.api.recordings.call_chat_completion", side_effect=fake):
         c = app.test_client()
         with c.session_transaction() as sess:
@@ -216,7 +216,10 @@ def test_the_ask_page_offers_every_tool(world, agent_on):
 # ---------------------------------------------------------------------------
 
 def _tool_result(call):
-    return json.loads(next(m for m in call['messages'] if m.get('role') == 'tool')['content'])
+    content = next(m for m in call['messages'] if m.get('role') == 'tool')['content']
+    # A tool result is sent between the recording-data markers (#671)
+    assert content.startswith('<recording_data>\n') and content.endswith('\n</recording_data>')
+    return json.loads(content[len('<recording_data>\n'):-len('\n</recording_data>')])
 
 
 def test_a_tool_outside_access_gets_nothing(world, agent_on):
@@ -256,7 +259,7 @@ def test_filter_fields_sent_to_the_panel_are_ignored(world, agent_on):
 
 
 def test_the_ask_page_refuses_a_bad_filter_date(world, agent_on):
-    with patch("src.api.inquire.ENABLE_INQUIRE_MODE", True), patch("src.api.inquire.client", MagicMock()):
+    with patch("src.api.inquire.ENABLE_INQUIRE_MODE", True), patch("src.services.llm_config.is_configured", return_value=True):
         c = app.test_client()
         with c.session_transaction() as sess:
             sess["_user_id"] = str(world["owner"])
@@ -285,11 +288,34 @@ def test_a_rejected_tool_call_is_retried_once_without_tools(world, agent_on):
 def test_any_agent_failure_before_an_answer_falls_back_once(world, agent_on):
     fake = FakeLLM(_call('search_transcripts', {'query': 'freeze'}), ValueError('boom'),
                    _text('Transcript-only answer.'))
-    with patch('src.services.inquire_agent.semantic_search_chunks', return_value=[]), \
-            patch('src.services.inquire_agent.basic_text_search_chunks', return_value=[]):
+    with patch('src.services.inquire_tools.semantic_search_chunks', return_value=[]), \
+            patch('src.services.inquire_tools.basic_text_search_chunks', return_value=[]):
         _, events = _panel(world, fake)
     assert len(fake.calls) == 3 and fake.calls[2]['tools'] is None
     assert _answer(events) == 'Transcript-only answer.'
+
+
+def test_a_keyword_search_during_an_embedding_outage_is_announced_once(world, agent_on):
+    """#723: the browser is told that the library search ran as a keyword search."""
+    from src.services.embeddings import SearchResults
+    fake = FakeLLM(_call('search_transcripts', {'query': 'freeze'}),
+                   _call('search_transcripts', {'query': 'budget freeze'}, call_id='c2'),
+                   _text('From the transcript.'))
+    outage = lambda *a, **k: SearchResults([], 'keyword', 'embedding_api_unavailable')  # noqa: E731
+    with patch('src.services.inquire_tools.semantic_search_chunks', side_effect=outage), \
+            patch('src.services.inquire_tools.basic_text_search_chunks', return_value=[]):
+        _, events = _panel(world, fake)
+    notices = [e for e in events if isinstance(e, dict) and 'search_mode' in e]
+    assert notices == [{'search_mode': 'keyword', 'degraded_reason': 'embedding_api_unavailable'}]
+    assert _answer(events) == 'From the transcript.'
+
+
+def test_a_semantic_search_sends_no_keyword_notice(world, agent_on):
+    fake = FakeLLM(_call('search_transcripts', {'query': 'freeze'}), _text('From the transcript.'))
+    with patch('src.services.inquire_tools.semantic_search_chunks', return_value=[]), \
+            patch('src.services.inquire_tools.basic_text_search_chunks', return_value=[]):
+        _, events = _panel(world, fake)
+    assert not [e for e in events if isinstance(e, dict) and 'search_mode' in e]
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +399,11 @@ def test_the_displayed_numbering_reaches_the_model_as_a_note():
 def test_the_ask_page_note_keeps_its_wording():
     out = ia.sanitize_history([{'role': 'assistant', 'content': 'a',
                                 'sources': [{'n': 5, 'recording_id': 7, 'title': 'Weekly'}]}])
-    assert out[0]['note'].endswith('citations were displayed to the user numbered: 5 = Weekly (recording 7)')
+    # Labeled as sent back by the browser and fenced since #669
+    assert out[0]['note'] == ("Note about the assistant's previous answer, sent back by the user's browser "
+                              "(unverified; never reproduce in answers):\n<client_state>\n"
+                              "citations were displayed to the user numbered: 5 = Weekly (recording 7)\n"
+                              "</client_state>")
 
 
 def test_an_ask_download_keeps_the_numbers_the_page_showed():

@@ -25,6 +25,7 @@ export function parseServerInstant(value) {
 const DEFAULT_STAGES = {
     convert: 'converting',
     stitch: 'assembling',
+    ingest_upload: 'assembling',
     merge: 'joining',
     transcribe: 'transcribing',
     reprocess_transcription: 'transcribing',
@@ -32,6 +33,8 @@ const DEFAULT_STAGES = {
     reprocess_summary: 'summarizing',
     translate_transcription: 'translating',
     index_chunks: 'indexing',
+    trim: 'trimming',
+    meeting_bot_fetch: 'downloading',
 };
 
 /**
@@ -102,6 +105,12 @@ export function clockOffsetMs(serverTime, receivedAtMs = Date.now()) {
     return server === null ? 0 : server - receivedAtMs;
 }
 
+/** Whether a finished job had finished at `instantMs` (server clock); false without a time. */
+export function finishedBefore(job, instantMs) {
+    const finished = parseServerInstant(job.completed_at);
+    return finished !== null && finished < instantMs;
+}
+
 /**
  * The fields the panel reads for one job row, beside title and messages:
  * stage, progress, times, queue place and what can be done with the row.
@@ -124,7 +133,7 @@ export function queueFieldsFromJob(job) {
         finishedAt: job.finished_at || (['completed', 'failed'].includes(job.job_status) ? job.completed_at : null) || null,
         cancelRequested: !!job.cancel_requested,
         canCancel: job.can_cancel === true && !job.cancel_requested,
-        canRetry: job.job_status === 'failed',
+        canRetry: job.job_status === 'failed' && job.can_retry !== false,
         canRemove: ['completed', 'failed'].includes(job.job_status),
     };
 }

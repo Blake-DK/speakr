@@ -10,6 +10,7 @@ SHARED-DB: the test users are removed afterwards.
 import os
 import secrets
 import sys
+from functools import partial
 
 import pytest
 
@@ -18,6 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.app import app, db
 from src.config.version import release_key
 from src.models import SystemSetting, User
+
+from tests.support import login_client
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -45,11 +48,7 @@ def setting_restored():
         SystemSetting.set_setting("show_whats_new", "true" if old else "false", setting_type="boolean")
 
 
-def _client(uid):
-    client = app.test_client()
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(uid)
-    return client
+_client = partial(login_client, app, fresh=False)
 
 
 @pytest.mark.parametrize("version, key", [
@@ -77,7 +76,7 @@ def test_the_config_reports_the_release_and_what_was_seen(user):
         db.session.commit()
     data = _client(user).get("/api/config").get_json()["whats_new"]
     assert data == {"enabled": True, "release": release_key(), "seen": None,
-                    "version": data["version"]}
+                    "version": data["version"], "features": {"meeting_calendar": False}}
     assert data["version"]
 
 
@@ -105,3 +104,12 @@ def test_signed_out_config_has_no_whats_new():
 def test_the_setting_is_on_by_default():
     with app.app_context():
         assert SystemSetting.get_setting("show_whats_new", None) is True
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_the_config_says_whether_the_user_has_the_calendar(user, monkeypatch, available):
+    asked = []
+    monkeypatch.setattr("src.services.meeting_calendar.service.available_for",
+                        lambda u: asked.append(u.id) or available)
+    data = _client(user).get("/api/config").get_json()["whats_new"]
+    assert data["features"] == {"meeting_calendar": available} and asked == [user]

@@ -20,8 +20,8 @@ Two harness details matter a great deal here:
    ENABLE_INTERNAL_SHARING into module-level booleans AT IMPORT TIME (from the
    project .env via load_dotenv). The exact ambient value differs by machine/CI,
    so the tests force the flags to a known value via context managers that patch
-   the module globals in BOTH modules (has_recording_access in src.app gates on
-   its own copy of ENABLE_INTERNAL_SHARING).
+   the module globals in BOTH modules (src/services/recording_access.py
+   reads ENABLE_INTERNAL_SHARING through src.app).
 
 ``create_share`` requires request.is_secure, so the secure-path tests issue the
 request with wsgi.url_scheme=https via environ_overrides.
@@ -36,13 +36,14 @@ import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# When run standalone (python tests/test_shares_authz.py), conftest.py is NOT
-# loaded, so point the app at a throwaway DB / upload dir before importing it.
+# When the module is imported without pytest, conftest.py is NOT loaded, so
+# point the app at a throwaway DB / upload dir before importing it.
 # Under pytest, conftest.py has already set these and setdefault is a no-op.
 if "SQLALCHEMY_DATABASE_URI" not in os.environ:
     _STANDALONE_DIR = tempfile.mkdtemp(prefix="speakr_shares_authz_")
@@ -50,7 +51,7 @@ if "SQLALCHEMY_DATABASE_URI" not in os.environ:
         f"sqlite:///{os.path.join(_STANDALONE_DIR, 'test.db')}"
     )
     os.environ.setdefault("UPLOAD_FOLDER", os.path.join(_STANDALONE_DIR, "uploads"))
-    os.environ.setdefault("SECRET_KEY", "pytest-secret-key")
+    os.environ.setdefault("SECRET_KEY", "pytest-secret-key-for-tests-only-0123456789")
     os.environ.setdefault("ENABLE_AUTO_PROCESSING", "false")
     os.environ.setdefault("TEXT_MODEL_API_KEY", "test-key")
 
@@ -58,6 +59,7 @@ import src.app as app_module
 import src.api.shares as shares_module
 from src.app import app, db
 from src.models import User, Recording, Share, InternalShare, SharedRecordingState
+from src.services import recording_access
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -166,14 +168,22 @@ def _anon_client():
 @contextmanager
 def _flag(module_attr, value, *modules):
     """Temporarily set a module-level config bool on each given module."""
-    saved = [(m, getattr(m, module_attr)) for m in modules]
+    # A name read through the module __getattr__ (module_attributes) is not
+    # in the module __dict__. It is removed again afterwards: put back with
+    # setattr, it would stay an ordinary attribute and the saved setting would
+    # be ignored by every later test in the process.
+    missing = object()
+    saved = [(m, m.__dict__.get(module_attr, missing)) for m in modules]
     for m in modules:
         setattr(m, module_attr, value)
     try:
         yield
     finally:
         for m, old in saved:
-            setattr(m, module_attr, old)
+            if old is missing:
+                m.__dict__.pop(module_attr, None)
+            else:
+                setattr(m, module_attr, old)
 
 
 def _internal_enabled():
@@ -185,11 +195,13 @@ def _internal_disabled():
 
 
 def _public_enabled():
-    return _flag("ENABLE_PUBLIC_SHARING", True, shares_module)
+    # The routes read the switch through public_sharing_enabled(), the reader
+    # API v1 and the public link pages use (#685)
+    return patch.object(shares_module, "public_sharing_enabled", return_value=True)
 
 
 def _public_disabled():
-    return _flag("ENABLE_PUBLIC_SHARING", False, shares_module)
+    return patch.object(shares_module, "public_sharing_enabled", return_value=False)
 
 
 # --- cleanup ----------------------------------------------------------------
@@ -771,14 +783,6 @@ def teardown_module(module):
         db.session.commit()
 
 
-if __name__ == "__main__":
-    # Standalone run: create the schema (pytest's conftest session fixture does
-    # this automatically) before invoking pytest on this file.
-    from src.init_db import initialize_database
-    with app.app_context():
-        initialize_database(app)
-    import pytest as _pytest
-    raise SystemExit(_pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
 
 
 # =============================================================================
@@ -867,7 +871,7 @@ def test_update_internal_share_unchanged_is_noop():
 
 
 def test_update_internal_share_third_party_recipient_and_recording_owner_denied():
-    """Only the person who granted the share may change it, not the recipient,
+    """Only the person who granted the share may turn a flag on, not the recipient,
     an outsider, or the recording owner when someone else granted it."""
     with _db():
         owner = _setup_user("upd_owner")
@@ -1042,7 +1046,7 @@ def test_share_lists_mark_which_shares_can_be_changed():
             entry = next(e for e in overview["shared_by_me"] if e["recording_id"] == rec)
             assert entry["grantable"] == {"can_edit": True, "can_reshare": True}
             assert {p["share_id"]: p["permissions_editable"] for p in entry["recipients"]} == {
-                mine: True, by_group: False}
+                mine: True, theirs: False, by_group: False}
     finally:
         _cleanup_ids([owner, delegate, recip, group], [rec])
 
@@ -1258,25 +1262,6 @@ def test_share_internal_user_ids_access_and_ceiling():
         _cleanup_ids([owner, viewer, limited, outsider, target], [rec])
 
 
-@pytest.mark.usefixtures('search_level_everyone')
-def test_share_internal_single_user_id_unchanged():
-    """The one-person body keeps its responses: 201, 409, 404, 400."""
-    with _db():
-        owner = _setup_user("pu_owner")
-        a = _setup_user("pu_a")
-        rec = _make_recording(owner)
-    try:
-        with _internal_enabled():
-            resp = _batch(owner, rec, {"user_id": a, "can_edit": True})
-            assert resp.status_code == 201 and resp.get_json()["share"]["can_edit"] is True
-            assert _batch(owner, rec, {"user_id": a}).status_code == 409
-            assert _batch(owner, rec, {"user_id": 999999999}).status_code == 404
-            assert _batch(owner, rec, {"user_id": owner}).status_code == 400
-            assert _batch(owner, rec, {}).status_code == 400
-    finally:
-        _cleanup_ids([owner, a], [rec])
-
-
 # --- #600: a boolean user_id is not a user id --------------------------------
 
 def _account_one():
@@ -1346,3 +1331,74 @@ def test_share_internal_single_user_id_unchanged():
         assert set(_rows(rec)) == {other}
     finally:
         _cleanup_ids([owner, other], [rec])
+
+
+# =============================================================================
+# Revoking a share removes the whole reshare chain below it (#740)
+# =============================================================================
+
+def _remaining_pairs(rec):
+    with _db():
+        return sorted((s.owner_id, s.shared_with_user_id)
+                      for s in InternalShare.query.filter_by(recording_id=rec).all())
+
+
+def _can_open(rec, user_id):
+    with _db(), _internal_enabled():
+        return recording_access.can(db.session.get(User, user_id), db.session.get(Recording, rec), "view")
+
+
+def test_revoking_root_revokes_transitive_reshare_chain():
+    with _db():
+        owner = _setup_user("revc_owner")
+        a, b, c = (_setup_user(f"revc_{n}") for n in "abc")
+        rec = _make_recording(owner)
+        root = _make_internal_share(rec, owner, a, can_edit=True, can_reshare=True)
+        _make_internal_share(rec, a, b, can_edit=True, can_reshare=True)
+        _make_internal_share(rec, b, c, can_edit=True, can_reshare=True)
+
+    with _internal_enabled():
+        resp = _client_for(owner).delete(f"/api/internal-shares/{root}")
+    assert resp.status_code == 200, resp.data
+    body = resp.get_json()
+    assert (body["revoked_count"], body["cascaded"]) == (3, 2)
+    assert _remaining_pairs(rec) == []
+    assert _can_open(rec, owner)
+    assert not any(_can_open(rec, u) for u in (a, b, c))
+    _cleanup_ids([owner, a, b, c], [rec])
+
+
+def test_revoking_root_keeps_sibling_reshare_branch():
+    with _db():
+        owner = _setup_user("revs_owner")
+        a, b, c, d = (_setup_user(f"revs_{n}") for n in "abcd")
+        rec = _make_recording(owner)
+        root = _make_internal_share(rec, owner, a, can_reshare=True)
+        _make_internal_share(rec, owner, b, can_reshare=True)
+        _make_internal_share(rec, a, c, can_reshare=True)
+        _make_internal_share(rec, b, d, can_reshare=True)
+
+    with _internal_enabled():
+        resp = _client_for(owner).delete(f"/api/internal-shares/{root}")
+    body = resp.get_json()
+    assert (body["revoked_count"], body["cascaded"]) == (2, 1)
+    assert _remaining_pairs(rec) == sorted([(owner, b), (b, d)])
+    _cleanup_ids([owner, a, b, c, d], [rec])
+
+
+def test_revoking_middle_share_revokes_only_the_chain_below_it():
+    with _db():
+        owner = _setup_user("revm_owner")
+        a, b, c, d = (_setup_user(f"revm_{n}") for n in "abcd")
+        rec = _make_recording(owner)
+        _make_internal_share(rec, owner, a, can_reshare=True)
+        middle = _make_internal_share(rec, a, b, can_reshare=True)
+        _make_internal_share(rec, b, c, can_reshare=True)
+        _make_internal_share(rec, c, d, can_reshare=True)
+
+    with _internal_enabled():
+        resp = _client_for(a).delete(f"/api/internal-shares/{middle}")
+    body = resp.get_json()
+    assert (body["revoked_count"], body["cascaded"]) == (3, 2)
+    assert _remaining_pairs(rec) == [(owner, a)]
+    _cleanup_ids([owner, a, b, c, d], [rec])

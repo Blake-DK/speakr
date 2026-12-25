@@ -14,29 +14,29 @@ import json
 import logging
 import time
 import tempfile
-import subprocess
-import httpx
 from datetime import datetime
 from flask import current_app
-from openai import OpenAI
 
 from src.services.llm_settings import get_temperature
 from src.database import db
-from src.models import Recording, Tag, Event, TranscriptChunk, SystemSetting, GroupMembership, RecordingTag, InternalShare, SharedRecordingState, User, NamingTemplate
-from src.services.llm import is_using_openai_api, call_llm_completion, format_api_error_message, TEXT_MODEL_NAME, client, http_client_no_proxy, TokenBudgetExceeded
-from src.utils import extract_json_object, safe_json_loads
-from src.utils.ffprobe import get_codec_info, is_video_file, is_lossless_audio, FFProbeError, has_audio_stream, probe_rejected_input
-from src.utils.ffmpeg_utils import convert_to_mp3, extract_audio_from_video as ffmpeg_extract_audio, compress_audio, FFmpegError, FFmpegNotFoundError, FFmpegTimeoutError, AUDIO_DECODE_FAILED_MESSAGE
-from src.utils.audio_conversion import convert_if_needed, ConversionResult
-from src.utils.error_formatting import format_error_for_storage, sanitize_error_message
+from src.models import Recording, Tag, Event, SystemSetting, RecordingTag, User
+from src.models.recording_status import TRANSCRIPT_STORED_STATUSES, TRANSCRIPTION_ENDED_STATUSES
+from src.services.llm import call_llm_completion, format_api_error_message, TokenBudgetExceeded
+from src.services import budget, llm_config
+from src.utils import safe_json_loads
+from src.utils.ffprobe import get_codec_info, is_video_file, FFProbeError, has_audio_stream, probe_rejected_input, probe_stat_matches
+from src.utils.ffmpeg_utils import convert_to_mp3, extract_audio_from_video as ffmpeg_extract_audio, FFmpegError, FFmpegNotFoundError, FFmpegTimeoutError, AUDIO_DECODE_FAILED_MESSAGE
+from src.utils.audio_conversion import convert_if_needed
+from src.utils.error_formatting import sanitize_error_message
+from src.services.recording_outcome import mark_completed, mark_failed
 from src.utils.error_text import log_failure, user_error_text
 from src.utils.transcript_render import resolve_timestamp_template_format
 from src.services.titling import user_title_instructions
 from src.utils.incognito_logging import incognito_log, describe_error, short_code
 from src.utils.mime import guess_media_type
+from src.config import settings_spec
 from src.config.app_config import AUDIO_COMPRESS_UPLOADS, AUDIO_CODEC, AUDIO_BITRATE
-import src.config.app_config as _app_config
-from src.audio_chunking import AudioChunkingService, ChunkProcessingError, ChunkingNotSupportedError
+from src.audio_chunking import ChunkProcessingError
 from src.transcription_prompts import (
     _SHARED_LLM_SYSTEM_MSG as _SHARED_LLM_SYSTEM_MSG,
     _shared_user_prefix as _shared_user_prefix,
@@ -48,8 +48,7 @@ from src.transcription_prompts import (
     format_transcription_for_llm,
 )
 from src.config.app_config import (
-    ASR_DIARIZE, ASR_BASE_URL, ASR_RETURN_SPEAKER_EMBEDDINGS,
-    transcription_api_key, transcription_base_url, chunking_service, ENABLE_CHUNKING,
+    chunking_service,
 )
 from src.file_exporter import export_recording, ENABLE_AUTO_EXPORT
 from src.services.transcription_tracking import transcription_tracker
@@ -79,18 +78,15 @@ from src.services import job_control
 # Default off so existing deployments and prompt-quality behaviour are unchanged
 # unless explicitly opted in. Scope is the title, summary, translation and
 # contextual speaker-identification prompts.
-PREFIX_CACHE_OPTIMIZED_PROMPTS = os.environ.get(
-    'PREFIX_CACHE_OPTIMIZED_PROMPTS', 'false'
-).lower() == 'true'
-
+#
 # Anthropic models (directly or through OpenRouter) cache only up to an
-# explicit cache_control breakpoint (#488). With this on, the shared prefix is
-# sent as its own text part carrying the breakpoint; the text is unchanged, so
-# automatic prefix caching elsewhere still applies. Only used together with
-# PREFIX_CACHE_OPTIMIZED_PROMPTS.
-TEXT_MODEL_CACHE_BREAKPOINTS = os.environ.get(
-    'TEXT_MODEL_CACHE_BREAKPOINTS', 'false'
-).lower() == 'true'
+# explicit cache_control breakpoint (#488). With TEXT_MODEL_CACHE_BREAKPOINTS
+# on, the shared prefix is sent as its own text part carrying the breakpoint;
+# the text is unchanged, so automatic prefix caching elsewhere still applies.
+# Only used together with PREFIX_CACHE_OPTIMIZED_PROMPTS.
+#
+# Both are hot settings (see _SYSTEM_SETTING_MAP below) and are read through
+# the module attribute, so a saved value applies to the next prompt.
 
 
 def prefix_cache_flags():
@@ -100,7 +96,8 @@ def prefix_cache_flags():
     must see the current values, so the flags are read when a prompt is built,
     not captured at import. Every prompt-building site reads them here.
     """
-    return PREFIX_CACHE_OPTIMIZED_PROMPTS, TEXT_MODEL_CACHE_BREAKPOINTS
+    return (bool(_self.PREFIX_CACHE_OPTIMIZED_PROMPTS),
+            bool(_self.TEXT_MODEL_CACHE_BREAKPOINTS))
 
 
 # Longest notes text given to the summarizer (#440)
@@ -162,7 +159,7 @@ def apply_team_tag_auto_shares(recording_id):
 # Configuration from environment
 # Note: Legacy ASR paths (USE_ASR_ENDPOINT, transcribe_audio_asr, etc.) were removed.
 # All transcription now uses the connector architecture via transcribe_with_connector().
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
+ENABLE_INQUIRE_MODE = settings_spec.ENABLE_INQUIRE_MODE.read()
 
 # chunking_service, ENABLE_CHUNKING, transcription_api_key, and transcription_base_url
 # are imported from src.config.app_config
@@ -184,8 +181,9 @@ def _fail_without_retry(recording, message):
     queue completes the job without a retry and sends the failure notices
     once (#406, over-budget recordings).
     """
-    recording.status = 'FAILED'
-    recording.error_message = message
+    mark_failed(recording, message)
+    from src.services.reprocessing import clear_deferred_follow_up_summary
+    clear_deferred_follow_up_summary(recording)
     db.session.commit()
     return recording.error_message
 
@@ -292,6 +290,38 @@ def _stop_if_recording_replaced(recording_id, created_at):
         raise RecordingDeletedDuringJob(recording_id)
 
 
+def _check_recording_before_commit(recording_id, created_at):
+    """Flush a job's pending writes, then confirm that its row is still its own.
+
+    The check runs in the transaction that commits the writes, after the
+    flush: the flush holds SQLite's write lock, and on PostgreSQL the lock on
+    the recording row (an UPDATE) or on its key (an INSERT that refers to
+    it). The row can then not be deleted, nor its id given to a new upload,
+    before the commit (#746, #747, #748). A check before the flush leaves
+    that gap open. When the row is gone or reused, the writes are rolled back
+    and RecordingDeletedDuringJob is raised.
+
+    Every result a job stores passes here, so the access of the user who
+    started the job is asked again too (job_control.check_access): JobCanceled
+    is raised, with the writes rolled back, when it has ended.
+    """
+    from sqlalchemy.orm.exc import StaleDataError
+    try:
+        db.session.flush()
+    except StaleDataError:
+        # The UPDATE matched no row: the recording was deleted.
+        db.session.rollback()
+        raise RecordingDeletedDuringJob(recording_id) from None
+    if _recording_deleted(recording_id, created_at):
+        db.session.rollback()
+        raise RecordingDeletedDuringJob(recording_id)
+    try:
+        job_control.current().check_access()
+    except job_control.JobCanceled:
+        db.session.rollback()
+        raise
+
+
 def _end_transaction_before_external_call(*instances):
     """End the open database transaction before a long outside call (#405).
 
@@ -327,7 +357,8 @@ def _connector_specs_log(specs):
     )
 
 
-def finish_processing(recording_id, events_transcript=None, events_summary=None, extract_events=True):
+def finish_processing(recording_id, events_transcript=None, events_summary=None, extract_events=True,
+                      keep_error=False):
     """The last step of every processing path (#412).
 
     Extracts events (when the owner has event extraction on), marks the
@@ -342,6 +373,9 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
 
     extract_events=False leaves out the event extraction, an LLM call: a
     canceled job whose transcript is kept finishes without one.
+
+    keep_error=True keeps the recording's error message, which mark_completed
+    clears otherwise: the summary that failed after the transcript (#583).
     """
     recording = db.session.get(Recording, recording_id)
     if not recording:
@@ -349,7 +383,7 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
     loaded_created_at = recording.created_at
     from src.utils.error_formatting import is_transcription_error
     owner = recording.owner
-    if (extract_events and owner and owner.extract_events and client is not None and recording.transcription
+    if (extract_events and owner and owner.extract_events and llm_config.is_configured('text') and recording.transcription
             and len(recording.transcription.strip()) >= 10 and not is_transcription_error(recording.transcription)):
         transcript = events_transcript or format_transcription_for_llm(recording.transcription)
         extract_events_from_transcript(recording_id, transcript, events_summary or "")
@@ -357,8 +391,7 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
         recording = db.session.get(Recording, recording_id)
         if not recording:
             return
-    recording.status = 'COMPLETED'
-    recording.completed_at = datetime.utcnow()
+    mark_completed(recording, keep_error=keep_error)
     db.session.commit()
     try:
         apply_team_tag_auto_shares(recording_id)
@@ -374,6 +407,13 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
             queue_inquire_chunks(recording_id)
         except Exception as e:
             current_app.logger.error(f"Could not queue the Inquire chunks for completed recording {recording_id}: {e}")
+    # The summary an edit asked for while the recording was processing.
+    try:
+        from src.services.reprocessing import run_deferred_follow_up_summary
+        run_deferred_follow_up_summary(recording_id)
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Could not queue the deferred summary of recording {recording_id}: {e}")
 
 
 def queue_inquire_chunks(recording_id):
@@ -383,6 +423,111 @@ def queue_inquire_chunks(recording_id):
     recording = db.session.get(Recording, recording_id)
     if recording:
         job_queue.enqueue(recording.user_id, recording_id, 'index_chunks')
+
+
+def _auto_summary_decision(recording):
+    """(whether a summary follows the transcript, the reason when none does).
+
+    The admin setting and the owner's preference can turn it off, and without
+    an LLM client there is no summary step: the title step finishes the
+    recording then (it stayed PROCESSING before, #412).
+    """
+    admin_setting = SystemSetting.get_setting('disable_auto_summarization', False)
+    admin_disabled = admin_setting if isinstance(admin_setting, bool) else str(admin_setting).lower() == 'true'
+    if admin_disabled:
+        return False, "admin setting"
+    user = db.session.get(User, recording.user_id) if recording.user_id else None
+    if user and user.auto_summarization is False:
+        return False, "user preference"
+    if not llm_config.is_configured('text'):
+        return False, "no LLM client"
+    return True, None
+
+
+def queue_auto_summary(recording_id):
+    """Queue the summary that follows a transcript, on the summary workers (D#663).
+
+    The job is marked after_transcription: it ends the processing of the
+    recording (COMPLETED, the transcription notices, events, export and
+    auto-shares), and its failure leaves the recording COMPLETED with the
+    transcript. The queue sets the recording SUMMARIZING. Returns
+    SUMMARY_QUEUED, which the transcription job hands to the queue.
+    """
+    from src.services.job_queue import job_queue, SUMMARY_QUEUED, AUTO_SUMMARY_PARAMS
+
+    recording = db.session.get(Recording, recording_id)
+    # No write of this session may be open while the queue's own session
+    # writes the job (SQLite has one writer).
+    db.session.commit()
+    job_queue.enqueue(recording.user_id, recording_id, 'summarize', params=dict(AUTO_SUMMARY_PARAMS))
+    return SUMMARY_QUEUED
+
+
+def _finish_after_post_transcript_failure(recording_id, will_auto_summarize, summary_outcome):
+    """Finish a recording whose transcript is stored after a later step failed (#684).
+
+    The summary is queued when one should follow and is not queued yet;
+    otherwise the steps after COMPLETED run, without the event extraction
+    (an LLM call that may be what failed). A recording that is COMPLETED
+    already is left as it is. Never raises: the transcription job completes.
+    """
+    if summary_outcome is not None:
+        return summary_outcome
+    try:
+        db.session.rollback()
+        recording = db.session.get(Recording, recording_id)
+        if recording is None or recording.status in TRANSCRIPT_STORED_STATUSES:
+            return None
+        if will_auto_summarize is None:
+            will_auto_summarize = _auto_summary_decision(recording)[0]
+        if will_auto_summarize:
+            return queue_auto_summary(recording_id)
+        finish_processing(recording_id, extract_events=False)
+        return None
+    except Exception as e:
+        log_failure(current_app.logger, logging.ERROR,
+                    f"Could not finish recording {recording_id} after a failed step; marking it completed", e)
+    try:
+        db.session.rollback()
+        recording = db.session.get(Recording, recording_id)
+        if recording is not None and recording.status not in TRANSCRIPT_STORED_STATUSES:
+            mark_completed(recording)
+            db.session.commit()
+    except Exception as e:
+        log_failure(current_app.logger, logging.ERROR,
+                    f"Could not mark recording {recording_id} completed after a failed step", e)
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+    return None
+
+
+def transcript_is_stored(recording):
+    """True when the recording holds a transcript with text that is not an error message (#721)."""
+    from src.utils.error_formatting import is_transcription_error
+    transcription = recording.transcription if recording is not None else None
+    if not _has_transcript_content(transcription):
+        return False
+    return not (isinstance(transcription, str) and is_transcription_error(transcription))
+
+
+def finish_stored_transcript(recording_id):
+    """Finish a new upload whose transcript an earlier attempt stored (#721).
+
+    The earlier attempt ended after the transcript was committed, for
+    example when the queue could not commit the job as completed. The
+    recording is finished from the stored transcript without ASR: a
+    recording handed to its summary job (SUMMARIZING) returns SUMMARY_QUEUED
+    as the first attempt did, a COMPLETED one is left as it is, and any
+    other is finished by _finish_after_post_transcript_failure, which queues
+    the summary when one should follow.
+    """
+    from src.services.job_queue import SUMMARY_QUEUED
+    recording = db.session.get(Recording, recording_id)
+    if recording is not None and recording.status == 'SUMMARIZING':
+        return SUMMARY_QUEUED
+    return _finish_after_post_transcript_failure(recording_id, None, None)
 
 
 def generate_title_task(app_context, recording_id, will_auto_summarize=False):
@@ -431,6 +576,7 @@ def generate_title_task(app_context, recording_id, will_auto_summarize=False):
         else:
             current_app.logger.warning(f"Could not generate title for recording {recording_id}")
 
+        _check_recording_before_commit(recording_id, loaded_created_at)
         db.session.commit()
         # Without a summary to follow, the title is the last step: finish here.
         # Otherwise the summary task finishes the recording.
@@ -478,7 +624,8 @@ def resolve_summary_prompt_detail(recording, viewer=None):
         ]
         if tags:
             return "\n\n".join(tag.custom_prompt.strip() for tag in tags), 'tag', tags
-    folder = recording.folder
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
     if owner_view and folder and folder.custom_prompt and folder.custom_prompt.strip():
         return folder.custom_prompt.strip(), 'folder', folder
     if viewer and viewer.summary_prompt and viewer.summary_prompt.strip():
@@ -512,7 +659,8 @@ def resolve_title_instructions(recording, viewer=None):
         if tag_prompts:
             return "\n\n".join(tag_prompts), 'tag'
 
-    folder = recording.folder
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
     if folder and folder.title_prompt and folder.title_prompt.strip():
         return folder.title_prompt.strip(), 'folder'
 
@@ -627,7 +775,8 @@ def _generate_ai_title(recording):
         return None
 
 
-def generate_summary_only_task(app_context, recording_id, custom_prompt_override=None, custom_prompt_append=False, user_id=None):
+def generate_summary_only_task(app_context, recording_id, custom_prompt_override=None, custom_prompt_append=False,
+                               user_id=None, prompt_used=None, after_transcription=False):
     """Generates only a summary for a recording (no title, no JSON response).
 
     Args:
@@ -639,7 +788,13 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
             default as additional context instead.
         custom_prompt_append: When True, append ``custom_prompt_override`` to the
             resolved default prompt rather than replacing it.
-        user_id: Optional user ID to filter tag visibility (defaults to recording owner)
+        user_id: The user who asked for the summary (defaults to the recording owner)
+        prompt_used: {'prompt', 'source', 'name'} to store as the prompt of this
+            summary (reprocessing.summary_prompt_used). Without it the prompt
+            that runs is stored, before the appended text and the variables.
+        after_transcription: the summary that follows a transcript (D#663).
+            A failure leaves the recording SUMMARIZING for the job queue,
+            which retries it or finishes the recording COMPLETED.
     """
     with app_context:
         recording = db.session.get(Recording, recording_id)
@@ -648,9 +803,10 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
             return
         loaded_created_at = recording.created_at
 
-        if client is None:
+        if not llm_config.is_configured('text'):
             current_app.logger.warning(f"Skipping summary generation for {recording_id}: OpenRouter client not configured.")
             recording.summary = "[Summary skipped: OpenRouter client not configured]"
+            recording.clear_summary_prompt_used()
             db.session.commit()
             # enqueue set SUMMARIZING; like the other exits, finish_processing
             # sets COMPLETED and runs the steps that follow it (#412).
@@ -660,15 +816,20 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
             return
 
         recording.status = 'SUMMARIZING'
+        # This summary reads the transcript after the commit below, edits
+        # included: a summary an edit deferred is not needed after it.
+        from src.services.reprocessing import clear_deferred_follow_up_summary
+        clear_deferred_follow_up_summary(recording)
         summarization_start_time = time.time()
         db.session.commit()
         job_control.current().stage('summarizing')
 
-        current_app.logger.info(f"Requesting summary from OpenRouter for recording {recording_id} using model {TEXT_MODEL_NAME}...")
+        current_app.logger.info(f"Requesting summary from OpenRouter for recording {recording_id} using model {llm_config.resolve_config('text')['model_name']}...")
 
         if not recording.transcription or len(recording.transcription.strip()) < 10:
             current_app.logger.warning(f"Transcription for recording {recording_id} is too short or empty. Skipping summarization.")
             recording.summary = "[Summary skipped due to short transcription]"
+            recording.clear_summary_prompt_used()
             db.session.commit()
             finish_processing(recording_id)
             from src.services.webhook_dispatch import emit_summary_result
@@ -703,9 +864,27 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
         if custom_prompt_override and not custom_prompt_append:
             current_app.logger.info(f"Using custom prompt override for recording {recording_id} (length: {len(custom_prompt_override)})")
             summarization_instructions = custom_prompt_override
+            used_source = ('custom', None)
+            used_prompt_user_id = user_id or recording.user_id
         else:
-            summarization_instructions, _source = resolve_summary_instructions(recording)
+            summarization_instructions, _source, _supplier = resolve_summary_prompt_detail(recording)
             current_app.logger.info(f"Using {_source} summary prompt for recording {recording_id}")
+            from src.services.summary_prompt import prompt_source
+            used_source = prompt_source(_source, _supplier)[:2]
+            # The owner's prompt, whoever asked (a summary after new speaker
+            # names, for example): it is shown to the owner only.
+            used_prompt_user_id = recording.user_id
+
+        # What is stored with the summary (#584): the prompt in its editable
+        # form, so before the appended text and the variable substitution
+        # below. A request that folded one-run instructions into the override
+        # names the prompt without them in prompt_used; so does a request by
+        # another user than the owner, which runs that user's prompt.
+        if isinstance(prompt_used, dict) and prompt_used.get('prompt'):
+            used_prompt = (prompt_used['prompt'], prompt_used.get('source') or 'custom', prompt_used.get('name'))
+            used_prompt_user_id = user_id or recording.user_id
+        else:
+            used_prompt = (summarization_instructions,) + tuple(used_source)
 
         # Append the user's per-run additions on top of the resolved default
         # (issue / discussion #253). This is how a user supplies a meeting agenda
@@ -754,13 +933,24 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
 
         # Add recording metadata to context
         if recording.meeting_date:
-            context_parts.append(f"Recording date: {to_local(recording.meeting_date, _zone).strftime('%B %d, %Y')}")
+            meeting_time = to_local(recording.meeting_date, _zone)
+            context_parts.append(f"Recording date: {meeting_time.strftime('%B %d, %Y')}")
+            # A date given without a time is stored as noon UTC
+            # (parse_meeting_date): it has no real time of day.
+            md = recording.meeting_date
+            if (md.hour, md.minute, md.second, md.microsecond) != (12, 0, 0, 0):
+                context_parts.append(f"Recording time (local): {meeting_time.strftime('%Y-%m-%d %H:%M')} {_zone}")
+        if recording.participants:
+            # One line: a line break in the field never starts a context line of its own
+            context_parts.append(f"Recording participants: {' '.join(recording.participants.split())}")
         if recording.title:
             context_parts.append(f"Recording title: {recording.title}")
 
-        # Add folder information if recording is in a folder
-        if recording.folder:
-            context_parts.append(f"Folder: {recording.folder.name}")
+        # Add folder information if recording is in a folder (while folders are on)
+        from src.services.folder_assign import effective_folder
+        folder = effective_folder(recording)
+        if folder:
+            context_parts.append(f"Folder: {folder.name}")
 
         # Add selected tags information (the owner's view of the tags, #412)
         if recording.owner:
@@ -853,6 +1043,8 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
                                            truncated=bool(summary))
 
             recording.summary = summary
+            recording.set_summary_prompt_used(*used_prompt, used_prompt_user_id)
+            _check_recording_before_commit(recording_id, loaded_created_at)
             db.session.commit()
             current_app.logger.info(f"Summary generated successfully for recording {recording_id}")
 
@@ -887,14 +1079,22 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
                 log_failure(current_app.logger, logging.ERROR,
                             f"Error generating summary for recording {recording_id}", e)
             recording.summary = error_msg
-            recording.status = 'FAILED'
-            recording.error_message = sanitize_error_message(error_msg)
+            recording.clear_summary_prompt_used()
+            if not after_transcription:
+                mark_failed(recording, error_msg)
+            else:
+                # The recording is finished COMPLETED with its transcript;
+                # the error stays visible (#583).
+                recording.error_message = sanitize_error_message(error_msg)
+            # The error of a failed call is not stored on a new upload that
+            # received this id meanwhile.
+            _check_recording_before_commit(recording_id, loaded_created_at)
             db.session.commit()
             # The caller owns the outcome (#583). The job queue marks the job
             # failed (or re-queues a transient error) and sends
-            # recording.summary.failed once the failure is final; the
-            # auto-summary inside transcription catches this and keeps the
-            # transcription job completed.
+            # recording.summary.failed once the failure is final; for the
+            # summary after a transcript it finishes the recording COMPLETED
+            # (D#663).
             from src.services.error_classification import SummaryStepFailed
             raise SummaryStepFailed(str(e), stored_summary=error_msg) from e
 
@@ -911,11 +1111,15 @@ def extract_events_from_transcript(recording_id, transcript_text, summary_text):
         recording = db.session.get(Recording, recording_id)
         if not recording or not recording.owner or not recording.owner.extract_events:
             return  # Event extraction not enabled for this user
+        # Tells this recording from a later upload that received its id (#748).
+        loaded_created_at = recording.created_at
 
         current_app.logger.info(f"Extracting events for recording {recording_id}")
 
         # Delete existing events for this recording before extracting new ones
         existing_events = Event.query.filter_by(recording_id=recording_id).all()
+        columns = [column.key for column in Event.__table__.columns if column.key != 'id']
+        earlier = [{key: getattr(event, key) for key in columns} for event in existing_events]
         if existing_events:
             current_app.logger.info(f"Clearing {len(existing_events)} existing events for recording {recording_id}")
             for event in existing_events:
@@ -949,17 +1153,14 @@ def extract_events_from_transcript(recording_id, transcript_text, summary_text):
         context_parts = []
 
         # CRITICAL: Determine the reference date for relative date calculations
-        reference_date = None
         reference_date_source = ""
 
         if recording.meeting_date:
             # Prefer meeting date if available
-            reference_date = local_meeting
             reference_date_source = "Meeting Date"
             context_parts.append(f"**MEETING DATE (use this for relative date calculations): {local_meeting.strftime('%A, %B %d, %Y')}**")
         elif recording.created_at:
             # Fall back to upload date
-            reference_date = local_created.date()
             reference_date_source = "Upload Date (no meeting date available)"
             context_parts.append(f"**REFERENCE DATE (use this for relative date calculations): {local_created.strftime('%A, %B %d, %Y')}**")
 
@@ -1040,7 +1241,7 @@ For each event found, extract:
 - End date/time: When the event ends (if mentioned, in ISO format, default to 1 hour after start if not specified)
 - Location: Where the event will take place (if mentioned)
 - Attendees: List of people who should attend (if mentioned)
-- Reminder minutes: How how long before to remind (default 1 day)
+- Reminder minutes: How many minutes before the event to remind (default 15)
 
 {events_source}
 
@@ -1167,6 +1368,13 @@ You must respond with valid JSON format only."""
                                 f"{event_data.get('end_datetime')!r}: {parse_err!r}"
                             )
 
+                # An event needs a start: the column is NOT NULL, and one
+                # failed row would take every event of the reply with it.
+                if start_dt is None:
+                    current_app.logger.warning(
+                        f"Skipping an event without a start_datetime for recording {recording_id}")
+                    continue
+
                 # Event times are floating wall-clock times: keep what the
                 # model wrote and drop any zone, so SQLite and PostgreSQL
                 # store the same value (mailr spec G5, open question 1).
@@ -1178,7 +1386,7 @@ You must respond with valid JSON format only."""
                 # Create event record
                 event = Event(
                     recording_id=recording_id,
-                    title=event_data.get('title', 'Untitled Event')[:200],
+                    title=str(event_data.get('title') or 'Untitled Event')[:200],
                     description=event_data.get('description', ''),
                     start_datetime=start_dt,
                     end_datetime=end_dt,
@@ -1195,12 +1403,27 @@ You must respond with valid JSON format only."""
                 current_app.logger.error(f"Error saving event for recording {recording_id}: {str(e)}")
                 continue
 
+        # The recording may be gone, or its id given to a new upload, by the
+        # time the LLM answers (#748): its events and webhook are dropped.
+        try:
+            _check_recording_before_commit(recording_id, loaded_created_at)
+        except RecordingDeletedDuringJob:
+            current_app.logger.info(
+                f"Recording {recording_id} was deleted during event extraction; its events are dropped")
+            return
+        except job_control.JobCanceled:
+            # The user of the job lost the access: the earlier events come back
+            db.session.add_all(Event(**values) for values in earlier)
+            db.session.commit()
+            raise
         db.session.commit()
 
         # Refresh the recording to ensure events relationship is loaded
         recording = db.session.get(Recording, recording_id)
         if recording:
             db.session.refresh(recording)
+            if recording.created_at != loaded_created_at:
+                recording = None
 
         # Webhook fan-out (#275). Fires only if at least one event was
         # successfully written; receivers care about "there are events
@@ -1266,7 +1489,7 @@ def make_retained_video_seekable(recording, filepath):
         return True
     except Exception as e:
         db.session.rollback()
-        current_app.logger.warning(f"Could not check the retained video of recording {recording.id} for fragments: {e}")
+        current_app.logger.warning(f"Could not check the retained video of recording {recording.id} for fragments: {loggable_error(e, filepath, recording_id=recording.id)}")
         return False
 
 
@@ -1310,7 +1533,7 @@ def extract_audio_from_video(video_filepath, output_format='mp3', cleanup_origin
                 else:
                     current_app.logger.info(f"Audio codec '{audio_codec}' not in supported codecs {supported_codecs}, will re-encode")
             except FFProbeError as e:
-                current_app.logger.warning(f"Failed to probe video codec: {e}. Will re-encode to be safe.")
+                current_app.logger.warning(f"Failed to probe video codec: {loggable_error(e, video_filepath)}. Will re-encode to be safe.")
 
         if AUDIO_COMPRESS_UPLOADS:
             # Re-encode to configured codec
@@ -1359,112 +1582,28 @@ def extract_audio_from_video(video_filepath, output_format='mp3', cleanup_origin
         raise
 
 
-def compress_lossless_audio(filepath, codec='mp3', bitrate='128k', codec_info=None):
-    """Compress lossless audio files to save storage.
-
-    Only compresses lossless formats - already-compressed formats are skipped
-    to avoid quality degradation from re-encoding.
-
-    Args:
-        filepath: Path to the audio file
-        codec: Target codec - 'mp3', 'flac', or 'opus'
-        bitrate: Bitrate for lossy codecs (ignored for FLAC)
-        codec_info: Optional pre-fetched codec info to avoid redundant probe calls
-
-    Returns:
-        tuple: (new_filepath, new_mime_type) or (original_filepath, None) if skipped
+def merge_diarized_chunks(chunk_results, *, embeddings_out=None, space_id=None):
     """
-    # Use codec detection to check if file is lossless
-    try:
-        if not is_lossless_audio(filepath, timeout=10, codec_info=codec_info):
-            current_app.logger.debug(f"Skipping compression for {filepath} - not a lossless format")
-            return filepath, None
+    Merge text and time-offset segments. A service can restart its labels
+    on each chunk. Reuse a prior label only for a clear voice match and
+    allocate a fresh number for every other speaker.
 
-        # Get current codec info (use provided or fetch)
-        if codec_info is None:
-            codec_info_result = get_codec_info(filepath, timeout=10)
-        else:
-            codec_info_result = codec_info
-        current_codec = codec_info_result.get('audio_codec')
-
-        # Skip if target is same as source (e.g., FLAC to FLAC when source is already FLAC)
-        if current_codec == codec:
-            current_app.logger.debug(f"Skipping compression for {filepath} - already in target codec")
-            return filepath, None
-
-    except FFProbeError as e:
-        current_app.logger.warning(f"Failed to probe {loggable_path(filepath)} for compression: {loggable_error(e, filepath)}. Skipping compression.")
-        return filepath, None
-
-    # Determine output extension and MIME type
-    codec_info = {
-        'mp3': {'ext': '.mp3', 'mime': 'audio/mpeg'},
-        'flac': {'ext': '.flac', 'mime': 'audio/flac'},
-        'opus': {'ext': '.opus', 'mime': 'audio/opus'}
-    }
-
-    if codec not in codec_info:
-        current_app.logger.warning(f"Unknown codec '{codec}', defaulting to mp3")
-        codec = 'mp3'
-
-    output_ext = codec_info[codec]['ext']
-    output_mime = codec_info[codec]['mime']
-
-    base_filepath = os.path.splitext(filepath)[0]
-    temp_filepath = f"{base_filepath}_compressed_temp{output_ext}"
-    final_filepath = f"{base_filepath}{output_ext}"
-
-    try:
-        # Get original file size for logging
-        original_size = os.path.getsize(filepath)
-
-        current_app.logger.info(f"Compressing {loggable_path(filepath)} to {codec.upper()}...")
-
-        # Use centralized compression utility
-        final_filepath, output_mime, _ = compress_audio(
-            filepath, 
-            codec=codec, 
-            bitrate=bitrate,
-            delete_original=True,
-            codec_info=None
-        )
-
-        return final_filepath, output_mime
-
-    except FFmpegNotFoundError as e:
-        current_app.logger.error(str(e))
-        raise Exception("Audio conversion tool (FFmpeg) not found on server.")
-    except FFmpegError as e:
-        current_app.logger.error(f"FFmpeg compression failed for {loggable_path(filepath)}: {loggable_error(e, filepath)}")
-        raise Exception(f"Audio compression failed: {str(e)}")
-    except Exception as e:
-        current_app.logger.error(f"Error compressing audio {loggable_path(filepath)}: {loggable_error(e, filepath)}")
-        raise
-
-
-def merge_diarized_chunks(chunk_results):
-    """
-    Merge diarized transcription chunks while remapping speaker labels to be unique.
-
-    Since ASR services can't maintain speaker identity across chunks, each chunk's
-    speakers are remapped to unique IDs:
-    - Chunk 1: SPEAKER_00, SPEAKER_01 → SPEAKER_00, SPEAKER_01
-    - Chunk 2: SPEAKER_00, SPEAKER_01 → SPEAKER_02, SPEAKER_03
-    - etc.
-
-    This function:
-    1. Remaps speaker labels to be unique across all chunks
-    2. Updates both segments and transcription text with new labels
-    3. Adjusts timestamps based on chunk start_time
+    Voices are compared only for chunks that came with speaker embeddings and
+    while the match_speakers_across_chunks setting is on. Otherwise every
+    chunk after the first is numbered after the chunks before it, and
+    embeddings_out stays empty.
 
     Args:
         chunk_results: List of chunk results with 'transcription', 'segments', 'start_time'
+        embeddings_out: Optional dict to receive unit vectors keyed by the merged labels.
+        space_id: Calibrate local vectors in their own space. Defaults to the backend.
 
     Returns:
         Tuple of (merged_text, merged_segments, all_speakers)
     """
     from src.services.transcription import TranscriptionSegment
-    import re
+    from src.services.voice_profiles import (
+        chunk_match_threshold, match_chunk_voices, normalize, speech_seconds_by_label)
 
     if not chunk_results:
         return "", [], []
@@ -1475,6 +1614,11 @@ def merge_diarized_chunks(chunk_results):
     merged_parts = []
     merged_segments = []
     all_speakers = set()
+    voice_sums = {}
+    # The setting and the threshold are read at most once per merge, and only
+    # when a chunk came with embeddings.
+    match_voices = None
+    threshold = None
     next_speaker_number = 0  # Track the next available speaker number
 
     for chunk_idx, chunk in enumerate(sorted_chunks):
@@ -1491,47 +1635,64 @@ def merge_diarized_chunks(chunk_results):
             if speaker:
                 chunk_speakers.add(speaker)
 
-        # Also check chunk metadata for speakers
+        # Metadata-only labels can reserve a number, but should not take a
+        # voice match away from a speaker with segments.
+        chunk_speakers.discard('Unknown')
+        speaker_remap, vectors = {}, {}
+        chunk_embeddings = chunk.get('speaker_embeddings')
+        if isinstance(chunk_embeddings, dict) and chunk_embeddings:
+            if match_voices is None:
+                match_voices = bool(_self.MATCH_SPEAKERS_ACROSS_CHUNKS)
+            if match_voices:
+                if threshold is None and voice_sums:
+                    threshold = chunk_match_threshold(space_id)
+                # With no earlier voice there is nothing to compare, and the
+                # threshold is not used.
+                speaker_remap, vectors = match_chunk_voices(
+                    chunk_speakers, chunk_embeddings, voice_sums,
+                    threshold=threshold if threshold is not None else 1.0,
+                    seconds_by_label=speech_seconds_by_label(chunk_segments))
         if chunk.get('speakers'):
             for s in chunk['speakers']:
-                chunk_speakers.add(s)
+                if s and s != 'Unknown':
+                    chunk_speakers.add(s)
 
-        # Create remapping: sort speakers to ensure deterministic ordering
-        speaker_remap = {}
-        for original_speaker in sorted(chunk_speakers):
-            if original_speaker and original_speaker != 'Unknown':
-                # Extract number from speaker label (e.g., SPEAKER_00 -> 0)
-                # For first chunk, keep original numbering; for subsequent chunks, remap
-                if chunk_idx == 0:
-                    # First chunk: keep original labels but track highest number
-                    speaker_remap[original_speaker] = original_speaker
-                    match = re.search(r'(\d+)$', original_speaker)
-                    if match:
-                        num = int(match.group(1))
-                        next_speaker_number = max(next_speaker_number, num + 1)
-                else:
-                    # Subsequent chunks: remap to new unique numbers
-                    new_speaker = f"SPEAKER_{next_speaker_number:02d}"
-                    speaker_remap[original_speaker] = new_speaker
-                    next_speaker_number += 1
+        for original_speaker in sorted(chunk_speakers - speaker_remap.keys()):
+            if chunk_idx == 0:
+                # First chunk: keep original labels but track highest number.
+                speaker_remap[original_speaker] = original_speaker
+                match = re.search(r'(\d+)$', original_speaker)
+                if match:
+                    next_speaker_number = max(next_speaker_number, int(match.group(1)) + 1)
+            else:
+                speaker_remap[original_speaker] = f"SPEAKER_{next_speaker_number:02d}"
+                next_speaker_number += 1
+
+        for original_speaker, vector in vectors.items():
+            name = speaker_remap[original_speaker]
+            voice_sums[name] = voice_sums.get(name, 0) + vector
 
         # Update transcription text with remapped speakers
         chunk_text = chunk.get('transcription', '').strip()
         if chunk_text and chunk_idx > 0:
-            # Replace speaker labels in text (e.g., [SPEAKER_00]: -> [SPEAKER_02]:)
-            for original, remapped in speaker_remap.items():
-                if original != remapped:
-                    # Handle various formats: [SPEAKER_00]:, SPEAKER_00:, (SPEAKER_00)
-                    chunk_text = re.sub(
-                        rf'\[{re.escape(original)}\]',
-                        f'[{remapped}]',
-                        chunk_text
-                    )
-                    chunk_text = re.sub(
-                        rf'(?<!\[){re.escape(original)}(?![\d])',
-                        remapped,
-                        chunk_text
-                    )
+            changed = {original: remapped for original, remapped in speaker_remap.items() if original != remapped}
+            if changed:
+                # Every label is replaced in one pass, so a new label is never
+                # replaced again by the rule of another speaker. A label is
+                # replaced only where it stands as a label: [SPEAKER_00],
+                # (SPEAKER_00), or SPEAKER_00: at the start of a line. A
+                # letter label such as A is left alone inside the spoken text.
+                names = '|'.join(re.escape(original) for original in sorted(changed, key=len, reverse=True))
+                label = re.compile(rf'\[(?P<bracket>{names})\]|\((?P<paren>{names})\)|^(?P<line>{names})(?=:)', re.M)
+
+                def relabel(match):
+                    if match.group('bracket'):
+                        return f"[{changed[match.group('bracket')]}]"
+                    if match.group('paren'):
+                        return f"({changed[match.group('paren')]})"
+                    return changed[match.group('line')]
+
+                chunk_text = label.sub(relabel, chunk_text)
 
         if chunk_text:
             merged_parts.append(chunk_text)
@@ -1558,7 +1719,8 @@ def merge_diarized_chunks(chunk_results):
 
             # Remap speaker label
             remapped_speaker = speaker_remap.get(speaker, speaker)
-            all_speakers.add(remapped_speaker)
+            if remapped_speaker:
+                all_speakers.add(remapped_speaker)
 
             # Adjust timestamps by chunk offset
             adjusted_start = (start_time or 0) + chunk_start_offset
@@ -1567,15 +1729,20 @@ def merge_diarized_chunks(chunk_results):
             merged_segments.append(TranscriptionSegment(
                 text=text,
                 speaker=remapped_speaker,
+                identified_speaker=(getattr(seg, 'identified_speaker', None) if hasattr(seg, 'speaker')
+                                    else seg.get('identified_speaker')),
                 start_time=adjusted_start,
                 end_time=adjusted_end
             ))
 
     merged_text = '\n'.join(merged_parts)
+    if embeddings_out is not None:
+        embeddings_out.update({name: normalize(total).tolist() for name, total in voice_sums.items()
+                               if name in all_speakers})
     return merged_text, merged_segments, sorted(list(all_speakers))
 
 
-def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, language, diarize=False, hotwords=None, initial_prompt=None, transcription_model=None, task_scope=None):
+def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, language, diarize=False, hotwords=None, initial_prompt=None, transcription_model=None, task_scope=None, *, allow_local_embeddings=False):
     """
     Transcribe a large audio file using chunking with the connector architecture.
 
@@ -1604,7 +1771,6 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
     Returns:
         Merged transcription text (with speaker labels if diarization enabled)
     """
-    import tempfile
     import uuid
     from src.services.transcription import TranscriptionRequest
     from src.services.transcription.provider_tasks import audio_task_key
@@ -1639,6 +1805,8 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
 
             # Process each chunk
             chunk_results = []
+            failed_chunks = 0
+            last_chunk_error = None
             known_speaker_names = None
             known_speaker_refs = None  # Dict of speaker label -> data URL
 
@@ -1725,10 +1893,8 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                                 current_app.logger.warning("Could not extract speaker samples from first chunk")
 
                         # The speaker samples above are keyed by the labels of
-                        # the service, which the next chunks are sent. The merge
-                        # numbers the speakers of each chunk after those of the
-                        # chunks before it, so the labels are brought to
-                        # SPEAKER_NN here, chunk by chunk.
+                        # the service, which the next chunks are sent. Bring the
+                        # labels and embedding keys to SPEAKER_NN together.
                         if use_diarization and hasattr(response, 'normalize_speaker_labels'):
                             response.normalize_speaker_labels()
 
@@ -1742,7 +1908,8 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                             'transcription': response.text,
                             'filename': chunk['filename'],
                             'segments': response.segments if use_diarization else None,
-                            'speakers': response.speakers if use_diarization else None
+                            'speakers': response.speakers if use_diarization else None,
+                            'speaker_embeddings': getattr(response, 'speaker_embeddings', None) if use_diarization else None,
                         }
                         chunk_results.append(chunk_result)
                         current_app.logger.info(f"Chunk {i+1} transcribed successfully: {len(response.text)} characters")
@@ -1762,6 +1929,8 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                         else:
                             log_failure(current_app.logger, logging.ERROR,
                                         f"Chunk {i+1} failed after {max_retries} attempts", chunk_error)
+                            failed_chunks += 1
+                            last_chunk_error = chunk_error
                             chunk_result = {
                                 'index': chunk['index'],
                                 'start_time': chunk['start_time'],
@@ -1777,12 +1946,35 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                 if i < len(chunks) - 1:
                     time.sleep(2)
 
+            # With no chunk transcribed there is no transcript: the failure
+            # notes alone must not be stored as one (#805). A chunk that was
+            # transcribed and holds only silence counts as transcribed.
+            if failed_chunks == len(chunks):
+                reason = user_error_text(last_chunk_error, extra_sources=(filename, initial_prompt, hotwords),
+                                         limit=300)
+                raise ChunkProcessingError(f"none of the {len(chunks)} chunks could be transcribed: {reason}")
+
             # Merge transcriptions
             current_app.logger.info(f"Merging {len(chunk_results)} chunk transcriptions...")
 
             if use_diarization:
+                # Wait for the last response before deciding. A backend may
+                # supply vectors for some chunks only. Never mix two spaces.
+                space_id = None
+                if (allow_local_embeddings
+                        and not any(part.get('speaker_embeddings') for part in chunk_results)
+                        and _self.MATCH_SPEAKERS_ACROSS_CHUNKS):
+                    from src.services.local_voice_embeddings import extract
+                    local = extract(((chunk['path'], part.get('segments'))
+                                     for chunk, part in zip(chunks, chunk_results)), job)
+                    if local:
+                        space_id, vectors = local
+                        for part, by_label in zip(chunk_results, vectors):
+                            part['speaker_embeddings'] = by_label
                 # For diarized chunks, merge text AND segments with adjusted timestamps
-                merged_text, merged_segments, all_speakers = merge_diarized_chunks(chunk_results)
+                embeddings = {}
+                merged_text, merged_segments, all_speakers = merge_diarized_chunks(
+                    chunk_results, embeddings_out=embeddings, space_id=space_id)
 
                 if not merged_text.strip():
                     raise ChunkProcessingError("Merged transcription is empty")
@@ -1798,6 +1990,8 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                     text=merged_text,
                     segments=merged_segments,
                     speakers=all_speakers,
+                    speaker_embeddings=embeddings or None,
+                    speaker_embeddings_space_id=space_id if embeddings else None,
                     provider=connector.PROVIDER_NAME,
                     model=getattr(connector, 'model', 'unknown')
                 )
@@ -1820,6 +2014,21 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
             raise ChunkProcessingError(f"Chunked transcription failed: {str(e)}")
 
 
+_FFMPEG_BANNER_LINE = re.compile(r'\s*(ffmpeg version|built with|configuration:|lib\w+\s+\d+\.)', re.IGNORECASE)
+
+
+def _extraction_failure_text(error):
+    """The stored reason of a failed audio extraction: the prefix once, and
+    FFmpeg's version banner left out."""
+    prefix = 'Audio extraction failed:'
+    text = str(error).strip()
+    while text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    lines = [line.strip() for line in text.splitlines()
+             if line.strip() and not _FFMPEG_BANNER_LINE.match(line)]
+    return f"{prefix} {' '.join(lines)}".strip()
+
+
 def _remove_derived_temp_files(filepath, *derived):
     """Remove the converted or extracted copies a transcription made of ``filepath``."""
     for path in derived:
@@ -1832,7 +2041,24 @@ def _remove_derived_temp_files(filepath, *derived):
                 pass
 
 
-def transcribe_with_connector(app_context, recording_id, filepath, original_filename, start_time, mime_type=None, language=None, diarize=None, min_speakers=None, max_speakers=None, tag_id=None, hotwords=None, initial_prompt=None, transcription_model=None):
+def _resolve_transcription_connector(model):
+    """Resolve a job's choice before consulting the environment.
+
+    With no choice or saved default, let the caller get its usual
+    environment connector. A profile id is never a provider model name.
+    """
+    from src.services import asr_config
+
+    chosen = model or asr_config.default_profile_id()
+    if chosen:
+        connector, resolved_model = asr_config.resolve_asr_connector(chosen)
+        return connector, resolved_model or None
+    environment = asr_config.environment_profile() or {}
+    name = (environment.get('config') or {}).get('model')
+    return None, name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def transcribe_with_connector(app_context, recording_id, filepath, original_filename, start_time, mime_type=None, language=None, diarize=None, min_speakers=None, max_speakers=None, tag_id=None, hotwords=None, initial_prompt=None, transcription_model=None, probe_facts=None):
     """
     Transcribe audio using the new connector-based architecture.
 
@@ -1860,9 +2086,13 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
         tag_id: Optional tag ID to apply custom prompt from
         hotwords: Optional comma-separated hotwords to bias recognition
         initial_prompt: Optional initial prompt to steer transcription
+        probe_facts: Optional upload-probe facts (codec mapping, duration,
+            MP3-duration answer and file fingerprint) the queue matched to
+            ``filepath``. Each consumer re-checks that they still describe
+            the file before using them; absent facts probe as before.
     """
     from src.services.transcription import (
-        get_connector, get_registry, TranscriptionRequest, TranscriptionCapability
+        get_connector, TranscriptionNotConfigured, TranscriptionRequest
     )
     from src.utils.language import normalize_language_code
 
@@ -1884,6 +2114,12 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
         # recording so re-processing/reprocess honours it too.
         effective_video_retention = _self.VIDEO_RETENTION and not getattr(recording, 'keep_audio_only', False)
 
+        # Once the transcript is committed, no later step may fail or retry
+        # the job: a retry would run the transcription again (#684).
+        transcript_stored = False
+        will_auto_summarize = None
+        summary_outcome = None
+        connector = None
         try:
             current_app.logger.info(f"Starting connector-based transcription for recording {recording_id}...")
             recording.status = 'PROCESSING'
@@ -1896,10 +2132,29 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             transcription_start_time = time.time()
             db.session.commit()
 
-            # Get the active transcription connector
             from src.studio.teams_upload import transcript_connector as _studio_transcript_connector  # studio add-on: a Teams transcript sent with the upload (src/studio/teams_upload.py)
-            connector = _studio_transcript_connector(recording_id) or get_connector()  # studio add-on
-            connector_name = connector.PROVIDER_NAME
+            connector = _studio_transcript_connector(recording_id)  # studio add-on
+            from src.services import asr_config
+            try:
+                if connector is None:  # studio add-on: the transcript is there already
+                    connector, transcription_model = _resolve_transcription_connector(transcription_model)
+            except asr_config.ASRProfileUnavailable as error:
+                # The chosen model is misconfigured: a retry cannot change
+                # that, and the environment must not stand in for it.
+                current_app.logger.error(
+                    f"Recording {recording_id}: transcription model {error.profile_id} cannot be used: {error.cause}")
+                return _fail_without_retry(recording, sanitize_error_message(str(error)))
+            except Exception as error:  # noqa: BLE001
+                current_app.logger.debug(f"ASR profile resolution failed, using env connector: {error}")
+            if connector is None:
+                try:
+                    connector = get_connector()
+                except TranscriptionNotConfigured as error:
+                    # No default model is saved and the environment configures
+                    # no service: a retry cannot change that either.
+                    current_app.logger.error(f"Recording {recording_id}: {error}")
+                    return _fail_without_retry(recording, sanitize_error_message(str(error)))
+            connector_name = getattr(connector, 'PROVIDER_NAME', None) or ''
             current_app.logger.info(f"Using transcription connector: {connector_name}")
 
             # Fall back to admin default hotwords if none provided
@@ -1926,16 +2181,16 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             # after tag/folder/user and admin-default resolution.
             recording.resolved_hotwords = hotwords or None
             recording.resolved_initial_prompt = initial_prompt or None
+            # The count belongs to the transcript this run replaces.
+            recording.transcript_corrections_applied = None
             db.session.commit()
 
-            # Check transcription budget before processing
-            can_proceed, usage_pct, budget_msg = transcription_tracker.check_budget(recording.user_id)
-            if not can_proceed:
-                current_app.logger.warning(f"User {recording.user_id} exceeded transcription budget: {budget_msg}")
-                return _fail_without_retry(recording, sanitize_error_message(budget_msg))
-            elif budget_msg:
-                # Log warning but continue
-                current_app.logger.warning(budget_msg)
+            # Refused when the monthly transcription budget is used up
+            # (src/services/budget.py); a warning is logged there.
+            try:
+                budget.enforce_budget(recording.user_id, budget.TRANSCRIPTION)
+            except budget.TranscriptionBudgetExceeded as exceeded:
+                return _fail_without_retry(recording, sanitize_error_message(exceeded.message))
 
             # Handle video extraction (keep existing logic)
             actual_filepath = filepath
@@ -1943,13 +2198,34 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             actual_filename = original_filename
             audio_filepath = None  # Track temp audio extracted from video (for cleanup)
 
+            # Upload-probe facts matched to this file by the queue. They
+            # describe only ``filepath`` while it stays untouched: each
+            # consumer below re-checks the fingerprint, so extracted,
+            # converted or in-place-rewritten files are probed as before.
+            _facts = probe_facts if isinstance(probe_facts, dict) else {}
+            _facts_codec = _facts.get('codec_info')
+            known_codec_info = (
+                _facts_codec if isinstance(_facts_codec, dict)
+                and {'audio_codec', 'duration', 'has_video'} <= set(_facts_codec) else None)
+            known_duration = _facts.get('duration')
+            known_mp3_estimated = _facts.get('mp3_duration_is_estimated')
+
+            def _facts_describe(path):
+                return (
+                    known_codec_info is not None and path == filepath
+                    and probe_stat_matches(
+                        (_facts.get('probe_size'), _facts.get('probe_mtime_ns')),
+                        path, local_copy=bool(_facts.get('local_copy', True))))
+
             # Use codec detection to check if file is a video
             try:
-                is_video = is_video_file(filepath, timeout=10)
+                is_video = is_video_file(
+                    filepath, timeout=10,
+                    codec_info=known_codec_info if _facts_describe(filepath) else None)
                 if is_video:
-                    current_app.logger.info(f"Video detected for recording {recording_id} ({loggable_path(original_filename)})")
+                    current_app.logger.info(f"Video detected for recording {recording_id} ({loggable_path(filepath, recording_id)})")
             except FFProbeError as e:
-                current_app.logger.warning(f"Failed to probe the file of recording {recording_id} ({loggable_path(original_filename)}): {loggable_error(e, original_filename, filepath)}. Falling back to MIME type detection.")
+                current_app.logger.warning(f"Failed to probe the file of recording {recording_id} ({loggable_path(filepath, recording_id)}): {loggable_error(e, filepath, original_filename, recording_id=recording_id)}. Falling back to MIME type detection.")
                 video_mime_types = [
                     'video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/webm',
                     'video/avi', 'video/x-ms-wmv', 'video/3gpp'
@@ -1958,6 +2234,14 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                     actual_content_type.startswith('video/') or
                     actual_content_type in video_mime_types
                 )
+                if not is_video and not mime_type:
+                    # No type was stored and the name gave none that says
+                    # video (.mkv, .wmv, .flv and .m4v have no guess). The
+                    # extensions of the upload check decide then; .webm is
+                    # left out, since a browser recording is audio in WebM.
+                    from src.services.recording_ingestion import VIDEO_EXTENSIONS
+                    extension = os.path.splitext(original_filename or '')[1].lower()
+                    is_video = extension in VIDEO_EXTENSIONS and extension != '.webm'
 
             if is_video and effective_video_retention:
                 # The retained video is what the browser plays: a fragmented
@@ -1998,13 +2282,12 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             if extracted_duration and extracted_duration > 0:
                                 recording.audio_duration_seconds = float(extracted_duration)
                         except Exception as duration_err:
-                            current_app.logger.warning(f"Could not determine extracted audio duration for recording {recording.id}: {duration_err}")
+                            current_app.logger.warning(f"Could not determine extracted audio duration for recording {recording.id}: {loggable_error(duration_err, audio_filepath, recording_id=recording.id)}")
                         db.session.commit()
                         current_app.logger.info(f"Video retained (media path unchanged), temp audio extracted: {loggable_path(audio_filepath)}")
                     except Exception as e:
-                        current_app.logger.error(f"Failed to extract audio from video: {str(e)}")
-                        recording.status = 'FAILED'
-                        recording.error_message = sanitize_error_message(f"Audio extraction failed: {str(e)}")
+                        current_app.logger.error(f"Failed to extract audio from video: {loggable_error(e, filepath, recording_id=recording_id)}")
+                        mark_failed(recording, _extraction_failure_text(e))
                         db.session.commit()
                         raise
                 else:
@@ -2039,7 +2322,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                                 if extracted_duration and extracted_duration > 0:
                                     recording.audio_duration_seconds = float(extracted_duration)
                             except Exception as duration_err:
-                                current_app.logger.warning(f"Could not determine extracted audio duration for recording {recording.id}: {duration_err}")
+                                current_app.logger.warning(f"Could not determine extracted audio duration for recording {recording.id}: {loggable_error(duration_err, audio_filepath, recording_id=recording.id)}")
                             db.session.commit()
                             current_app.logger.info(f"Audio extracted and stored: {loggable_locator(stored_audio.locator)}")
 
@@ -2051,8 +2334,9 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                                     current_app.logger.warning(f"Failed to delete original source after audio extraction: {loggable_error(cleanup_err, old_audio_locator)}")
                         except Exception:
                             # Do NOT persist temporary extracted path in DB. Keep previous locator and continue
-                            # processing with the local extracted file for this job only.
-                            recording.mime_type = audio_mime_type
+                            # processing with the local extracted file for this job only. The type is
+                            # left alone too: when the upload was refused, the stored file is still the
+                            # video, and the type is what the player and the downloads go by.
                             db.session.commit()
                             current_app.logger.warning(
                                 "Failed to persist extracted audio via storage layer; keeping previous recording.audio_path and continuing with temporary local file",
@@ -2060,9 +2344,8 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             )
                         current_app.logger.info(f"Audio extracted: {loggable_path(audio_filepath)}")
                     except Exception as e:
-                        current_app.logger.error(f"Failed to extract audio from video: {str(e)}")
-                        recording.status = 'FAILED'
-                        recording.error_message = sanitize_error_message(f"Audio extraction failed: {str(e)}")
+                        current_app.logger.error(f"Failed to extract audio from video: {loggable_error(e, filepath, recording_id=recording_id)}")
+                        mark_failed(recording, _extraction_failure_text(e))
                         db.session.commit()
                         raise  # Re-raise so job queue marks the job as failed
 
@@ -2081,14 +2364,21 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             else:
                 try:
                     # Check if chunking will be needed (affects which codecs are supported)
+                    chunking_kwargs = {}
+                    if _facts_describe(actual_filepath) and known_duration is not None:
+                        chunking_kwargs['known_duration'] = known_duration
                     needs_chunking_check = (
                         chunking_service and
-                        chunking_service.needs_chunking(actual_filepath, False, connector_specs)
+                        chunking_service.needs_chunking(
+                            actual_filepath, False, connector_specs, **chunking_kwargs)
                     )
 
                     conversion_result = convert_if_needed(
                         filepath=actual_filepath,
                         original_filename=actual_filename,
+                        codec_info=known_codec_info if _facts_describe(actual_filepath) else None,
+                        mp3_estimated=(
+                            known_mp3_estimated if _facts_describe(actual_filepath) else None),
                         needs_chunking=needs_chunking_check,
                         is_asr_endpoint=False,  # Using connector architecture
                         delete_original=False,  # Keep original, we may need it for retry
@@ -2105,10 +2395,10 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                         actual_content_type = conversion_result.mime_type
                         actual_filename = os.path.basename(converted_filepath)
                 except (FFmpegError, FFmpegNotFoundError) as conv_error:
-                    current_app.logger.error(f"Audio conversion failed: {conv_error}")
+                    current_app.logger.error(f"Audio conversion failed: {loggable_error(conv_error, actual_filepath, recording_id=recording_id)}")
                     raise  # Let the job fail - can't process this file
                 except Exception as e:
-                    current_app.logger.warning(f"Could not validate/convert audio: {e}, proceeding with original file")
+                    current_app.logger.warning(f"Could not validate/convert audio: {loggable_error(e, actual_filepath, recording_id=recording_id)}, proceeding with original file")
 
             # Determine if we should diarize
             if diarize is None:
@@ -2136,11 +2426,22 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                 current_app.logger.info(_connector_specs_log(connector_specs))
 
                 if chunking_service:
-                    should_chunk = chunking_service.needs_chunking(actual_filepath, False, connector_specs)
+                    chunking_kwargs = {}
+                    if _facts_describe(actual_filepath) and known_duration is not None:
+                        chunking_kwargs['known_duration'] = known_duration
+                    should_chunk = chunking_service.needs_chunking(
+                        actual_filepath, False, connector_specs, **chunking_kwargs)
                     current_app.logger.info(f"Chunking decision: should_chunk={should_chunk}")
                 else:
                     should_chunk = False
                     current_app.logger.warning("Chunking service is disabled (ENABLE_CHUNKING=false or service not initialized)")
+
+            # Snapshot the owner's rules before calling ASR. They are never
+            # part of a provider request, a prompt or another user's settings.
+            # With the administrator's switch off, the saved rules are kept and not read.
+            corrections = None
+            if _self.TRANSCRIPT_CORRECTIONS:
+                corrections = db.session.query(User.transcription_corrections).filter_by(id=recording.user_id).scalar()
 
             # Retry loop for handling format/codec errors with MP3 conversion
             max_attempts = 2
@@ -2149,8 +2450,10 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             # 'transcribing' is the stage of a transcription job until its
             # worker reports another one, so nothing is written here.
             job = job_control.current()
+            identified_speakers = set()
             for attempt in range(max_attempts):
                 try:
+                    segmented = False
                     # A safe point: nothing was sent to the service yet.
                     job.check_cancel()
                     if should_chunk:
@@ -2165,6 +2468,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             initial_prompt=initial_prompt,
                             transcription_model=transcription_model,
                             task_scope=f"speakr-{recording.id}" if recording else None,
+                            allow_local_embeddings=True,
                         )
                         # A safe point: the result is dropped, nothing of it is stored.
                         job.check_cancel()
@@ -2175,7 +2479,10 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                         # Handle result based on type (TranscriptionResponse for diarized, string for plain)
                         if hasattr(chunk_result, 'segments') and chunk_result.segments and chunk_result.has_diarization():
                             # Diarized response - store with segments for click-to-seek and speaker identification
+                            segmented = True
                             recording.transcription = chunk_result.to_storage_format()
+                            identified_speakers = {seg.identified_speaker for seg in chunk_result.segments
+                                                   if getattr(seg, 'identified_speaker', None)}
                             current_app.logger.info(f"Chunked diarized transcription completed: {len(chunk_result.text)} characters, {len(chunk_result.segments)} segments")
                         else:
                             # Plain text response
@@ -2184,10 +2491,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             current_app.logger.info(f"Chunked transcription completed: {len(transcription_text)} characters")
                     else:
                         # Build the transcription request for single file
-                        funasr_active = bool(
-                            recording
-                            and get_registry().get_active_connector_name() == 'funasr'
-                        )
+                        funasr_active = bool(recording and connector_name == 'funasr')
                         if funasr_active:
                             from src.services.transcription.connectors.alibaba_funasr import (
                                 cleanup_funasr_staging,
@@ -2258,38 +2562,22 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             # The labels are normalized to SPEAKER_NN in the
                             # response itself, so the embeddings stored below
                             # carry the same keys as the segments.
+                            segmented = True
                             recording.transcription = response.to_storage_format()
+                            identified_speakers = {seg.identified_speaker for seg in response.segments
+                                                   if getattr(seg, 'identified_speaker', None)}
+                            if should_diarize and not getattr(response, 'speaker_embeddings', None):
+                                from src.services.local_voice_embeddings import extract
+                                local = extract([(actual_filepath, response.segments)], job)
+                                if local:
+                                    response.speaker_embeddings_space_id, vectors = local
+                                    response.speaker_embeddings = vectors[0]
                             current_app.logger.info(f"Transcription completed with {len(response.segments)} segments and {len(response.speakers or [])} speakers")
                         else:
                             # Store as plain text (ensure it's a string)
                             transcription_text = response.text if isinstance(response.text, str) else ''
                             recording.transcription = transcription_text
                             current_app.logger.info(f"Transcription completed: {len(transcription_text)} characters")
-
-                        # Replace speaker embeddings on every successful
-                        # transcription. Embeddings are keyed to THIS run's
-                        # speaker labels, so an earlier run's embeddings go stale
-                        # when the transcript is re-derived; clearing them when
-                        # the new response has none prevents a prior connector's
-                        # embeddings from driving voice matches after reprocessing
-                        # with an embedding-less connector.
-                        recording.speaker_embeddings = response.speaker_embeddings or None
-                        if recording.speaker_embeddings:
-                            current_app.logger.info(f"Stored speaker embeddings for speakers: {list(response.speaker_embeddings.keys())}")
-                        # The new labels are a new diarization: voice samples and
-                        # the label -> name map of the previous run no longer
-                        # apply, and the embeddings carry the backend's space.
-                        # A recording deleted during the ASR call cannot be
-                        # updated, and an id a new upload received belongs to
-                        # that upload (#597); stop here and leave the job to
-                        # the runner.
-                        _stop_if_recording_replaced(recording_id, loaded_created_at)
-                        try:
-                            from src.services.voice_profiles import current_space_id, forget_recording_samples
-                            forget_recording_samples(recording)
-                            recording.speaker_embeddings_space_id = current_space_id() if recording.speaker_embeddings else None
-                        except Exception as vp_err:
-                            current_app.logger.warning(f"Could not reset voice samples for recording {recording_id}: {vp_err}")
 
                     # If we reach here, transcription succeeded
                     break
@@ -2335,13 +2623,23 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                                 )
                                 continue  # Retry with converted file
                             except (FFmpegError, FFmpegNotFoundError) as conv_error:
-                                current_app.logger.error(f"Failed to convert to MP3: {conv_error}")
+                                current_app.logger.error(f"Failed to convert to MP3: {loggable_error(conv_error, actual_filepath, recording_id=recording_id)}")
                                 # Fall through to raise original error
                         else:
                             current_app.logger.warning(f"File is already MP3 but still getting format error")
 
                     # Not a format error or already retried - propagate the error
                     raise
+
+            # Run once on the final merged text, outside provider retries and
+            # before speaker labelling, the summary and indexing read it.
+            if corrections:
+                from src.services.transcript_corrections import correct_transcript
+                recording.transcription, corrected = correct_transcript(
+                    recording.transcription, corrections, segmented=segmented)
+                # The wording was changed before it was saved: the number of
+                # replacements is kept with the recording and shown with its details.
+                recording.transcript_corrections_applied = corrected or None
 
             # Persist/correct audio duration cache when we have local access during processing.
             # Prefer the original job input path for billing consistency, but fall back to the
@@ -2365,7 +2663,10 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             and os.path.exists(actual_filepath)):
                         duration_probe_candidates.append(actual_filepath)
                     for candidate_path in duration_probe_candidates:
-                        cached_audio_duration = chunking_service.get_audio_duration(candidate_path)
+                        if known_duration is not None and _facts_describe(candidate_path):
+                            cached_audio_duration = known_duration
+                        else:
+                            cached_audio_duration = chunking_service.get_audio_duration(candidate_path)
                         if cached_audio_duration and cached_audio_duration > 0:
                             recording.audio_duration_seconds = float(cached_audio_duration)
                             break
@@ -2396,6 +2697,12 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                 except OSError:
                     pass  # Best effort cleanup
 
+            # The recording may be gone, or its id given to a new upload, by
+            # the time the ASR service answers. Checked here for the single
+            # and the chunked call, before anything of the result, a failure
+            # for an empty one or the usage is stored (#746).
+            _check_recording_before_commit(recording_id, loaded_created_at)
+
             # A transcription that came back empty is a failure, not a finished
             # recording (#406): marked COMPLETED it would pass unnoticed in a
             # batch. Not retried, since silence would come back empty again.
@@ -2405,11 +2712,31 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                 recording.transcription = None
                 return _fail_without_retry(recording, EMPTY_TRANSCRIPT_MESSAGE)
 
+            # Both paths can reuse a label for a different voice. Once the
+            # recording and the transcript have been checked, retire the old
+            # samples and keep only embeddings from this run. A plain chunk
+            # merge returns a string.
+            result = chunk_result if should_chunk else response
+            recording.speaker_embeddings = getattr(result, 'speaker_embeddings', None) or None
+            local_space = getattr(result, 'speaker_embeddings_space_id', None)
+            recording.speaker_embeddings_space_id = (
+                local_space if recording.speaker_embeddings and isinstance(local_space, int) else None)
+            if recording.speaker_embeddings:
+                current_app.logger.info(f"Stored speaker embeddings for speakers: {list(recording.speaker_embeddings)}")
+            try:
+                from src.services.voice_profiles import current_space_id, forget_recording_samples
+                forget_recording_samples(recording)
+                if recording.speaker_embeddings and recording.speaker_embeddings_space_id is None:
+                    recording.speaker_embeddings_space_id = current_space_id()
+            except Exception as vp_err:
+                current_app.logger.warning(f"Could not reset voice samples for recording {recording_id}: {vp_err}")
+
             # Calculate and save transcription duration
             transcription_end_time = time.time()
             recording.transcription_duration_seconds = int(transcription_end_time - transcription_start_time)
 
             db.session.commit()
+            transcript_stored = True
             current_app.logger.info(f"Transcription completed in {recording.transcription_duration_seconds}s")
 
             # Record transcription usage for billing/budgeting
@@ -2448,16 +2775,38 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                 current_app.logger.warning(f"Failed to record transcription usage: {usage_err}")
 
             _stop_if_recording_replaced(recording_id, loaded_created_at)
+            job.check_access()
+
+            # Names the transcription service gave are participants, as the
+            # names of the labelling below are. The labelling writes the
+            # field again when it names a further speaker.
+            if identified_speakers:
+                try:
+                    from src.services.speaker import participants_from_segments
+                    recording.participants = participants_from_segments(json.loads(recording.transcription))
+                    db.session.commit()
+                except Exception as participants_err:
+                    db.session.rollback()
+                    current_app.logger.warning(
+                        f"Failed to list the named speakers of recording {recording.id} as participants: {participants_err}")
 
             # Apply opt-in speaker labelling. Voice embeddings are the preferred
             # path; when the recording has none (an embedding-less connector, or
-            # a chunked file whose embeddings were dropped) we fall back to a
+            # a chunked file whose chunks came without embeddings or were merged
+            # with match_speakers_across_chunks off) we fall back to a
             # contextual LLM match constrained to the user's saved speaker names.
             # The branch is per recording, not per connector, so it also covers
             # embedding-capable connectors that happened to return none.
+            # Vectors computed on this server belong to a service that returns
+            # none: the voices are matched first, and the speakers that got no
+            # voice match are labelled from the context, as they were before
+            # the vectors existed.
             label_user = db.session.get(User, recording.user_id)
             if label_user and label_user.auto_speaker_labelling:
+                contextual_labelling = not recording.speaker_embeddings
+                voice_matched = set()
                 if recording.speaker_embeddings:
+                    contextual_labelling = isinstance(local_space, int)
                     try:
                         from src.services.speaker_embedding_matcher import (
                             apply_auto_speaker_labels,
@@ -2473,6 +2822,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             current_app.logger.debug(f"Auto-matched speakers: {speaker_map}")
                             if apply_speaker_names_to_transcription(recording, speaker_map):
                                 current_app.logger.info(f"Applied speaker names to transcription")
+                                voice_matched = set(speaker_map.values())
                                 updated_count = update_speaker_profiles_from_recording(recording, speaker_map, label_user)
                                 if updated_count > 0:
                                     current_app.logger.info(f"Updated {updated_count} speaker profiles with new embeddings")
@@ -2483,11 +2833,14 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                     except Exception as auto_label_err:
                         # Don't fail transcription if auto-labelling fails
                         current_app.logger.warning(f"Failed to apply embedding speaker labelling: {auto_label_err}")
-                else:
+                if contextual_labelling:
                     try:
                         from src.services.speaker_identification import apply_contextual_auto_labels
                         current_app.logger.info(f"Applying contextual auto speaker labelling for recording {recording.id}")
-                        contextual_map = apply_contextual_auto_labels(recording, label_user)
+                        # A speaker named by voice keeps the name, as a speaker
+                        # named by the transcription service does.
+                        contextual_map = apply_contextual_auto_labels(
+                            recording, label_user, identified_speakers | voice_matched)
                         if not contextual_map:
                             current_app.logger.info(f"No saved speaker matched recording {recording.id} contextually")
                     except Exception as auto_label_err:
@@ -2496,15 +2849,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                         # fails the transcription.
                         current_app.logger.warning(f"Failed to apply contextual speaker labelling: {auto_label_err}")
 
-            # Check if auto-summarization is disabled (admin setting or user preference)
-            admin_setting = SystemSetting.get_setting('disable_auto_summarization', False)
-            admin_disabled = admin_setting if isinstance(admin_setting, bool) else str(admin_setting).lower() == 'true'
-            user = db.session.get(User, recording.user_id)
-            user_disabled = user and user.auto_summarization is False
-            # Without an LLM client there is no summary step: the title step
-            # finishes the recording (it stayed PROCESSING before, #412).
-            no_client = client is None
-            will_auto_summarize = not admin_disabled and not user_disabled and not no_client
+            will_auto_summarize, reason = _auto_summary_decision(recording)
 
             # Generate title immediately. A cancel from here on keeps the
             # transcript, which is complete, and skips the title and the summary.
@@ -2520,25 +2865,16 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             if not will_auto_summarize:
                 # generate_title_task has already finished the recording
                 # (finish_processing: status, auto-shares, export, Inquire chunks).
-                reason = "admin setting" if admin_disabled else ("user preference" if user_disabled else "no LLM client")
                 current_app.logger.info(f"Auto-summarization disabled ({reason}), skipping summary for recording {recording_id}")
             else:
-                # Auto-generate summary for all recordings
-                current_app.logger.info(f"Auto-generating summary for recording {recording_id}")
-                from src.services.error_classification import SummaryStepFailed
+                # The summary is a job of its own on the summary workers
+                # (D#663): this worker is free for the next transcription.
+                # The recording stays SUMMARIZING, its transcript readable,
+                # until that job has finished it.
                 _stop_if_recording_replaced(recording_id, loaded_created_at)
                 job.check_cancel()
-                try:
-                    generate_summary_only_task(app_context, recording_id)
-                except SummaryStepFailed as summary_err:
-                    # The transcript is saved, so the transcription job still
-                    # completes; the recording stays FAILED with the summary
-                    # error, and a summary reprocess recovers it (#583).
-                    log_failure(current_app.logger, logging.ERROR,
-                                f"Auto-summary failed for recording {recording_id}; transcript kept", summary_err)
-                    from src.services.webhook_dispatch import emit_summary_result
-                    emit_summary_result(db.session.get(Recording, recording_id), ok=False,
-                                        error=summary_err.stored_summary)
+                summary_outcome = queue_auto_summary(recording_id)
+                current_app.logger.info(f"Summary of recording {recording_id} queued on the summary workers")
 
             # Auto-translation: admin setting prevails over the user preference.
             # Both must allow it; the recording status stays untouched.
@@ -2575,6 +2911,8 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             except Exception as auto_translate_err:
                 current_app.logger.warning(f"Auto-translation trigger failed for recording {recording_id}: {auto_translate_err}")
 
+            return summary_outcome
+
         except job_control.JobCanceled:
             # Not a failure: nothing pending is written, the derived temp
             # files go, and the job queue puts the recording back.
@@ -2583,28 +2921,45 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             current_app.logger.info(f"Transcription of recording {recording_id} stopped: its job was canceled")
             raise
         except Exception as e:
-            db.session.rollback()
-            if isinstance(e, RecordingDeletedDuringJob) or _recording_deleted(recording_id, loaded_created_at):
+            try:
+                db.session.rollback()
+                deleted = isinstance(e, RecordingDeletedDuringJob) or _recording_deleted(recording_id, loaded_created_at)
+            except Exception:
+                if not transcript_stored:
+                    raise
+                deleted = False
+            if deleted:
                 # Not a failure: the runner drops the job (#531).
                 current_app.logger.info(f"Recording {recording_id} was deleted during transcription; stopping")
                 raise
+            if transcript_stored:
+                # A step after the transcript failed (a database timeout in
+                # the title step, for example). A retry would transcribe the
+                # audio again, so the job completes and the recording is
+                # finished as far as it can be (#684).
+                _remove_derived_temp_files(filepath, locals().get('converted_filepath'), locals().get('audio_filepath'))
+                log_failure(current_app.logger, logging.ERROR,
+                            f"A step after the transcript failed for recording {recording_id}; "
+                            f"the transcript is kept and not transcribed again", e, traceback=True)
+                return _finish_after_post_transcript_failure(recording_id, will_auto_summarize, summary_outcome)
             error_msg = str(e)
             error_type = type(e).__name__
             log_failure(current_app.logger, logging.ERROR,
                         f"Connector transcription FAILED for recording {recording_id}", e, traceback=True)
 
-            # Handle timeout errors specifically - log the configured timeout for debugging
+            # Handle timeout errors specifically - log the configured timeout
+            # for debugging. Only reached before the transcript was stored, so
+            # a later timeout (database, LLM) is not reported as one of the
+            # transcription connector (#684).
             if "timed out" in error_msg.lower() or "timeout" in error_msg.lower() or "Timeout" in error_type:
                 try:
-                    from src.services.transcription import get_registry
-                    registry = get_registry()
-                    # Get timeout from connector config if available
-                    connector_timeout = getattr(registry.get_active_connector(), 'timeout', None)
+                    connector_timeout = getattr(connector, 'timeout', None)
                     if connector_timeout:
                         current_app.logger.error(f"Timeout details - configured connector timeout: {connector_timeout}s")
                     else:
                         # Fall back to database/env setting
-                        asr_timeout = SystemSetting.get_setting('asr_timeout_seconds', 1800)
+                        from src.utils import system_settings
+                        asr_timeout = system_settings.get('asr_timeout_seconds')
                         current_app.logger.error(f"Timeout details - configured timeout: {asr_timeout}s")
                 except Exception:
                     pass  # Don't fail the error handling if we can't get timeout info
@@ -2624,7 +2979,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             raise
 
 
-def transcribe_audio_task(app_context, recording_id, filepath, filename_for_asr, start_time, language=None, min_speakers=None, max_speakers=None, tag_id=None, hotwords=None, initial_prompt=None, transcription_model=None):
+def transcribe_audio_task(app_context, recording_id, filepath, filename_for_asr, start_time, language=None, min_speakers=None, max_speakers=None, tag_id=None, hotwords=None, initial_prompt=None, transcription_model=None, probe_facts=None):
     """Runs the transcription and summarization in a background thread.
 
     Uses the connector-based architecture which supports:
@@ -2678,12 +3033,15 @@ def transcribe_audio_task(app_context, recording_id, filepath, filename_for_asr,
         hotwords=hotwords,
         initial_prompt=initial_prompt,
         transcription_model=transcription_model,
+        probe_facts=probe_facts,
     )
 
     # After transcription completes, calculate processing time
     with app_context:
         recording = db.session.get(Recording, recording_id)
-        if recording and recording.status in ['COMPLETED', 'FAILED']:
+        # SUMMARIZING: the summary was handed to a job of its own (D#663),
+        # and this is the time of the transcription job.
+        if recording and recording.status in TRANSCRIPTION_ENDED_STATUSES:
             end_time = datetime.utcnow()
             recording.processing_time_seconds = (end_time - start_time).total_seconds()
             db.session.commit()
@@ -2712,7 +3070,9 @@ def transcribe_incognito(filepath, original_filename, language=None, min_speaker
         dict with transcription, title, processing_time, etc.
     """
     import time
-    from src.services.transcription import get_registry, TranscriptionRequest
+    from src.services.transcription import (
+        get_connector, TranscriptionNotConfigured, TranscriptionRequest
+    )
 
     start_time = time.time()
     result = {
@@ -2731,27 +3091,50 @@ def transcribe_incognito(filepath, original_filename, language=None, min_speaker
     _incognito_derived_files = []
 
     try:
-        # Get the active connector
-        registry = get_registry()
-        connector = registry.get_active_connector()
-
-        if not connector:
-            raise Exception("No transcription connector available")
-
-        connector_specs = connector.specifications
-        connector_name = type(connector).__name__
-        incognito_log.info(f"[Incognito] Using transcription connector: {connector_name}")
-
         # The monthly transcription budget applies to an incognito request as
         # to any other. The route checks it before the upload is saved; this
         # check covers every other caller.
         if user is not None and getattr(user, 'id', None):
-            can_proceed, _usage_pct, budget_msg = transcription_tracker.check_budget(user.id)
-            if not can_proceed:
+            try:
+                budget.enforce_budget(user.id, budget.TRANSCRIPTION)
+            except budget.TranscriptionBudgetExceeded as exceeded:
                 incognito_log.warning(f"[Incognito] User {user.id} exceeded the transcription budget")
-                result['error'] = budget_msg
+                result['error'] = exceeded.message
                 result['error_code'] = 'transcription_budget_exceeded'
                 return result
+
+        # Same settings chain as an upload (#412 audit P14): request value, then
+        # ASR speaker-count env defaults, the user's defaults and the admin
+        # defaults. Incognito has no tags or folder. An empty language falls
+        # through to the user's language, as on upload ("auto" forces detection).
+        from src.services.transcription_defaults import resolve_transcription_params
+        _resolved = resolve_transcription_params(
+            None,
+            {'language': language, 'min_speakers': min_speakers, 'max_speakers': max_speakers,
+             'hotwords': hotwords, 'initial_prompt': initial_prompt,
+             'transcription_model': transcription_model},
+            tags=[], folder=None, owner=user)
+        language = _resolved['language']
+        min_speakers, max_speakers = _resolved['min_speakers'], _resolved['max_speakers']
+        hotwords, initial_prompt = _resolved['hotwords'], _resolved['initial_prompt']
+        transcription_model = _resolved['transcription_model']
+
+        # The selected connector also determines conversion, chunking and
+        # diarization. It can be the only configured connector.
+        from src.services import asr_config
+        try:
+            connector, transcription_model = _resolve_transcription_connector(transcription_model)
+        except (asr_config.ASRProfileUnavailable, TranscriptionNotConfigured):
+            raise
+        except Exception:
+            connector = None
+        if connector is None:
+            # The default connector; TranscriptionNotConfigured without one.
+            connector = get_connector()
+
+        connector_specs = connector.specifications
+        connector_name = type(connector).__name__
+        incognito_log.info(f"[Incognito] Using transcription connector: {connector_name}")
 
         # Determine mime type from the real filename, but use an anonymized
         # name (extension only) everywhere downstream: the shared conversion
@@ -2857,22 +3240,6 @@ def transcribe_incognito(filepath, original_filename, language=None, min_speaker
         # Determine diarization settings (respects ASR_DIARIZE env var)
         should_diarize = getattr(connector, 'default_diarize', connector.supports_diarization)
 
-        # Same settings chain as an upload (#412 audit P14): request value, then
-        # ASR speaker-count env defaults, the user's defaults and the admin
-        # defaults. Incognito has no tags or folder. An empty language falls
-        # through to the user's language, as on upload ("auto" forces detection).
-        from src.services.transcription_defaults import resolve_transcription_params
-        _resolved = resolve_transcription_params(
-            None,
-            {'language': language, 'min_speakers': min_speakers, 'max_speakers': max_speakers,
-             'hotwords': hotwords, 'initial_prompt': initial_prompt,
-             'transcription_model': transcription_model},
-            tags=[], folder=None, owner=user)
-        language = _resolved['language']
-        min_speakers, max_speakers = _resolved['min_speakers'], _resolved['max_speakers']
-        hotwords, initial_prompt = _resolved['hotwords'], _resolved['initial_prompt']
-        transcription_model = _resolved['transcription_model']
-
         # Normalize at the boundary — legacy values like "français" must
         # become "fr" before the connector receives them (issue #256).
         from src.utils.language import normalize_language_code
@@ -2959,6 +3326,10 @@ def transcribe_incognito(filepath, original_filename, language=None, min_speaker
         elif isinstance(e, FFmpegError):
             result['error'] = AUDIO_DECODE_FAILED_MESSAGE
             result['error_code'] = 'audio_decode_failed'
+        elif isinstance(e, TranscriptionNotConfigured):
+            # The text names the cause and holds no upstream detail.
+            result['error'] = str(e)
+            result['error_type'] = 'configuration'
         else:
             # The service's own text can carry upstream detail. The answer is
             # the plain explanation a failed job shows for a known kind of
@@ -3016,7 +3387,7 @@ def _record_incognito_transcription_usage(user, connector, audio_path, duration_
 
 def _generate_incognito_title(transcription_text, user=None):
     """Generate a title for incognito recording without database storage."""
-    if not client:
+    if not llm_config.is_configured('text'):
         return "Incognito Recording"
 
     try:
@@ -3072,7 +3443,7 @@ def generate_incognito_summary(transcription_text, user=None):
 
     Raises TokenBudgetExceeded when the user's monthly token budget is used up.
     """
-    if not client:
+    if not llm_config.is_configured('text'):
         return None
 
     try:
@@ -3175,10 +3546,14 @@ def translate_transcription_task(app_context, recording_id, user_id=None, target
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_INTERNAL_SHARING": ("enable_internal_sharing", "ENABLE_INTERNAL_SHARING", False),
-    "VIDEO_RETENTION": ("video_retention", "VIDEO_RETENTION", False),
-    "VIDEO_PASSTHROUGH_ASR": ("video_passthrough_asr", "VIDEO_PASSTHROUGH_ASR", False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_INTERNAL_SHARING',
+    'PREFIX_CACHE_OPTIMIZED_PROMPTS',
+    'TEXT_MODEL_CACHE_BREAKPOINTS',
+    'MATCH_SPEAKERS_ACROSS_CHUNKS',
+    'TRANSCRIPT_CORRECTIONS',
+    'VIDEO_RETENTION',
+    'VIDEO_PASSTHROUGH_ASR',
+)

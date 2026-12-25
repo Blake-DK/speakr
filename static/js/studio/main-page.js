@@ -1,5 +1,5 @@
 /**
- * The studio add-on on Speakr's main page (loaded by templates/studio/main_page.html).
+ * The studio add-on on Speakr's main page (imported by static/js/app.modular.js, so it is in the page's bundle).
  *
  * "What to share": before the browser asks what to share for "System audio"
  * or "Microphone + system", a short dialog says which choice records the

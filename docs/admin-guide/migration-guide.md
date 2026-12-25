@@ -22,7 +22,7 @@ Speakr now uses a **connector-based architecture** for transcription services. T
 | Deprecated Variable | Status | Migration |
 |---------------------|--------|-----------|
 | `USE_ASR_ENDPOINT=true` | Still works, logs warning | Just set `ASR_BASE_URL` instead |
-| `WHISPER_MODEL` | Still works, logs warning | Use `TRANSCRIPTION_MODEL` instead |
+| `WHISPER_MODEL` | Still works | Use `TRANSCRIPTION_MODEL` instead |
 
 ### New Environment Variables
 
@@ -36,9 +36,11 @@ Speakr now uses a **connector-based architecture** for transcription services. T
 Speakr automatically selects a connector based on your configuration:
 
 1. **Explicit selection** - If `TRANSCRIPTION_CONNECTOR` is set, use that connector
-2. **ASR mode** - If `ASR_BASE_URL` is set, use the ASR Endpoint connector
-3. **OpenAI Transcribe** - If `TRANSCRIPTION_MODEL` contains `gpt-4o`, use OpenAI Transcribe connector
-4. **Default** - Use OpenAI Whisper connector with `TRANSCRIPTION_MODEL` or `whisper-1`
+2. **FunASR** - If `ASR_BASE_URL` contains `dashscope.aliyuncs.com`, use the FunASR connector
+3. **ASR mode** - If `ASR_BASE_URL` is set, use the ASR Endpoint connector
+4. **Azure OpenAI** - If the Azure endpoint is configured (`TRANSCRIPTION_BASE_URL`), use the Azure OpenAI Transcribe connector
+5. **OpenAI Transcribe** - If `TRANSCRIPTION_MODEL` names a model of the OpenAI Transcribe connector, such as `gpt-4o-transcribe` or `gpt-transcribe`, use OpenAI Transcribe connector. Any other name, even one that contains `gpt-4o`, uses the OpenAI Whisper connector
+6. **Default** - Use OpenAI Whisper connector with `TRANSCRIPTION_MODEL` or `whisper-1`
 
 ## Migration Examples
 
@@ -55,6 +57,7 @@ ASR_RETURN_SPEAKER_EMBEDDINGS=true
 **After (New - Minimal):**
 ```bash
 ASR_BASE_URL=http://whisperx-asr:9000
+# ASR_API_KEY=the_key_of_the_service  # only when the service requires a key
 ASR_RETURN_SPEAKER_EMBEDDINGS=true
 ```
 
@@ -118,7 +121,7 @@ The new architecture makes chunking **connector-aware**:
 | Connector | Chunking Behavior |
 |-----------|-------------------|
 | **ASR Endpoint** | Handled internally—your `CHUNK_*` settings are ignored |
-| **OpenAI Transcribe** | Handled internally via `chunking_strategy=auto`—your settings are ignored |
+| **OpenAI Transcribe** | `chunking_strategy=auto` is used up to the connector duration limit; the app chunks longer files, applying the lower of that limit and your `CHUNK_*` settings |
 | **Mistral** | Handled internally—your `CHUNK_*` settings are ignored |
 | **VibeVoice** | App chunks files over ~58 minutes into ~50 minute pieces automatically |
 | **OpenAI Whisper** | Uses your `CHUNK_LIMIT` and `CHUNK_OVERLAP_SECONDS` settings |
@@ -196,6 +199,7 @@ Using WhisperX ASR Service for superior transcription and diarization:
 ```bash
 # Transcription
 ASR_BASE_URL=http://whisperx-asr:9000
+# ASR_API_KEY=the_key_of_the_service  # only when the service requires a key
 ASR_RETURN_SPEAKER_EMBEDDINGS=true
 
 # Text generation

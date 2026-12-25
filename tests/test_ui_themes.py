@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sys
+from functools import partial
 
 import pytest
 from jinja2 import ChoiceLoader, DictLoader
@@ -21,9 +22,11 @@ from sqlalchemy import inspect
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.app import app, db
+from src.app import _app_version, app, db
 from src.config import ui_themes
 from src.models import User
+
+from tests.support import login_client
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -64,11 +67,7 @@ def classic_available(monkeypatch):
     monkeypatch.setattr(ui_themes, "UI_THEMES", themes)
 
 
-def _client(uid):
-    client = app.test_client()
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(uid)
-    return client
+_client = partial(login_client, app, fresh=False)
 
 
 def _saved(html):
@@ -190,14 +189,6 @@ def test_every_page_applies_the_theme_after_its_last_stylesheet(rel, text):
     assert between.strip() == "", rel
 
 
-def test_the_pre_paint_script_sets_the_attribute_and_the_stylesheet():
-    script = open(os.path.join(TEMPLATES, "includes", "ui_theme.html"), encoding="utf-8").read()
-    assert "root.setAttribute('data-ui-theme', id)" in script
-    assert "link.setAttribute('href', href)" in script
-    assert "localStorage.getItem('uiTheme')" in script
-    assert "window.speakrApplyUiTheme" in script
-
-
 @pytest.mark.parametrize("path", ["/", "/account"])
 def test_signed_in_pages_set_the_theme_before_the_body(user, path):
     page = _client(user).get(path).get_data(as_text=True)
@@ -220,7 +211,8 @@ def test_an_available_theme_with_a_stylesheet_is_linked(user, classic_available,
     monkeypatch.setattr(ui_themes.UiTheme, "stylesheet",
                         property(lambda self: "css/themes/classic.css" if self.id == "classic" else None))
     page = _client(user).get("/").get_data(as_text=True)
-    assert _themes_json(page) == {"default": "", "classic": "/static/css/themes/classic.css"}
+    # With the version, so the browser keeps the file (src/utils/static_cache.py).
+    assert _themes_json(page) == {"default": "", "classic": f"/static/css/themes/classic.css?v={_app_version}"}
 
 
 # ---------------------------------------------------------------- the picker

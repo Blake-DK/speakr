@@ -18,9 +18,13 @@ speaker names and profiles, and the job list. Viewer-keyed state (star,
 inbox, archive, an administrator's own notes on a recording) stays the
 viewer's.
 
-has_recording_access also answers for API v1, so an administrator's API token
-reaches as far as the administrator does (STUDIO.md, "An administrator acts as
-the owner").
+For a recording the rule is one question, ``may``, asked by Speakr's own access
+module (src/services/recording_access.py) for every effect of its table: OWNERS_EFFECTS
+is what the administrator may cause, OWNERS_ALONE what they may not. An effect
+upstream adds is in neither until somebody decides, and is refused meanwhile
+(tests/studio/test_admin_owner.py fails until then). Speakr asks the same table
+for API v1, so an administrator's API token reaches as far as the administrator
+does, within its scopes (STUDIO.md, "An administrator acts as the owner").
 
 STUDIO_ADMINS_SEE_RECORDINGS (src/studio/admin_access.py) is separate: it makes
 every administrator a member of every project's Speakr group. With this
@@ -29,12 +33,29 @@ setting on that membership is no longer needed for access.
 
 import os
 
+from src.services import recording_access as effects
+
 SETTING = 'STUDIO_ADMINS_AS_OWNERS'
 _OFF = ('0', 'false', 'no', 'off')
 
 
 def enabled():
     return os.environ.get(SETTING, '').strip().lower() not in _OFF
+
+
+# What an administrator may cause on another person's recording as its owner could.
+OWNERS_EFFECTS = frozenset({
+    effects.VIEW, effects.PLAY, effects.ASK_MODEL, effects.OWN_STATE, effects.PERSONAL_TAG,
+    effects.EDIT, effects.DELETE_EVENT, effects.REPROCESS, effects.RESET, effects.SEE_TRIM, effects.TRIM,
+    effects.SEE_SHARES, effects.SHARE_USER, effects.KEEPING, effects.ADD_FILE, effects.REMOVE_FILE,
+    effects.INDEX, effects.DELETE_AUDIO, effects.DELETE,
+})
+# What stays the owner's (and, as upstream has it, an editor's or the maker's of a share, a link or a job).
+OWNERS_ALONE = frozenset({
+    effects.NAME_SPEAKERS, effects.ORDER_TAGS, effects.GROUP_TAG, effects.SHARE_GROUP, effects.UNSHARE_GROUP,
+    effects.MOVE, effects.MERGE, effects.PUBLIC_LINK, effects.CHANGE_LINK, effects.CHANGE_SHARE,
+    effects.LOWER_SHARE, effects.OWN_JOB, effects.END_JOB,
+})
 
 
 def is_admin(user):
@@ -52,6 +73,12 @@ def acts_as_owner(user, owner_id):
 def on_recording(user, recording):
     """acts_as_owner for a recording (None: False)."""
     return recording is not None and acts_as_owner(user, getattr(recording, 'user_id', None))
+
+
+def may(user, recording, effect):
+    """Whether this administrator may cause effect (src/services/recording_access.py) on another
+    person's recording. False means only that this rule does not allow it: a share may."""
+    return effect in OWNERS_EFFECTS and on_recording(user, recording)
 
 
 def page_flags(rec_dict, recording, user, owner=None):
@@ -75,25 +102,20 @@ def page_flags(rec_dict, recording, user, owner=None):
     return rec_dict
 
 
-def refuses_speakers(user, recording):
-    """Speaker names and profiles stay the owner's: an administrator acting as the owner is refused."""
-    return on_recording(user, recording)
-
-
-def project_folder_of(folder):
-    """The studio project whose folder this is, or None."""
+def uploads_into(user, folder):
+    """Whether an administrator may put a new recording of their own into this folder: the folder of
+    somebody else's project (its owner may, and so may the administrator)."""
     from src.studio.models import StudioProject
-    return StudioProject.query.filter_by(folder_id=folder.id).first() if folder is not None else None
+    return (folder is not None and acts_as_owner(user, folder.user_id)
+            and StudioProject.query.filter_by(folder_id=folder.id).first() is not None)
 
 
-def from_others(user, accessible_ids, show_shared):
-    """The ids the main list starts from: for an administrator acting as the owner, "From others"
-    (shared=true) holds every recording that has an owner and is not theirs; the default list stays
-    their own and what is shared with them."""
+def from_others(user, show_shared, listed):
+    """The SQL condition on Recording the main list starts from: ``listed``, Speakr's own, and for an
+    administrator acting as the owner every recording that has an owner under "From others"
+    (shared=true, which then leaves their own out). The default list stays their own and what is
+    shared with them."""
     if not show_shared or not enabled() or not is_admin(user):
-        return accessible_ids
-    from src.database import db
+        return listed
     from src.models import Recording
-    others = {rid for (rid,) in db.session.query(Recording.id).filter(
-        Recording.user_id.isnot(None), Recording.user_id != user.id)}
-    return list(set(accessible_ids) | others)
+    return Recording.user_id.isnot(None)

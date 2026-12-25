@@ -7,6 +7,8 @@ import * as IncognitoStorage from '../db/incognito-storage.js';
 import { matchTagsByLabelName } from '../utils/label-links.js';
 import { confirmDialog } from '../utils/dialogs.js';
 import { realSpeakers } from '../utils/speaker-labels.js';
+import { isValidDateInput } from '../utils/date-filter.js';
+import { isInProgressStatus } from '../utils/recording-status.js';
 
 // Guarded: the module can run before i18n.js has loaded.
 const t = (key, params) => (window.i18n ? window.i18n.t(key, params) : key);
@@ -21,7 +23,7 @@ export function useRecordings(state, utils, reprocessComposable) {
         filterFolder, includeChildFolders, sortBy,
         availableTags, availableSpeakers, availableFolders, selectedTagIds, uploadLanguage, uploadMinSpeakers, uploadMaxSpeakers, uploadHotwords, uploadInitialPrompt,
         useAsrEndpoint, connectorSupportsDiarization, globalError, uploadQueue, isProcessingActive, currentView, showUploadModal, uploadDeepLinkPending, labelDeepLinkPending,
-        isMobileScreen, isSidebarCollapsed, isRecording, audioBlobURL, windowWidth,
+        isMobileScreen, isSidebarCollapsed, isRecording, audioBlobURL,
         speakerColorMap,
         // Incognito mode
         incognitoRecording
@@ -34,6 +36,52 @@ export function useRecordings(state, utils, reprocessComposable) {
     // endpoint. Reused by the sidebar list (loadRecordings) and by the merge
     // picker's server-side search so neither downloads the whole list. Only
     // non-empty params are sent. Returns { recordings, pagination }.
+    //
+    // Both fetches below revalidate with the ETag the server sent. The cache
+    // keeps the response text, never an object the app can reach: every 200
+    // and every 304 parses a new object. The app changes what it is handed
+    // (an upload is put at the top of the list, a title or the notes are
+    // edited in place), and none of that may come back on the next 304.
+    // cache: 'no-store' keeps the answers out of the browser's HTTP cache;
+    // the If-None-Match header is this code's own, so the 304 arrives here.
+    const MAX_PAGE_ETAGS = 50;
+    const MAX_DETAIL_ETAGS = 20;
+    // The details hold whole transcripts: their texts together stay under
+    // this many characters, and a longer one is not kept at all.
+    const MAX_DETAIL_CHARS = 8 * 1024 * 1024;
+    const rememberEtag = (map, key, entry, limit, maxChars = Infinity) => {
+        map.delete(key);
+        if (!entry || entry.text.length > maxChars) return;
+        map.set(key, entry);
+        const chars = () => {
+            let total = 0;
+            for (const kept of map.values()) total += kept.text.length;
+            return total;
+        };
+        while (map.size > limit || chars() > maxChars) map.delete(map.keys().next().value);
+    };
+    // Returns { response, data }. data is a new object on a 304 and on a 200
+    // with an ETag; otherwise it is null and the caller reads the response.
+    const fetchRevalidated = async (url, map, key, limit, maxChars) => {
+        const cached = map.get(key);
+        const options = { cache: 'no-store' };
+        if (cached) options.headers = { 'If-None-Match': cached.etag };
+        const response = await fetch(url, options);
+        if (response.status === 304 && cached) {
+            rememberEtag(map, key, cached, limit, maxChars);
+            return { response, data: JSON.parse(cached.text) };
+        }
+        const etag = response.ok ? response.headers?.get?.('ETag') : null;
+        if (!etag || typeof response.text !== 'function') {
+            rememberEtag(map, key, null, limit);
+            return { response, data: null };
+        }
+        const text = await response.text();
+        const data = JSON.parse(text);
+        rememberEtag(map, key, { etag, text }, limit, maxChars);
+        return { response, data };
+    };
+    const pageEtags = new Map();
     const fetchRecordingsPage = async (params = {}) => {
         const qs = new URLSearchParams();
         Object.entries(params).forEach(([k, v]) => {
@@ -45,19 +93,34 @@ export function useRecordings(state, utils, reprocessComposable) {
             const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
             if (zone) qs.set('tz', zone);
         } catch (e) { /* the account timezone applies */ }
-        const response = await fetch(`/api/recordings?${qs.toString()}`);
+        const url = `/api/recordings?${qs.toString()}`;
+        const { response, data: revalidated } = await fetchRevalidated(url, pageEtags, url, MAX_PAGE_ETAGS);
+        if (revalidated) return revalidated;
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || t('errors.loadRecordingsFailed'));
         return data;
     };
 
+    // Full detail of one recording, revalidated with its weak ETag. A 304
+    // reuses the last full body instead of downloading the transcript again.
+    const detailEtags = new Map();
+    const fetchRecordingDetail = async (id) => {
+        const { response, data } = await fetchRevalidated(
+            `/api/recordings/${id}`, detailEtags, String(id), MAX_DETAIL_ETAGS, MAX_DETAIL_CHARS);
+        if (data) return data;
+        if (!response.ok) return null;
+        return await response.json();
+    };
+
+    // Only the latest load may change the list: the answer to an older search
+    // can arrive after the answer to a newer one.
+    let loadCount = 0;
+    let firstListLoaded = false;
     const loadRecordings = async (page = 1, append = false, searchQueryParam = '') => {
+        const load = ++loadCount;
         globalError.value = null;
-        if (!append) {
-            isLoadingRecordings.value = true;
-        } else {
-            isLoadingMore.value = true;
-        }
+        isLoadingRecordings.value = !append;
+        isLoadingMore.value = append;
 
         try {
             const data = await fetchRecordingsPage({
@@ -77,6 +140,8 @@ export function useRecordings(state, utils, reprocessComposable) {
                 include_children: (includeChildFolders && includeChildFolders.value
                     && filterFolder && filterFolder.value && filterFolder.value !== 'none') ? 'true' : '',
             });
+
+            if (load !== loadCount) return;
 
             const recordingsList = data.recordings;
             const pagination = data.pagination;
@@ -103,27 +168,22 @@ export function useRecordings(state, utils, reprocessComposable) {
             if (append) {
                 recordings.value = [...recordings.value, ...recordingsList];
             } else {
-                recordings.value = recordingsList;
-                // Arriving via /label/<name> means the user asked for the
-                // list of that label, not for a recording. Auto-selecting the
-                // last viewed one here would open the detail view and rewrite
-                // the address bar to /recordings/<id>, losing the label link.
-                // Consume the one-shot flag so later loads behave normally.
-                if (labelDeepLinkPending && labelDeepLinkPending.value) {
-                    labelDeepLinkPending.value = false;
-                } else {
+                // The open recording stays the same object in the list, so that
+                // an edit of its title, date or participants shows in both.
+                const open = selectedRecording.value;
+                recordings.value = recordingsList.map(r => (open && r.id === open.id ? open : r));
+                // The last viewed recording is opened once, with the first
+                // list of the page. A later load (a search, a filter, a
+                // finished job) never selects: that would act as a click, and
+                // offer to discard a recording in progress. A label or
+                // recording link asks for something else than the last one.
+                const first = !firstListLoaded;
+                firstListLoaded = true;
+                const uploadOpen = showUploadModal.value && !uploadDeepLinkPending?.value;
+                if (first && !labelDeepLinkPending?.value && !open && !uploadOpen && !hasUnsavedRecording()) {
                     const lastRecordingId = localStorage.getItem('lastSelectedRecordingId');
-                    // On a phone the list is a screen of its own: a search or a
-                    // filter there loads the list again, and selecting the open
-                    // recording once more would close the list under the reader.
-                    const openOnPhone = windowWidth && windowWidth.value < 768
-                        && selectedRecording.value && selectedRecording.value.id == lastRecordingId;
-                    if (lastRecordingId && recordingsList.length > 0 && !openOnPhone) {
-                        const recordingToSelect = recordingsList.find(r => r.id == lastRecordingId);
-                        if (recordingToSelect) {
-                            selectRecording(recordingToSelect);
-                        }
-                    }
+                    const last = lastRecordingId && recordings.value.find(r => r.id == lastRecordingId);
+                    if (last) selectRecording(last);
                 }
             }
 
@@ -133,20 +193,23 @@ export function useRecordings(state, utils, reprocessComposable) {
             // The job queue system (ProcessingJob) handles background processing.
 
         } catch (error) {
+            if (load !== loadCount) return;
             console.error('Load Recordings Error:', error);
             setGlobalError(t('errors.loadRecordingsFailedDetail', { error: error.message }));
             if (!append) {
                 recordings.value = [];
             }
         } finally {
-            isLoadingRecordings.value = false;
-            isLoadingMore.value = false;
+            if (load === loadCount) {
+                isLoadingRecordings.value = false;
+                isLoadingMore.value = false;
+            }
         }
         fillShortList();
     };
 
     const loadMoreRecordings = async () => {
-        if (!hasNextPage.value || isLoadingMore.value) return;
+        if (!hasNextPage.value || isLoadingMore.value || isLoadingRecordings.value) return;
         await loadRecordings(currentPage.value + 1, true, searchQuery.value);
     };
 
@@ -199,18 +262,17 @@ export function useRecordings(state, utils, reprocessComposable) {
                 const folders = await response.json();
                 availableFolders.value = window.SpeakrFolderTree
                     ? window.SpeakrFolderTree.orderTree(folders) : folders;
-            } else {
-                availableFolders.value = [];
             }
+            // After a failure the list stays as it was: an empty one would
+            // drop the saved folder filter.
         } catch (error) {
             console.warn('Error loading folders:', error);
-            availableFolders.value = [];
         }
     };
 
     const loadSpeakers = async () => {
         try {
-            const response = await fetch('/speakers');
+            const response = await fetch('/speakers?fields=name');
             if (response.ok) {
                 // The Speakers filter lists people: never a diarization label.
                 availableSpeakers.value = realSpeakers(await response.json());
@@ -224,7 +286,9 @@ export function useRecordings(state, utils, reprocessComposable) {
     };
 
     let selectionCount = 0;
-    const selectRecording = async (recording) => {
+    // `hydrated`: the caller has just fetched the full record from
+    // /api/recordings/<id>, so it is used as is and not fetched again (#724).
+    const selectRecording = async (recording, { hydrated = false } = {}) => {
         if (hasUnsavedRecording()) {
             if (!(await confirmDialog({ message: t('confirms.discardUnsavedRecording'), confirmLabel: t('common.discard'), danger: true }))) {
                 return;
@@ -275,9 +339,13 @@ export function useRecordings(state, utils, reprocessComposable) {
             localStorage.setItem('lastSelectedRecordingId', recording.id);
 
             try {
-                const response = await fetch(`/api/recordings/${recording.id}`);
-                if (response.ok) {
-                    const fullRecording = await response.json();
+                let fullRecording = null;
+                if (hydrated) {
+                    fullRecording = recording;
+                } else {
+                    fullRecording = await fetchRecordingDetail(recording.id);
+                }
+                if (fullRecording) {
                     if (selection !== selectionCount) return;
                     selectedRecording.value = fullRecording;
 
@@ -286,8 +354,8 @@ export function useRecordings(state, utils, reprocessComposable) {
                         recordings.value[index] = fullRecording;
                     }
 
-                    // Auto-start polling if recording is still processing or summarizing
-                    if (['PROCESSING', 'SUMMARIZING'].includes(fullRecording.status)) {
+                    // Auto-start polling while work on the recording runs or waits
+                    if (isInProgressStatus(fullRecording.status)) {
                         console.log(`[AUTO-POLL] Recording ${fullRecording.id} is in ${fullRecording.status} state, starting auto-polling`);
                         if (reprocessComposable && reprocessComposable.startReprocessingPoll) {
                             reprocessComposable.startReprocessingPoll(fullRecording.id);
@@ -342,9 +410,9 @@ export function useRecordings(state, utils, reprocessComposable) {
             return true;
         }
         try {
-            const resp = await fetch(`/api/recordings/${id}`);
-            if (resp.ok) {
-                await selectRecording(await resp.json());
+            const full = await fetchRecordingDetail(id);
+            if (full) {
+                await selectRecording(full, { hydrated: true });
                 return true;
             }
         } catch (_) { /* unknown / inaccessible id — stay on the list */ }
@@ -446,17 +514,6 @@ export function useRecordings(state, utils, reprocessComposable) {
         }
     };
 
-    const getRecordingTags = (recording) => {
-        if (!recording || !recording.tags) return [];
-        return recording.tags || [];
-    };
-
-    const getAvailableTagsForRecording = (recording) => {
-        if (!recording || !availableTags.value) return [];
-        const recordingTagIds = getRecordingTags(recording).map(tag => tag.id);
-        return availableTags.value.filter(tag => !recordingTagIds.includes(tag.id));
-    };
-
     const filterByTag = (tag) => {
         filterTags.value = [tag.id];
         applyAdvancedFilters();
@@ -500,10 +557,12 @@ export function useRecordings(state, utils, reprocessComposable) {
         if (filterDatePreset.value) {
             query.push(`date:${filterDatePreset.value}`);
         } else if (filterDateRange.value.start || filterDateRange.value.end) {
-            if (filterDateRange.value.start) {
+            // A date the server would refuse (#631) is not applied; the
+            // input shows itself invalid against its min and max.
+            if (isValidDateInput(filterDateRange.value.start)) {
                 query.push(`date_from:${filterDateRange.value.start}`);
             }
-            if (filterDateRange.value.end) {
+            if (isValidDateInput(filterDateRange.value.end)) {
                 query.push(`date_to:${filterDateRange.value.end}`);
             }
         }
@@ -536,48 +595,6 @@ export function useRecordings(state, utils, reprocessComposable) {
         clearAllFilters();
     };
 
-    const addTagToSelection = (tagId) => {
-        if (!selectedTagIds.value.includes(tagId)) {
-            selectedTagIds.value.push(tagId);
-            applyTagDefaults();
-        }
-    };
-
-    const removeTagFromSelection = (tagId) => {
-        const index = selectedTagIds.value.indexOf(tagId);
-        if (index > -1) {
-            selectedTagIds.value.splice(index, 1);
-            applyTagDefaults();
-        }
-    };
-
-    const applyTagDefaults = () => {
-        const selectedTags = selectedTagIds.value.map(tagId =>
-            availableTags.value.find(tag => tag.id == tagId)
-        ).filter(Boolean);
-
-        const firstTag = selectedTags[0];
-        if (firstTag && connectorSupportsDiarization.value) {
-            if (firstTag.default_language) {
-                uploadLanguage.value = firstTag.default_language;
-            }
-            if (firstTag.default_min_speakers) {
-                uploadMinSpeakers.value = firstTag.default_min_speakers;
-            }
-            if (firstTag.default_max_speakers) {
-                uploadMaxSpeakers.value = firstTag.default_max_speakers;
-            }
-        }
-        if (firstTag) {
-            if (firstTag.default_hotwords) {
-                uploadHotwords.value = firstTag.default_hotwords;
-            }
-            if (firstTag.default_initial_prompt) {
-                uploadInitialPrompt.value = firstTag.default_initial_prompt;
-            }
-        }
-    };
-
     const pollInboxRecordings = async () => {
         try {
             const response = await fetch('/api/recordings/inbox-count');
@@ -605,17 +622,12 @@ export function useRecordings(state, utils, reprocessComposable) {
         toggleInbox,
         toggleHighlight,
         toggleArchive,
-        getRecordingTags,
-        getAvailableTagsForRecording,
         filterByTag,
         filterByLabelName,
         buildSearchQuery,
         applyAdvancedFilters,
         clearAllFilters,
         clearTagFilter,
-        addTagToSelection,
-        removeTagFromSelection,
-        applyTagDefaults,
         pollInboxRecordings
     };
 }

@@ -23,6 +23,8 @@ from src.models import User  # noqa: E402
 from src.utils.language import (OUTPUT_LANGUAGES, SUPPORTED_CODES, canonical_translation_language,  # noqa: E402
                                 output_language_name_for_code)
 
+pytestmark = pytest.mark.usefixtures("disable_csrf")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # The names and codes offered before the list was extended. A user's stored
@@ -41,14 +43,6 @@ def _shared_js_codes():
         source = f.read()
     block = re.search(r"const CODES = \[(.*?)\];", source, re.S).group(1)
     return re.findall(r"'([a-z]+)'", block)
-
-
-@pytest.fixture(autouse=True)
-def _disable_csrf():
-    prev = app.config.get('WTF_CSRF_ENABLED')
-    app.config['WTF_CSRF_ENABLED'] = False
-    yield
-    app.config['WTF_CSRF_ENABLED'] = prev
 
 
 @pytest.fixture
@@ -128,7 +122,9 @@ def test_transcription_select_is_filled_from_the_shared_list(make_user):
     assert re.findall(r'<option value="([^"]*)"', select) == ['', 'cs']
     assert _selected_values(select) == ['cs']
     assert 'js/asr-languages.js' in html
-    assert 'fillLanguageDropdowns' in html
+    assert 'js/account/main.js' in html
+    with open(os.path.join(ROOT, 'static', 'js', 'account', 'main.js'), encoding='utf-8') as f:
+        assert 'fillLanguageDropdowns' in f.read()
 
 
 def test_transcription_select_without_a_stored_value_selects_auto_detect(make_user):
@@ -199,11 +195,7 @@ def test_portuguese_brazil_is_stored_as_portuguese(make_user):
         assert db.session.get(User, uid).transcription_language == 'pt'
 
 
-def test_translation_menu_is_built_from_the_list(make_user):
-    for name in ('desktop-transcription-panel.html', 'mobile-transcript-panel.html'):
-        with open(os.path.join(ROOT, 'templates', 'components', 'detail', name), encoding='utf-8') as f:
-            source = f.read()
-        assert 'v-for="option in translationLanguageOptions"' in source
+def test_the_main_page_carries_the_translation_languages(make_user):
     uid = make_user()
     with _client(uid) as client:
         html = client.get('/').get_data(as_text=True)

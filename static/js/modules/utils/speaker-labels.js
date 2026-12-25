@@ -24,7 +24,7 @@
  * tests/fixtures/speaker_label_cases.json.
  */
 
-export const SPEAKER_WORDS = ['speaker', 'spk', 'spkr', 'sprecher', 'hablante', 'orateur', 'orador', 'спикер', '发言人'];
+export const SPEAKER_WORDS = ['speaker', 'spk', 'spkr', 'sprecher', 'hablante', 'orateur', 'orador', 'runātājs', 'спикер', '发言人'];
 
 const NUMBERED = new RegExp(`^(?:${SPEAKER_WORDS.join('|')})[ _\\-#]*[0-9]{1,4}$`);
 const LETTERED = /^speaker[ _\-]+[a-z]$/;
@@ -47,6 +47,13 @@ export function isGenericSpeakerLabel(name) {
 /** True for a non-empty name that is not a diarization label. */
 export function isRealSpeakerName(name) {
     return typeof name === 'string' && name.trim() !== '' && !isGenericSpeakerLabel(name);
+}
+
+/** True for the viewer's own bubbles: the word "me" in the name, or the name of the account. */
+export function isOwnSpeaker(name, accountName = '') {
+    if (typeof name !== 'string') return false;
+    const text = normalizeLabel(name);
+    return text.split(/[^\p{L}\p{M}\p{N}]+/u).includes('me') || (text !== '' && text === normalizeLabel(accountName));
 }
 
 /** The saved speakers ([{ name }]) that carry a real name. */

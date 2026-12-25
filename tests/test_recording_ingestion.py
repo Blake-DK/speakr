@@ -1,7 +1,8 @@
 """Steps of upload ingestion (src/services/recording_ingestion.py).
 
 lookup_duplicate hashes the staged upload and finds an earlier recording of
-it; handle_duplicate_replay answers a retried upload with that recording.
+the same bytes and kept span; handle_duplicate_replay answers a retried
+upload with that recording.
 resolve_size_policy, enforce_size_policy and recheck_size_after_probe set
 and apply the upload size limits; probe_upload and has_video_after_failed_probe
 read the upload's codecs. decide_conversion, convert_upload_in_request and
@@ -29,7 +30,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app, db
-from src.utils.log_filters import loggable_path
+from src.utils.log_filters import loggable_locator, loggable_path
 from src.models import (
     Folder, Group, GroupMembership, ProcessingJob, Recording, RecordingTag, Tag, User,
 )
@@ -37,16 +38,16 @@ from src.services import recording_ingestion
 from src.services.recording_ingestion import (
     ConversionDecision, ConvertedUpload, SizePolicy, SizeRecheck, StoredRecording,
     TagFolderSelection, UploadProbe, build_ingestion_response, check_extracted_audio_size,
-    convert_upload_in_request, decide_conversion, enforce_size_policy, enqueue_ingestion_jobs,
+    convert_upload_in_request, decide_conversion, kept_duration, enforce_size_policy, enqueue_ingestion_jobs,
     handle_duplicate_replay,
     handle_unique_conflict, has_video_after_failed_probe, ingest, lookup_duplicate, probe_upload,
     recheck_size_after_probe, resolve_size_policy, select_tags_and_folder, store_recording,
 )
+from src.utils.audio_conversion import needs_conversion_for_upload
 from src.utils.ffmpeg_utils import FFmpegError, FFmpegNotFoundError, FFmpegTimeoutError
 from src.utils.ffprobe import FFProbeError, FFProbeTimeoutError
 
-PAYLOAD = b"duplicate-detection-bytes"
-PAYLOAD_HASH = hashlib.sha256(PAYLOAD).hexdigest()
+from tests.recording_ingestion_support import PAYLOAD, PAYLOAD_HASH, MB, _codec, PARAMS, _SourceWithHash, _run_mocked_ingest
 
 
 @pytest.fixture
@@ -119,8 +120,13 @@ def test_lookup_without_a_match(owner, staged):
 
 def test_lookup_matches_on_hash_and_warns(owner, staged):
     with app.app_context():
-        rec = _recording(owner, created_at=datetime(2026, 1, 2, 3, 4, 5))
-        result = _lookup(owner, staged, processing_source="api_v1", original_filename="other.wav")
+        rec = _recording(owner, created_at=datetime(2026, 1, 2, 3, 4, 5), notes="original",
+                         meeting_date=datetime(2025, 12, 31, 8, 0, 0))
+        result = _lookup(
+            owner, staged,
+            form={"notes": "different", "meeting_date": "2030-01-01T00:00:00Z"},
+            processing_source="api_v1", original_filename="other.wav",
+        )
         assert result.file_hash == PAYLOAD_HASH
         assert result.existing.id == rec.id
         assert result.duplicate_warning == {
@@ -128,6 +134,39 @@ def test_lookup_matches_on_hash_and_warns(owner, staged):
             "existing_title": "Earlier upload",
             "existing_created_at": "2026-01-02T03:04:05",
         }
+
+
+def test_lookup_matches_only_the_same_kept_span(owner, staged):
+    with app.app_context():
+        other = _recording(owner, upload_trim_start=1, upload_trim_end=4)
+        same = _recording(owner, upload_trim_start=3, upload_trim_end=None)
+        whole = _recording(owner, upload_trim_start=None, upload_trim_end=None)
+
+        found = _lookup(owner, staged, trim_start=3)
+        assert found.existing.id == same.id
+        assert found.duplicate_warning["existing_recording_id"] == same.id
+
+        found = _lookup(owner, staged, trim_start=1, trim_end=4)
+        assert found.existing.id == other.id
+
+        found = _lookup(owner, staged)
+        assert found.existing.id == whole.id
+
+        # A span this user has not uploaded is not a duplicate of the others.
+        assert _lookup(owner, staged, trim_start=2).existing is None
+        assert _lookup(owner, staged, trim_start=2).duplicate_warning is None
+
+
+def test_reuse_matches_only_the_same_kept_span(owner, staged):
+    with app.app_context():
+        other = _recording(owner, upload_trim_start=1, upload_trim_end=4)
+        same = _recording(owner, upload_trim_start=3)
+        found = _lookup(owner, staged, reuse_duplicate=True, trim_start=3)
+        assert found.existing.id == same.id
+        assert found.duplicate_warning is None
+        found = _lookup(owner, staged, reuse_duplicate=True, trim_start=1, trim_end=4)
+        assert found.existing.id == other.id
+        assert _lookup(owner, staged, reuse_duplicate=True, trim_start=2) == (PAYLOAD_HASH, None, None)
 
 
 def test_lookup_ignores_another_users_recording(owner, staged):
@@ -240,7 +279,6 @@ def test_replay_removes_staging_before_enqueueing(owner, staged):
 
 # --- size policy ----------------------------------------------------------------
 
-MB = 1024 * 1024
 
 
 def _settings(**values):
@@ -322,7 +360,7 @@ def test_size_policy_reads_the_connector_specs():
     registry = MagicMock()
     registry.get_active_connector.return_value.specifications = specs
     with app.app_context(), patch("src.api.recordings.USE_NEW_TRANSCRIPTION_ARCHITECTURE", True), \
-            patch("src.services.transcription.get_registry", return_value=registry), \
+            patch("src.services.transcription.registry.get_registry", return_value=registry), \
             patch("src.api.recordings.chunking_service", None):
         policy = resolve_size_policy(file=io.BytesIO(b"abc"), form={}, original_filename="a.wav",
                                      enforce_upload_limits=True)
@@ -331,7 +369,7 @@ def test_size_policy_reads_the_connector_specs():
 
 def test_size_policy_logs_a_connector_lookup_failure():
     with app.app_context(), patch("src.api.recordings.USE_NEW_TRANSCRIPTION_ARCHITECTURE", True), \
-            patch("src.services.transcription.get_registry", side_effect=RuntimeError("no registry")), \
+            patch("src.services.transcription.registry.get_registry", side_effect=RuntimeError("no registry")), \
             patch("src.api.recordings.chunking_service", None), \
             patch.object(app.logger, "warning") as warning:
         policy = resolve_size_policy(file=io.BytesIO(b"abc"), form={}, original_filename="a.wav",
@@ -498,7 +536,8 @@ def _decide(convert_workers=1, retention=False, passthrough=False, chunking=Fals
     args = dict(codec_info=AUDIO, has_video=False, keep_audio_only_flag=False, join=None,
                 original_filename="talk.m4a", should_enforce_size_limit=True, enforce_upload_limits=True,
                 effective_audio_only=True, is_likely_video_by_ext=False, regular_limit_mb=10,
-                original_file_size=3 * MB)
+                original_file_size=3 * MB,
+                log_path="/staging/20261115101500_0123456789abcdef0123456789abcdef_talk.m4a")
     args.update(overrides)
     with patch("src.services.recording_ingestion.CONVERT_WORKERS", convert_workers), \
             patch("src.services.recording_ingestion.VIDEO_RETENTION", retention), \
@@ -515,7 +554,9 @@ def test_decide_conversion_defers_when_probe_succeeds():
         chunking_will_handle_large_audio=False, extracted_audio_limit_mb=None,
         can_defer_conversion=True, conversion_deferred=True, convert_in_request=False,
     )
-    info.assert_called_once_with("Upload <file .m4a>: converting after the upload is answered")
+    # The upload is named by its staged file, not by the name the user gave it (#620).
+    info.assert_called_once_with(
+        "Upload <stored file 20261115101500_0123456789ab.m4a>: converting after the upload is answered")
 
 
 @pytest.mark.parametrize("overrides", [
@@ -562,7 +603,8 @@ def test_decide_conversion_skips_an_audio_join_part():
     assert decision.skip_conversion_for_join is True
     assert (decision.can_defer_conversion, decision.conversion_deferred, decision.convert_in_request) == \
         (False, False, False)
-    info.assert_called_once_with("Join part <file .m4a>: skipping conversion, the merge re-encodes it")
+    info.assert_called_once_with(
+        "Join part <stored file 20261115101500_0123456789ab.m4a>: skipping conversion, the merge re-encodes it")
     with app.app_context():
         video_part = _decide(join=("group", 0, 2), codec_info=VIDEO, has_video=True)
     assert (video_part.skip_conversion_for_join, video_part.convert_in_request) == (False, True)
@@ -579,16 +621,19 @@ def test_extracted_audio_limit_applies_to_an_audio_only_video_without_chunking()
     assert (chunked.chunking_will_handle_large_audio, chunked.extracted_audio_limit_mb) == (True, None)
 
 
-def _convert(staged, outcome):
+def _convert(staged, outcome, keep_start=None, keep_end=None):
     convert = MagicMock(side_effect=outcome) if isinstance(outcome, Exception) else MagicMock(return_value=outcome)
     specs = object()
     with patch("src.services.recording_ingestion.convert_if_needed", convert), \
-            patch("src.api.recordings.USE_ASR_ENDPOINT", True):
-        converted = convert_upload_in_request(staged, original_filename="talk.m4a", codec_info=AUDIO,
-                                              needs_chunking_for_processing=False, connector_specs=specs)
-    convert.assert_called_once_with(staged, original_filename="talk.m4a", codec_info=AUDIO,
-                                    needs_chunking=False, is_asr_endpoint=True, delete_original=True,
-                                    connector_specs=specs)
+            patch("src.services.transcription.registry.asr_endpoint_in_use", return_value=True):
+        converted = convert_upload_in_request(
+            staged, original_filename="talk.m4a", codec_info=AUDIO,
+            needs_chunking_for_processing=False, connector_specs=specs,
+            keep_start=keep_start, keep_end=keep_end)
+    convert.assert_called_once_with(
+        staged, original_filename="talk.m4a", codec_info=AUDIO,
+        needs_chunking=False, is_asr_endpoint=True, delete_original=True,
+        connector_specs=specs, keep_start=keep_start, keep_end=keep_end)
     return converted
 
 
@@ -599,6 +644,14 @@ def test_convert_upload_in_request_returns_the_converted_path(staged):
         converted = _convert(staged, result)
     assert converted == ConvertedUpload("/staging/talk.mp3", None)
     info.assert_called_once_with("File converted: alac -> mp3")
+
+
+def test_convert_upload_in_request_forwards_the_kept_span(staged):
+    result = SimpleNamespace(output_path="/staging/talk.mp3", was_converted=True, was_compressed=False,
+                             original_codec="alac", final_codec="mp3")
+    with app.app_context():
+        converted = _convert(staged, result, keep_start=2, keep_end=5)
+    assert converted == ConvertedUpload("/staging/talk.mp3", None)
 
 
 @pytest.mark.parametrize("error,status,code", [
@@ -615,6 +668,43 @@ def test_immediate_conversion_errors_remove_staging_and_answer(staged, error, st
         assert response.get_json()["code"] == code
     assert not os.path.exists(staged)
     log_error.assert_called_once()
+
+
+def test_decide_conversion_defers_a_video_exactly_at_the_extracted_audio_limit():
+    with app.app_context():
+        at_limit = _decide(is_likely_video_by_ext=True, original_file_size=10 * MB)
+        over_limit = _decide(is_likely_video_by_ext=True, original_file_size=10 * MB + 1)
+    assert at_limit.extracted_audio_limit_mb == 10
+    assert (at_limit.conversion_deferred, at_limit.convert_in_request) == (True, False)
+    assert (over_limit.conversion_deferred, over_limit.convert_in_request) == (False, True)
+
+
+@pytest.mark.parametrize("full, start, end, expected", [
+    (60, 10, 30, 20.0),
+    (60, 10, None, 50.0),
+    (60, None, 30, 30.0),
+    # An end after the file ends at the file's length.
+    (60, 10, 90, 50.0),
+    # A span of zero or less is not a cut: the whole length is reported.
+    (60, 30, 30, 60.0),
+    (60, 40, 30, 60.0),
+    # Without a known length there is nothing to compute.
+    (0, 10, 30, 0),
+    (None, 10, 30, None),
+])
+def test_kept_duration(full, start, end, expected):
+    result = kept_duration(full, start, end)
+    assert result == expected
+    assert type(result) is type(expected)
+
+
+def test_post_extraction_size_guard_reports_the_size_in_megabytes(staged):
+    with app.app_context():
+        response, status = _guard(staged, 400)
+        body = response.get_json()
+    assert status == 413
+    assert body["extracted_audio_mb"] == 400.0
+    assert "The extracted audio is 400 MB, larger than the 10 MB" in body["error"]
 
 
 def _guard(staged, final_mb, limit=10, deferred=False):
@@ -651,6 +741,8 @@ def test_post_extraction_size_guard_lets_the_rest_through(staged):
 def tagworld(owner):
     """The owner, another user, a group the owner is in and one the owner is not in."""
     with app.app_context():
+        from src.models import SystemSetting
+        SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
         s = uuid.uuid4().hex[:8]
         other = User(username=f"ing3o_{s}", email=f"ing3o_{s}@local.test", password="x")
         member_of = Group(name=f"ing3g_{s}")
@@ -794,7 +886,12 @@ def test_store_recording_commits_and_returns_response(owner, staged):
             ("key", "talk.wav", rec_id, now),
             ("upload", staged, f"recordings/{rec_id}/talk.wav", "audio/wav", True),
         ]
-        info.assert_called_once_with(f"Initial recording record created with ID: {rec_id}")
+        # The staging label, the id and the stored label in one line (#620).
+        assert [call.args[0] for call in info.call_args_list] == [
+            f"Stored upload {loggable_path(staged)} of recording {rec_id} as "
+            f"{loggable_locator(f'local://recordings/{rec_id}/talk.wav')}",
+            f"Initial recording record created with ID: {rec_id}",
+        ]
         db.session.expire_all()
     with app.app_context():
         rec = db.session.get(Recording, rec_id)
@@ -804,6 +901,7 @@ def test_store_recording_commits_and_returns_response(owner, staged):
             (datetime(2026, 1, 2, 3, 4, 5), "audio/wav", 12.5, "the notes")
         assert (rec.processing_source, rec.file_hash, rec.prompt_variables, rec.keep_audio_only) == \
             ("api_v1", PAYLOAD_HASH, {"client": "Acme"}, True)
+        assert rec.upload_trim_start is None and rec.upload_trim_end is None
         from src.utils.titles import placeholder_title
         assert rec.folder_id is None and rec.title == placeholder_title("talk.wav")
         assert rec.title_source is None
@@ -811,6 +909,13 @@ def test_store_recording_commits_and_returns_response(owner, staged):
                                                 duplicate_warning=None, reuse_duplicate=False,
                                                 success_status=202)
         assert status == 202 and body.get_json()["id"] == rec_id
+
+
+def test_store_recording_keeps_the_upload_span(owner, staged):
+    with app.app_context():
+        stored = _store(owner, staged, _Storage(), upload_trim_start=2, upload_trim_end=5)
+        rec = db.session.get(Recording, stored.recording.id)
+        assert (rec.upload_trim_start, rec.upload_trim_end) == (2, 5)
 
 
 def test_store_recording_runs_prepare_after_the_flush_and_before_storage(owner, staged):
@@ -833,18 +938,22 @@ def test_store_recording_runs_prepare_after_the_flush_and_before_storage(owner, 
 
 
 def test_store_recording_adds_tags_in_order_and_the_folder(tagworld, staged):
+    from src.services.folder_assign import assign_folder
     w = tagworld
     with app.app_context():
         tags = [db.session.get(Tag, w.own_tag2), db.session.get(Tag, w.group_tag)]
         folder = db.session.get(Folder, w.own_folder)
         with patch("src.services.storage_quota.reserve_room"), \
-                patch("src.api.folders.apply_group_folder_shares") as shares, \
+                patch("src.services.folder_assign.assign_folder", wraps=assign_folder) as shares, \
                 patch.object(app.logger, "info") as info:
             stored = _store(w.owner, staged, _Storage(), selected_tags=tags, selected_folder=folder,
                             user_title="Board meeting")
         rec_id = stored.recording.id
         shares.assert_called_once_with(stored.recording, folder)
-        assert info.call_args_list[0].args == (f"Added 2 tags to recording {rec_id}: own2, group",)
+        # Tags are named by id at INFO, in the order they were selected.
+        assert info.call_args_list[1].args == (
+            f"Added 2 tags to recording {rec_id}: tag ids {w.own_tag2}, {w.group_tag}",)
+        assert not any("own2" in str(call.args) for call in info.call_args_list)
     with app.app_context():
         rec = db.session.get(Recording, rec_id)
         assert rec.folder_id == w.own_folder
@@ -856,7 +965,7 @@ def test_store_recording_adds_tags_in_order_and_the_folder(tagworld, staged):
 def test_store_recording_without_a_folder_shares_nothing(owner, staged):
     with app.app_context():
         with patch("src.services.storage_quota.reserve_room"), \
-                patch("src.api.folders.apply_group_folder_shares") as shares:
+                patch("src.services.folder_assign.assign_folder") as shares:
             _store(owner, staged, _Storage())
         shares.assert_not_called()
 
@@ -960,12 +1069,127 @@ def test_build_ingestion_response(owner, warning, reuse, expected):
         assert response.get_json() == {**rec.to_dict(viewer_user=user), **expected}
 
 
+# --- needs_conversion_for_upload --------------------------------------------------------
+
+
+
+def _specs(**overrides):
+    values = dict(preserve_original_audio=False, supported_codecs=None, unsupported_codecs=None)
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize("audio_codec, filename, format_name, is_asr", [
+    ("mp3", "memo.mp3", "mp3", False),
+    ("mp3", "memo.mp3", "mp3", True),
+    ("aac", "talk.m4a", "mov,mp4,m4a,3gp,3g2,mj2", False),
+])
+def test_a_supported_file_needs_no_conversion(tmp_path, audio_codec, filename, format_name, is_asr):
+    path = tmp_path / filename
+    path.write_bytes(b"media")
+    info = _codec(audio_codec=audio_codec, format_name=format_name)
+    with patch("src.utils.ffprobe.mp3_duration_is_estimated", return_value=False):
+        assert needs_conversion_for_upload(str(path), codec_info=info, is_asr_endpoint=is_asr) is False
+
+
+def test_a_webm_container_needs_conversion(tmp_path):
+    path = tmp_path / "recording.webm"
+    path.write_bytes(b"media")
+    info = _codec(audio_codec="opus", format_name="matroska,webm")
+    assert needs_conversion_for_upload(str(path), codec_info=info) is True
+
+
+def test_an_mp3_renamed_to_webm_needs_no_conversion(tmp_path):
+    path = tmp_path / "old.webm"
+    path.write_bytes(b"media")
+    with patch("src.utils.ffprobe.mp3_duration_is_estimated", return_value=False):
+        assert needs_conversion_for_upload(str(path), codec_info=_codec(format_name="mp3")) is False
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"codec_info": None},
+    {"codec_info": _codec(), "keep_start": 3},
+    {"codec_info": _codec(), "keep_end": 2},
+    {"codec_info": _codec(), "needs_chunking": True},
+    {"codec_info": _codec(audio_codec=None)},
+    {"codec_info": _codec(audio_codec="wma")},
+    {"codec_info": _codec(has_video=True)},
+    {"codec_info": _codec(audio_codec="aac", format_name="mov,mp4,m4a,3gp,3g2,mj2"),
+     "filename": "talk.m4a", "is_asr_endpoint": True},
+])
+def test_an_upload_that_needs_conversion_keeps_the_convert_job(tmp_path, kwargs):
+    kwargs = dict(kwargs)
+    filename = kwargs.pop("filename", "memo.mp3")
+    path = tmp_path / filename
+    path.write_bytes(b"media")
+    assert needs_conversion_for_upload(str(path), **kwargs) is True
+
+
+def test_a_connector_that_preserves_original_audio_keeps_the_convert_job(tmp_path):
+    path = tmp_path / "memo.mp3"
+    path.write_bytes(b"media")
+    assert needs_conversion_for_upload(
+        str(path), codec_info=_codec(),
+        connector_specs=_specs(preserve_original_audio=True)) is True
+
+
+def test_a_codec_the_connector_does_not_support_needs_conversion(tmp_path):
+    path = tmp_path / "memo.ogg"
+    path.write_bytes(b"media")
+    info = _codec(audio_codec="opus", format_name="ogg")
+    assert needs_conversion_for_upload(
+        str(path), codec_info=info,
+        connector_specs=_specs(unsupported_codecs=frozenset({"opus"}))) is True
+
+
+def test_lossless_audio_conversion_follows_compression_settings(tmp_path):
+    path = tmp_path / "memo.wav"
+    path.write_bytes(b"media")
+    info = _codec(audio_codec="pcm_s16le", format_name="wav")
+    with patch("src.utils.audio_conversion.AUDIO_COMPRESS_UPLOADS", True), \
+         patch("src.utils.audio_conversion.AUDIO_CODEC", "mp3"):
+        assert needs_conversion_for_upload(str(path), codec_info=info) is True
+        flac = _codec(audio_codec="flac", format_name="flac")
+        with patch("src.utils.audio_conversion.AUDIO_CODEC", "flac"):
+            assert needs_conversion_for_upload(str(path), codec_info=flac) is False
+        with patch("src.utils.audio_conversion.AUDIO_CODEC", "flac"):
+            assert needs_conversion_for_upload(
+                str(path), codec_info=info,
+                connector_specs=_specs(unsupported_codecs=frozenset({"flac"}))) is True
+    with patch("src.utils.audio_conversion.AUDIO_COMPRESS_UPLOADS", False):
+        assert needs_conversion_for_upload(str(path), codec_info=info) is False
+
+
+def test_a_wav_named_mp3_needs_conversion(tmp_path):
+    path = tmp_path / "really-wav.mp3"
+    path.write_bytes(b"media")
+    info = _codec(audio_codec="pcm_s16le", format_name="wav")
+    with patch("src.utils.audio_conversion.AUDIO_COMPRESS_UPLOADS", True), \
+         patch("src.utils.audio_conversion.AUDIO_CODEC", "mp3"):
+        assert needs_conversion_for_upload(str(path), codec_info=info) is True
+
+
+def test_an_mp3_with_an_estimated_duration_needs_conversion(tmp_path):
+    path = tmp_path / "memo.mp3"
+    path.write_bytes(b"media")
+    with patch("src.utils.ffprobe.mp3_duration_is_estimated", return_value=True):
+        assert needs_conversion_for_upload(str(path), codec_info=_codec()) is True
+
+
+def test_a_failure_while_deciding_keeps_the_conversion(tmp_path):
+    path = tmp_path / "memo.mp3"
+    path.write_bytes(b"media")
+    with patch("src.utils.audio_conversion.AUDIO_COMPRESS_UPLOADS", True), \
+         patch("src.utils.audio_conversion.is_lossless_audio", side_effect=RuntimeError("boom")):
+        assert needs_conversion_for_upload(str(path), codec_info=_codec()) is True
+
+
 # --- enqueue_ingestion_jobs -------------------------------------------------------------
 
-PARAMS = {"language": "de", "min_speakers": 2, "transcription_model": "whisper-1"}
 
 
-def _enqueue(uid, rec, deferred, limit=None):
+def _enqueue(uid, rec, deferred, limit=None, codec_info=None, duration=None,
+             mp3_duration_is_estimated=None, probe_stat=None):
     events = []
     with patch("src.api.recordings.job_queue") as queue, \
             patch("src.services.webhook_dispatch.emit_recording_created",
@@ -973,7 +1197,10 @@ def _enqueue(uid, rec, deferred, limit=None):
             patch.object(app.logger, "info") as info:
         queue.enqueue.side_effect = lambda **kw: events.append(("enqueue", kw["job_type"]))
         result = enqueue_ingestion_jobs(rec, owner=db.session.get(User, uid), resolved_params=PARAMS,
-                                        conversion_deferred=deferred, extracted_audio_limit_mb=limit)
+                                        conversion_deferred=deferred, extracted_audio_limit_mb=limit,
+                                        codec_info=codec_info, duration=duration,
+                                        mp3_duration_is_estimated=mp3_duration_is_estimated,
+                                        probe_stat=probe_stat)
     return result, queue, emit, info, events
 
 
@@ -997,6 +1224,58 @@ def test_convert_job_carries_no_limit_when_none_applies(owner):
         _, queue, _, _, _ = _enqueue(owner, rec, deferred=True, limit=None)
         assert queue.enqueue.call_args.kwargs["params"] == {"transcribe": PARAMS,
                                                             "extracted_audio_limit_mb": None}
+
+
+def test_convert_job_carries_the_probe_codec_info_and_duration(owner):
+    with app.app_context():
+        rec = _recording(owner, status="PENDING")
+        info = {"audio_codec": "opus", "format_name": "matroska,webm"}
+        _, queue, _, _, _ = _enqueue(owner, rec, deferred=True, limit=40,
+                                     codec_info=info, duration=90.0,
+                                     mp3_duration_is_estimated=False,
+                                     probe_stat=(111, 222))
+        assert queue.enqueue.call_args.kwargs["params"] == {
+            "transcribe": PARAMS,
+            "extracted_audio_limit_mb": 40,
+            "codec_info": info,
+            "duration": 90.0,
+            "mp3_duration_is_estimated": False,
+            "probe_size": 111,
+            "probe_mtime_ns": 222,
+        }
+
+
+def test_convert_job_omits_missing_probe_fields(owner):
+    with app.app_context():
+        rec = _recording(owner, status="PENDING")
+        info = {"audio_codec": "opus"}
+        _, queue, _, _, _ = _enqueue(owner, rec, deferred=True, codec_info=info,
+                                     probe_stat=(111, 222))
+        assert queue.enqueue.call_args.kwargs["params"] == {
+            "transcribe": PARAMS,
+            "extracted_audio_limit_mb": None,
+            "codec_info": info,
+            "probe_size": 111,
+            "probe_mtime_ns": 222,
+        }
+
+
+def test_transcription_job_carries_the_probe_fields(owner):
+    with app.app_context():
+        rec = _recording(owner, status="PENDING")
+        info = {"audio_codec": "mp3", "duration": 2.0, "has_video": False}
+        _, queue, _, _, _ = _enqueue(owner, rec, deferred=False,
+                                     codec_info=info, duration=2.0,
+                                     mp3_duration_is_estimated=False,
+                                     probe_stat=(111, 222))
+        assert queue.enqueue.call_args.kwargs["params"] == {
+            **PARAMS,
+            "codec_info": info,
+            "duration": 2.0,
+            "mp3_duration_is_estimated": False,
+            "probe_size": 111,
+            "probe_mtime_ns": 222,
+        }
 
 
 def test_without_deferral_enqueues_transcribe_job(owner):
@@ -1031,7 +1310,8 @@ def test_facade_hands_every_argument_to_ingest():
     from src.api import recordings
     args = dict(owner=object(), uploaded_file=object(), form={"a": "b"}, original_filename="x.wav",
                 processing_source="api_v1", success_status=201, reuse_duplicate=True,
-                prepare=object(), on_conflict=object(), source=object(), enforce_upload_limits=False)
+                prepare=object(), on_conflict=object(), source=object(), enforce_upload_limits=False,
+                existing_recording=object(), recorded_in_app=True, replay_duplicates=False)
     with patch("src.api.recordings.ingest", return_value=("answer", 299)) as run:
         assert recordings.ingest_uploaded_recording(**args) == ("answer", 299)
         run.assert_called_once_with(**args)
@@ -1040,7 +1320,9 @@ def test_facade_hands_every_argument_to_ingest():
         run.assert_called_once_with(owner=args["owner"], uploaded_file=None, form={},
                                     original_filename=None, processing_source="upload",
                                     success_status=202, reuse_duplicate=False, prepare=None,
-                                    on_conflict=None, source=None, enforce_upload_limits=True)
+                                    on_conflict=None, source=None, enforce_upload_limits=True,
+                                    existing_recording=None, recorded_in_app=None,
+                                    replay_duplicates=True)
 
 
 def _ingest_upload(tmp_path, filename="talk.wav", **kwargs):
@@ -1115,6 +1397,146 @@ def test_ingest_any_other_error_rolls_back_and_removes_staging(tmp_path):
     rollback.assert_called_once_with()
     assert len(discarded) == 1 and discarded[0].startswith(str(tmp_path))
     log_error.assert_called_once_with("Error during file upload: boom", exc_info=True)
+
+
+# --- staging hash, probe reuse and the conversion gate --------------------------------
+
+
+
+class _SourceWithoutHash:
+    def __init__(self, payload):
+        self.filename = "memo.mp3"
+        self.payload = payload
+        self.saved = []
+
+    def seek(self, offset, whence=0):
+        return 0
+
+    def tell(self):
+        return len(self.payload)
+
+    def save(self, destination):
+        self.saved.append(destination)
+        with open(destination, "wb") as f:
+            f.write(self.payload)
+
+
+
+
+def test_ingest_hashes_the_upload_while_staging(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    with patch.object(recording_ingestion, "hash_received_file") as hash_after:
+        result, seen = _run_mocked_ingest(tmp_path, source=source)
+    assert result == ("answer", 202)
+    assert len(source.hashed) == 1 and source.saved == []
+    hash_after.assert_not_called()
+    assert seen["lookup"]["file_hash"] == hashlib.sha256(PAYLOAD).hexdigest()
+    with open(seen["lookup"]["filepath"], "rb") as staged:
+        assert staged.read() == PAYLOAD
+    assert seen["enqueue"]["conversion_deferred"] is False
+
+
+def test_ingest_falls_back_to_hashing_when_the_source_cannot_hash_while_staging(tmp_path):
+    source = _SourceWithoutHash(PAYLOAD)
+    digest = hashlib.sha256(PAYLOAD).hexdigest()
+    with patch.object(recording_ingestion, "hash_received_file", return_value=digest) as hash_after:
+        result, seen = _run_mocked_ingest(tmp_path, source=source)
+    assert result == ("answer", 202)
+    assert len(source.saved) == 1
+    hash_after.assert_called_once_with(source.saved[0])
+    assert seen["lookup"]["file_hash"] == digest
+
+
+def test_ingest_reuses_the_probe_for_duration_when_the_file_is_unchanged(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    result, seen = _run_mocked_ingest(tmp_path, source=source, codec_info=_codec(), duration=2.0)
+    assert result == ("answer", 202)
+    assert seen["duration"] == [(seen["lookup"]["filepath"],
+                                 {"timeout": 30, "codec_info": _codec()})]
+    assert seen["store"]["audio_duration_seconds"] == 2.0
+
+
+def test_ingest_probes_duration_again_without_the_probe_after_in_request_conversion(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    conversion = ConversionDecision(
+        keep_video_for_this_upload=False, skip_conversion_for_join=False,
+        chunking_will_handle_large_audio=False, extracted_audio_limit_mb=None,
+        can_defer_conversion=False, conversion_deferred=False, convert_in_request=True)
+    info = _codec(audio_codec="opus", format_name="matroska,webm")
+    result, seen = _run_mocked_ingest(tmp_path, source=source, conversion=conversion,
+                                      codec_info=info, duration=9.5)
+    assert result == ("answer", 202)
+    path, kwargs = seen["duration"][0]
+    assert path.endswith("converted.mp3")
+    assert kwargs == {"timeout": 30, "codec_info": None}
+    assert seen["store"]["audio_duration_seconds"] == 9.5
+    assert seen["enqueue"]["codec_info"] is None
+    assert seen["enqueue"]["duration"] is None
+
+
+def test_ingest_queues_transcription_directly_for_an_upload_that_needs_no_conversion(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    result, seen = _run_mocked_ingest(tmp_path, source=source, codec_info=_codec())
+    assert result == ("answer", 202)
+    enqueue = seen["enqueue"]
+    assert enqueue["conversion_deferred"] is False
+    assert enqueue["trim_params"] is None
+    assert enqueue["retain_video"] is False
+    # The stored file is still the probed one, so its probe facts travel to
+    # the transcription job instead of being dropped.
+    assert enqueue["codec_info"] == _codec()
+    assert enqueue["duration"] == 2.0
+    # A plain codec mapping carries no probe log, so the MP3 fact stays
+    # unknown and the job derives it as it always has.
+    assert enqueue["mp3_duration_is_estimated"] is None
+    staged = os.stat(seen["lookup"]["filepath"])
+    assert enqueue["probe_stat"] == (staged.st_size, staged.st_mtime_ns)
+    assert staged.st_size == len(PAYLOAD)
+
+
+def test_ingest_keeps_a_deferred_cut_and_passes_the_full_probed_duration(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    result, seen = _run_mocked_ingest(tmp_path, source=source, codec_info=_codec(),
+                                      trim_params={"trim_start": 3}, duration=90.0)
+    assert result == ("answer", 202)
+    assert seen["duration"] == [(seen["lookup"]["filepath"],
+                                 {"timeout": 30, "codec_info": _codec()})]
+    assert seen["store"]["audio_duration_seconds"] == 87.0
+    assert seen["store"]["upload_trim_start"] == 3
+    enqueue = seen["enqueue"]
+    assert enqueue["conversion_deferred"] is True
+    assert enqueue["trim_params"] == {"trim_start": 3}
+    assert enqueue["codec_info"] == _codec()
+    assert enqueue["duration"] == 90.0
+
+
+def test_ingest_keeps_the_convert_job_for_an_mp3_with_estimated_duration(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    result, seen = _run_mocked_ingest(tmp_path, source=source, codec_info=_codec(),
+                                      duration=2.0, mp3_estimated=True)
+    assert result == ("answer", 202)
+    assert seen["enqueue"]["conversion_deferred"] is True
+    assert seen["enqueue"]["codec_info"] == _codec()
+    assert seen["enqueue"]["duration"] == 2.0
+
+
+def test_ingest_keeps_a_retained_video_cut_as_a_convert_job(tmp_path):
+    source = _SourceWithHash(PAYLOAD)
+    info = _codec(audio_codec="aac", format_name="mov,mp4,m4a,3gp,3g2,mj2", has_video=True)
+    conversion = ConversionDecision(
+        keep_video_for_this_upload=True, skip_conversion_for_join=False,
+        chunking_will_handle_large_audio=False, extracted_audio_limit_mb=None,
+        can_defer_conversion=True, conversion_deferred=True, convert_in_request=False)
+    result, seen = _run_mocked_ingest(tmp_path, source=source, codec_info=info, has_video=True,
+                                      conversion=conversion, trim_params={"trim_start": 3},
+                                      duration=90.0)
+    assert result == ("answer", 202)
+    assert seen["store"]["audio_duration_seconds"] == 87.0
+    enqueue = seen["enqueue"]
+    assert enqueue["conversion_deferred"] is True
+    assert enqueue["retain_video"] is True
+    assert enqueue["codec_info"] == info
+    assert enqueue["duration"] == 90.0
 
 
 # --- _discard_staging and VIDEO_EXTENSIONS ----------------------------------------------
@@ -1195,9 +1617,20 @@ def test_a_failed_commit_removes_the_stored_object(tagworld, staged):
     with app.app_context():
         tag = db.session.get(Tag, w.own_tag)
         storage = _DeletingStorage()
-        with patch("src.services.storage_quota.reserve_room"), pytest.raises(IntegrityError):
-            # store_recording expects distinct tags; a repeat breaks the commit.
-            _store(w.owner, staged, storage, selected_tags=[tag, tag])
+        from src.models import RecordingTag
+        from src.services import tag_apply
+
+        def attach_twice(recording, tags, **kwargs):
+            # attach_tags keeps a repeated tag once; a second row for the
+            # same tag, added behind its back, breaks the commit.
+            added = tag_apply.attach_tags(recording, tags, **kwargs)
+            db.session.add(RecordingTag(recording_id=recording.id, tag_id=tags[0].id, order=99))
+            return added
+
+        with patch("src.services.storage_quota.reserve_room"), \
+                patch("src.services.recording_ingestion.attach_tags", attach_twice), \
+                pytest.raises(IntegrityError):
+            _store(w.owner, staged, storage, selected_tags=[tag])
         db.session.rollback()
         uploaded = [c for c in storage.calls if c[0] == "upload"]
         assert len(uploaded) == 1

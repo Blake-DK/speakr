@@ -1444,104 +1444,6 @@ body {
     margin-left: 0.25rem;
 }
 
-/* Floating Processing Indicator */
-.processing-indicator-floating {
-    position: sticky;
-    top: 0;
-    z-index: 15;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-accent);
-    border-radius: 0.5rem;
-    padding: 0.625rem 0.875rem;
-    margin-bottom: 0.75rem;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-    animation: slideDown 0.3s ease-out;
-}
-
-.dark .processing-indicator-floating {
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-}
-
-@keyframes slideDown {
-    from {
-        opacity: 0;
-        transform: translateY(-10px);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
-
-.processing-indicator-floating.minimized {
-    position: sticky;
-    top: 0;
-    right: 0;
-    width: auto;
-    padding: 0;
-    background: transparent;
-    border: none;
-    box-shadow: none;
-    justify-content: flex-end;
-    margin-bottom: 0.5rem;
-}
-
-.processing-indicator-content {
-    display: flex;
-    align-items: center;
-    gap: 0.625rem;
-}
-
-.processing-indicator-content i {
-    font-size: 1rem;
-}
-
-.processing-indicator-minimize {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 1.5rem;
-    height: 1.5rem;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-    border-radius: 0.25rem;
-    transition: all 0.2s ease;
-}
-
-.processing-indicator-minimize:hover {
-    background: var(--bg-tertiary);
-    color: var(--text-primary);
-}
-
-.processing-indicator-expand {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    border: 1px solid var(--border-accent);
-    background: var(--bg-secondary);
-    color: var(--text-accent);
-    cursor: pointer;
-    border-radius: 50%;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
-    transition: all 0.2s ease;
-}
-
-.dark .processing-indicator-expand {
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
-}
-
-.processing-indicator-expand:hover {
-    background: var(--bg-tertiary);
-    transform: scale(1.1);
-}
-
 /* Enhanced transcription display with speaker bubbles */
 .transcription-with-speakers {
     line-height: 1.6;
@@ -1762,9 +1664,10 @@ body {
    the audio. */
 .share-controls {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
-    min-height: 2rem;
+    min-height: 32px;
     margin-bottom: 0.75rem;
 }
 .share-controls__actions {
@@ -1773,11 +1676,80 @@ body {
     gap: 0.5rem;
     margin-left: auto;
 }
-.share-page .transcript-find {
-    margin-bottom: 0.75rem;
-    padding: 0.375rem 0.5rem;
-    border: 1px solid var(--border-primary);
-    border-radius: 0.75rem;
+/* One height for every button of the row, icon-only or labelled */
+.share-controls .share-btn {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 var(--sp-3);
+}
+.share-controls .share-btn--icon {
+    width: 32px;
+    padding: 0;
+}
+.share-controls .share-btn[aria-pressed="true"] {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+}
+/* The files of a public link, a fold docked under the notes and open when
+   the page loads: its list scrolls inside itself and the notes keep the
+   larger part; without notes the list has the tab to itself. */
+.share-files { --dock-pad: 0px; margin-top: 0.75rem; }
+.share-files > .pane-dock__body { max-height: 40vh; }
+.share-files:first-child { margin-top: 0; border-top: 0; }
+.share-files:first-child > .pane-dock__body { max-height: 70vh; }
+/* Find opens in the row, to the right of its button */
+.share-find {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex: 0 1 30rem;
+    min-width: 0;
+}
+.share-find .transcript-find {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    gap: var(--sp-1);
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+}
+.share-find .find-replace-bar__fields {
+    flex: 1 1 auto;
+}
+.share-find .find-replace-bar__field .field {
+    height: 32px;
+    min-height: 32px;
+}
+.share-find .find-replace-bar__actions {
+    flex-wrap: nowrap;
+}
+.share-controls .share-find .find-replace-bar__actions .btn {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+}
+@media (max-width: 639px) {
+    /* An open find takes the free width of the row, and Follow and Copy
+       keep only their icons, so the row stays one line */
+    .share-find:has(.transcript-find) {
+        flex: 1 1 0;
+    }
+    .share-controls:has(.transcript-find) .share-btn__label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+    }
+    .share-controls:has(.transcript-find) .share-controls__actions .share-btn {
+        width: 32px;
+        padding: 0;
+    }
+    .share-controls:has(.transcript-find) {
+        flex-wrap: nowrap;
+    }
 }
 .share-page [data-start-time] {
     cursor: pointer;
@@ -2007,6 +1979,81 @@ body {
     border-width: 0 2.5px 2.5px 0;
     transform: translate(-50%, -60%) rotate(45deg);
     animation: checkmarkDraw 0.2s ease-out;
+}
+
+/* Some, not all, of a list or group selected: a dash. */
+.selection-checkbox:indeterminate {
+    background-color: var(--bg-button);
+    border-color: var(--bg-button);
+}
+
+.selection-checkbox:indeterminate::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 8px;
+    height: 2.5px;
+    border-radius: 1px;
+    background: var(--text-button);
+    transform: translate(-50%, -50%);
+}
+
+.selection-checkbox:focus-visible {
+    outline: 2px solid var(--border-focus, var(--border-accent));
+    outline-offset: 2px;
+}
+
+:root { --select-master-height: 44px; }
+
+/* Selection mode, above the list: the count on the left and the master
+   checkbox on the right. --select-col-inset is the distance of the row
+   checkboxes from the edge of the sidebar, so the master checkboxes are in
+   the same column; a theme with other row margins sets the variable. */
+.select-master {
+    /* Stays at the top of the list while the list scrolls; the sticky
+       header of a date group is then below this row, at
+       --select-master-height. */
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    box-sizing: border-box;
+    height: var(--select-master-height);
+    background: var(--select-master-bg, var(--bg-secondary));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    padding: 0 var(--select-col-inset, 8px) 0 var(--sp-3);
+    border-bottom: 1px solid var(--border-primary);
+}
+
+.select-master__count {
+    font-size: var(--fs-label);
+    color: var(--text-muted);
+}
+
+.select-master__all {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    font-size: var(--fs-label);
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.select-master__all:hover { color: var(--text-primary); }
+
+/* The master checkbox of a date group, at the end of its header. */
+.recording-group-header.is-selecting { position: relative; }
+
+.recording-group-header .recording-group-header__select {
+    position: absolute;
+    inset-inline-end: var(--select-col-inset, 8px);
+    top: calc(50% - 9px);
 }
 
 /* Vue transition for slide-up (bulk action bar) */
@@ -2270,26 +2317,6 @@ body {
         padding: 1rem;
         background-color: var(--bg-secondary);
         border-bottom: 1px solid var(--border-primary);
-    }
-    
-    /* Mobile tab navigation */
-    .mobile-tab-nav {
-        flex-shrink: 0;
-        background-color: var(--bg-secondary);
-        border-bottom: 1px solid var(--border-primary);
-        padding: 0 1rem;
-    }
-    
-    .mobile-tab-nav .tab-list {
-        display: flex;
-        overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
-        scrollbar-width: none;
-        -ms-overflow-style: none;
-    }
-    
-    .mobile-tab-nav .tab-list::-webkit-scrollbar {
-        display: none;
     }
     
     .mobile-tab-button {
@@ -4562,6 +4589,82 @@ html.asr-editor-long body .modal-overlay {
     white-space: nowrap;
 }
 
+/* Trim mode (#660): the button in the bar and the bar with the two times */
+.asr-tl__trim-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 0 8px;
+    margin-left: auto;
+    border: var(--border-hairline) solid var(--border-secondary);
+    border-radius: 6px;
+    background: none;
+    color: var(--text-secondary);
+    font-size: var(--fs-meta);
+    cursor: pointer;
+}
+.asr-tl__trim-btn > i { font-size: 0.75rem; color: var(--text-muted); }
+.asr-tl__trim-btn + .asr-tl__zoom { margin-left: 0; }
+.asr-tl__trim-btn[aria-pressed="true"] { background: var(--bg-tertiary); color: var(--text-primary); cursor: default; }
+.asr-tl__trim-btn:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+@media (hover: hover) {
+    .asr-tl__trim-btn:hover:not(:disabled) { background: var(--bg-tertiary); color: var(--text-primary); }
+}
+.asr-tl__trim {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-4);
+    border-top: var(--border-hairline) solid var(--border-primary);
+    border-bottom: var(--border-hairline) solid var(--border-primary);
+    background: var(--bg-primary);
+}
+.asr-tl__trim-hint { margin: 0; font-size: 0.75rem; color: var(--text-muted); }
+.asr-tl__trim-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); }
+.asr-tl__trim-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-meta);
+    color: var(--text-secondary);
+}
+.asr-tl__trim-input {
+    width: 7.5rem;
+    min-height: 30px;
+    padding: 0 8px;
+    border: var(--border-hairline) solid var(--border-secondary);
+    border-radius: 6px;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+}
+.asr-tl__trim-input:focus { outline: 2px solid var(--border-focus); outline-offset: -1px; }
+.asr-tl__trim-input.is-invalid { border-color: var(--border-danger, var(--text-danger)); }
+.asr-tl__trim-kept {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 2px var(--sp-2);
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+.asr-tl__trim-effect { color: var(--text-muted); }
+.asr-tl__trim-actions { justify-content: flex-end; }
+.asr-tl__trim-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: auto;
+    font-size: var(--fs-meta);
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+.asr-tl__trim-summary > input { flex: none; width: 1rem; height: 1rem; }
+.asr-tl--trimming .asr-tl__canvas { cursor: grab; }
+
 @media (max-width: 639px) {
     .asr-tl { --tl-head: 118px; }
     .asr-tl__bar { padding: 0 var(--sp-2); min-height: 40px; }
@@ -4581,6 +4684,15 @@ html.asr-editor-long body .modal-overlay {
     .asr-tl--empties { --tl-head: 160px; }
     .asr-tl__head-audio,
     .asr-tl__mini-label { padding: 0 6px; }
+    .asr-tl__trim-btn { min-height: 36px; }
+    .asr-tl__trim { padding: var(--sp-2) var(--sp-3); }
+    .asr-tl__trim-hint { display: none; }
+    .asr-tl__trim-field { flex: 1 1 40%; }
+    .asr-tl__trim-input { width: 100%; min-height: 40px; }
+    .asr-tl__trim-kept { flex: 1 0 100%; }
+    .asr-tl__trim-summary { flex: 1 0 100%; min-height: 32px; }
+    /* Touch-sized, also in the themes that make .btn--sm smaller */
+    .asr-tl .asr-tl__trim-actions .btn { min-height: 40px; height: 40px; }
 }
 
 /* Phones: the same pane, stacked, with touch-sized controls and nothing that
@@ -5421,47 +5533,6 @@ textarea[ref="recordingNotesEditor"]:focus {
     }
 }
 
-/* --- Tab Navigation Responsive Styles --- */
-@media (max-width: 640px) {
-    /* Mobile tab navigation */
-    nav.tab-nav {
-        display: flex !important;
-        flex-direction: column !important;
-        gap: 0 !important;
-        border-bottom: none !important;
-        margin-bottom: 0 !important;
-        space: 0 !important;
-    }
-    
-    nav.tab-nav a,
-    nav.tab-nav button {
-        width: 100% !important;
-        text-align: left !important;
-        border-bottom: 1px solid var(--border-primary) !important;
-        border-left: 3px solid transparent !important;
-        border-right: none !important;
-        border-top: none !important;
-        padding: 0.75rem 1rem !important;
-        margin-bottom: 0 !important;
-        margin-left: 0 !important;
-        margin-right: 0 !important;
-        display: flex !important;
-        align-items: center !important;
-        white-space: nowrap !important;
-    }
-    
-    nav.tab-nav a.border-\\[var\\(--border-accent\\)\\],
-    nav.tab-nav button:has(.border-\\[var\\(--border-focus\\)\\]) {
-        border-left: 3px solid var(--border-accent) !important;
-        background-color: var(--bg-tertiary) !important;
-    }
-    
-    /* Fix spacing between elements */
-    .tab-nav > * + * {
-        margin-left: 0 !important;
-    }
-}
-
 /* Custom Checkbox Styling for Speaker Modal */
 input[type="checkbox"].speaker-checkbox {
     -webkit-appearance: none;
@@ -6175,6 +6246,8 @@ select:disabled {
 .spk-modal .spk-option.is-taken .spk-option-name { color: var(--text-muted); }
 
 .spk-modal .spk-spelling { display: flex; align-items: center; gap: var(--sp-2); }
+.spk-modal .spk-voice-differs > i { font-size: 10px; color: var(--text-warn-strong); }
+.spk-modal .spk-voice-differs > .t-meta { min-width: 0; }
 .spk-modal .spk-merge { width: 100%; }
 
 .spk-modal .spk-minor-header {
@@ -6405,21 +6478,10 @@ select:disabled {
     .app-header--detail .header-action__label { display: none; }
 }
 
-/* Per-speaker stats table in the narrow right pane: the lesser columns drop out
-   as the card narrows instead of making it scroll sideways. */
-.stats-speaker-card { container-type: inline-size; }
-@container (max-width: 440px) {
-    .stats-col-extra { display: none; }
-}
-@container (max-width: 300px) {
-    .stats-col-pct { display: none; }
-    .stats-speaker-card th, .stats-speaker-card td { padding-inline: 8px; }
-}
-
 /* ---- Recording view: one header row across the two panes ------------------- */
 
 /* The middle pane's bar (Transcription | Translation and its toolbar) and the
-   right pane's bar (Summary | Notes | Stats and its actions) read as one header
+   right pane's bar (Summary | Notes and its actions) read as one header
    row with one border, so neither may wrap onto a second line. When a bar's
    tabs and actions do not fit, static/js/modules/utils/tabs-bar-fit.js steps it
    down: fit-1 drops the Bubble label (icon and tooltip stay) and folds the right

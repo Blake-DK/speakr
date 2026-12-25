@@ -13,13 +13,7 @@ from src.models import ProcessingJob, Recording, User
 from src.services import recording_changes
 from src.services import transcription_translation as tt
 
-
-@pytest.fixture(autouse=True)
-def _disable_csrf():
-    prev = app.config.get('WTF_CSRF_ENABLED')
-    app.config['WTF_CSRF_ENABLED'] = False
-    yield
-    app.config['WTF_CSRF_ENABLED'] = prev
+pytestmark = pytest.mark.usefixtures("disable_csrf")
 
 
 @pytest.fixture
@@ -72,7 +66,13 @@ def test_no_limit_setting_still_sends_one_call_for_a_short_transcript(monkeypatc
     calls = []
     monkeypatch.setattr(tt, '_call_llm', _echo(calls))
     text = json.dumps([{"speaker": "A", "sentence": f"Sentence number {i}."} for i in range(20)])
-    with app.app_context(), patch('src.models.SystemSetting.get_setting', return_value=-1):
+
+    def setting(key, default=None):
+        # The length limit is what this test is about; every other setting,
+        # such as the prefix-cache flags, must keep its default.
+        return -1 if key == 'transcript_length_limit' else default
+
+    with app.app_context(), patch('src.models.SystemSetting.get_setting', side_effect=setting):
         out = json.loads(tt.translate_transcription_text(text, target_language="Spanish"))
     assert len(calls) == 1
     assert len(out) == 20

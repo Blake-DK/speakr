@@ -21,7 +21,7 @@ import src.api.tags as tags_module
 from src.app import app, db
 from src.models import Group, GroupMembership, InternalShare, Recording, RecordingTag, SharedRecordingState, Tag, User
 
-from tests.test_folder_group_shares import _client
+from tests.folder_shares_support import _client
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -102,13 +102,18 @@ def test_view_only_account_cannot_rename(world):
     assert db.session.get(Recording, w["rec"].id).title == "original"
 
 
-def test_editor_who_administers_the_group_may_reclassify(world):
-    """Same as applying a group tag directly: an editor who is a group admin may."""
+def test_editor_who_administers_the_group_may_reclassify_with_reshare(world):
+    """Same as applying a group tag directly: an editor who is a group admin
+    may, with re-share permission."""
     w = world
     w["share"].can_edit = True
     db.session.commit()
     recipient = _client(w["recipient"])
     tag_id = _personal_tag_on(recipient, w["rec"].id)
+    resp = recipient.put(f"/api/tags/{tag_id}", json={"group_id": w["group"].id})
+    assert (resp.status_code, resp.get_json()["code"]) == (403, "recording_share_denied")
+    w["share"].can_reshare = True
+    db.session.commit()
     assert recipient.put(f"/api/tags/{tag_id}", json={"group_id": w["group"].id}).status_code == 200
     assert db.session.get(Tag, tag_id).group_id == w["group"].id
 
@@ -134,8 +139,16 @@ def test_owner_applied_group_tag_still_lets_admin_edit(world):
     tag = Tag(name=f"g_{uuid.uuid4().hex[:6]}", user_id=w["recipient"].id, group_id=w["group"].id)
     db.session.add(tag)
     db.session.commit()
-    assert _client(w["owner"]).post(f"/api/recordings/{w['rec'].id}/tags", json={"tag_id": tag.id}).status_code == 200
-    resp = _client(w["recipient"]).post("/save", json={"id": w["rec"].id, "title": "renamed by admin"})
+    save = {"id": w["rec"].id, "title": "renamed by admin"}
+    url = f"/api/recordings/{w['rec'].id}/tags"
+    assert _client(w["owner"]).post(url, json={"tag_id": tag.id}).status_code == 200
+    # The view-only share by hand stays what it is
+    assert _client(w["recipient"]).post("/save", json=save).status_code == 403
+    db.session.delete(w["share"])
+    db.session.commit()
+    assert _client(w["owner"]).delete(f"{url}/{tag.id}").status_code == 200
+    assert _client(w["owner"]).post(url, json={"tag_id": tag.id}).status_code == 200
+    resp = _client(w["recipient"]).post("/save", json=save)
     assert resp.status_code == 200
     assert db.session.get(Recording, w["rec"].id).title == "renamed by admin"
 

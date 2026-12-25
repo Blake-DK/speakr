@@ -5,44 +5,42 @@ This blueprint was auto-generated from app.py route extraction.
 """
 
 import os
-import json
-from datetime import datetime, timedelta
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, Response, current_app
+from flask import Blueprint, jsonify, current_app
 from flask_login import login_required, current_user
-from werkzeug.utils import secure_filename
 
+from src.services.recording_deletion import users_can_delete
+from src.services.folder_assign import folders_enabled as _folders_enabled
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import SystemSetting
+from src.utils.route_errors import internal_error
 from src.config.version import get_version
 from src.utils.localization import format_file_size, api_error, translate
-from src.services.llm import TEXT_MODEL_BASE_URL, TEXT_MODEL_NAME
-from src.config.app_config import ASR_BASE_URL, USE_NEW_TRANSCRIPTION_ARCHITECTURE, TRANSCRIPTION_MODEL_OPTIONS
-from src.services.token_tracking import token_tracker
+from src.services import llm_config
+from src.config import settings_spec
+from src.config.app_config import ASR_BASE_URL, USE_NEW_TRANSCRIPTION_ARCHITECTURE
+from src.services.budget import usage_summary
 from src.services.transcription import TranscriptionCapability
+from src.utils.request_body import json_object_body
 
 # Create blueprint
 system_bp = Blueprint('system', __name__)
 
 # Configuration from environment
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
 USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
-ENABLE_CHUNKING = os.environ.get('ENABLE_CHUNKING', 'true').lower() == 'true'
+ENABLE_CHUNKING = settings_spec.ENABLE_CHUNKING.read()
 ENABLE_AUTO_EXPORT = os.environ.get('ENABLE_AUTO_EXPORT', 'false').lower() == 'true'
 
 # Import chunking service (will be set from app)
 chunking_service = None
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_system_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter, chunking_service
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter, chunking_service
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -66,10 +64,20 @@ def _user_search_scope():
 @login_required
 def save_user_preferences():
     """Save user preferences including UI language"""
-    data = request.json
-    
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
+
+    # A shipped interface locale, stored as its canonical code ('de-AT' is
+    # 'de'), or null for none (#659)
     if 'language' in data:
-        current_user.ui_language = data['language']
+        from src.utils.localization import match_language
+        value = data['language']
+        if value is not None:
+            value = match_language(value)
+            if not value:
+                return jsonify(api_error('invalid_ui_language')), 400
+        current_user.ui_language = value
 
     # Speaker-count entry mode for the transcription UIs (#362):
     # 'range' (min/max fields) or 'single' (one count stored as min == max).
@@ -140,7 +148,7 @@ def _storage_meter(user):
     if not u['quota_bytes']:
         return {'has_quota': False, 'used_bytes': u['used_bytes']}
     return {'has_quota': True, 'used_bytes': u['used_bytes'], 'quota_bytes': u['quota_bytes'],
-            'percentage': u['percentage'], 'used_label': format_file_size(u['used_bytes']),
+            'percentage': u['percentage'], 'level': u['level'], 'used_label': format_file_size(u['used_bytes']),
             'quota_label': format_file_size(u['quota_bytes'])}
 
 
@@ -153,30 +161,29 @@ def get_user_token_budget():
         user = current_user
         storage = _storage_meter(user)
 
-        # If user has no budget, return null to indicate unlimited
-        if not user.monthly_token_budget:
+        tokens = usage_summary(user)['tokens']
+        # No budget: has_budget false, and usage and percentage 0
+        if not tokens['limit']:
             return jsonify({
                 'has_budget': False,
                 'budget': None,
                 'usage': 0,
                 'percentage': 0,
+                'level': None,
                 'storage': storage,
             })
 
-        # Get current usage
-        current_usage = token_tracker.get_monthly_usage(user.id)
-        percentage = (current_usage / user.monthly_token_budget) * 100
-
         return jsonify({
             'has_budget': True,
-            'budget': user.monthly_token_budget,
-            'usage': current_usage,
-            'percentage': round(percentage, 1),
+            'budget': tokens['limit'],
+            'usage': tokens['used'],
+            'percentage': tokens['percentage'],
+            'level': tokens['level'],
             'storage': storage,
         })
     except Exception as e:
         current_app.logger.error(f"Error getting token budget for user {current_user.id}: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 # --- System Info API Endpoint ---
@@ -195,48 +202,60 @@ def get_system_info():
         # Use the same version detection logic as startup
         version = get_version()
 
-        # Get transcription connector info
+        # The default connector: the default model saved in System settings,
+        # else the environment. 'unknown' with every capability off when
+        # there is none. The deprecated flag decides only with
+        # USE_NEW_TRANSCRIPTION_ARCHITECTURE=false.
+        legacy_asr = USE_ASR_ENDPOINT and not USE_NEW_TRANSCRIPTION_ARCHITECTURE
         transcription_info = {
             'connector': 'unknown',
             'model': None,
-            'supports_diarization': USE_ASR_ENDPOINT,  # Backwards compatible default
+            'supports_diarization': legacy_asr,
             'supports_speaker_embeddings': False,
         }
+        saved_default_endpoint = None
 
         if USE_NEW_TRANSCRIPTION_ARCHITECTURE:
             try:
-                from src.services.transcription import get_registry
-                registry = get_registry()
-                connector = registry.get_active_connector()
+                from src.services import asr_config
+                connector = asr_config.default_connector()
                 if connector:
                     transcription_info = {
-                        'connector': registry.get_active_connector_name(),
+                        'connector': asr_config.default_connector_name() or 'unknown',
                         'model': getattr(connector, 'model', None),  # Model name if available
                         'supports_diarization': connector.supports_diarization,
                         'supports_speaker_embeddings': connector.supports(TranscriptionCapability.SPEAKER_EMBEDDINGS),
                     }
+                    if asr_config.default_profile_id() is not None:
+                        base_url = getattr(connector, 'base_url', None)
+                        saved_default_endpoint = base_url if isinstance(base_url, str) else None
             except Exception as e:
                 current_app.logger.warning(f"Could not get connector info: {e}")
 
-        # Determine ASR status from connector (new arch) or env var (legacy)
+        # ASR status: the default connector, or the deprecated flag with the
+        # legacy architecture.
         is_asr_connector = transcription_info.get('connector') == 'asr_endpoint'
-        asr_enabled = is_asr_connector or USE_ASR_ENDPOINT
+        asr_enabled = is_asr_connector or legacy_asr
 
-        # Determine the active transcription endpoint based on which connector is in use
-        if asr_enabled:
+        # The address transcriptions go to. A saved default has its own; the
+        # environment variables describe the environment connector only.
+        if saved_default_endpoint is not None:
+            active_endpoint = saved_default_endpoint
+        elif asr_enabled:
             active_endpoint = ASR_BASE_URL
         else:
             active_endpoint = os.environ.get('TRANSCRIPTION_BASE_URL', 'https://api.openai.com/v1')
 
+        llm = llm_config.resolve_config('text')
         info = {
             'version': version,
-            'llm_model': TEXT_MODEL_NAME,
+            'llm_model': llm['model_name'],
             'asr_enabled': asr_enabled,
             'transcription': transcription_info,
         }
         if current_user.is_admin:
             info.update({
-                'llm_endpoint': TEXT_MODEL_BASE_URL,
+                'llm_endpoint': llm['base_url'],
                 'transcription_endpoint': active_endpoint,  # The actual endpoint being used
                 # Legacy fields for backwards compatibility
                 'whisper_endpoint': os.environ.get('TRANSCRIPTION_BASE_URL', 'https://api.openai.com/v1'),
@@ -251,25 +270,37 @@ def get_system_info():
 
 
 def _get_transcription_model_options():
-    """Return the configured per-upload transcription model dropdown options.
+    """The visible configured profiles for the upload dropdown.
 
-    Resolution order:
-      1. SystemSetting `transcription_models_visible_json` (admin UI overrides)
-      2. TRANSCRIPTION_MODELS_AVAILABLE env var
-      3. Empty list (dropdown hidden)
-    Issue #266.
+    One option per visible profile, carrying the connector and the capability
+    map so the upload form adapts without another request. With no configured
+    profiles the list is empty, exactly as before the feature, so the dropdown
+    stays hidden and the environment default is used (issue #266).
     """
     try:
-        from src.models import SystemSetting
-        import json as _json
-        raw = SystemSetting.get_setting('transcription_models_visible_json', None)
-        if raw:
-            parsed = _json.loads(raw)
-            if isinstance(parsed, list):
-                return parsed
+        from src.services import asr_config as _ac
+        return [
+            {
+                'value': model['id'],
+                'label': model['label'],
+                'connector': model['connector'],
+                'model': model['model'],
+                'capabilities': model['capabilities'],
+            }
+            for model in _ac.visible_models()
+        ]
     except Exception:
-        pass
-    return list(TRANSCRIPTION_MODEL_OPTIONS)
+        return []
+
+
+def _get_transcription_environment_option():
+    """The environment (id, label, model) for tag and folder defaults that
+    name its model, or None."""
+    try:
+        from src.services import asr_config as _ac
+        return _ac.environment_option()
+    except Exception:
+        return None
 
 
 @system_bp.route('/api/config', methods=['GET'])
@@ -316,39 +347,43 @@ def get_config():
         try:
             from flask_login import current_user
             if current_user and current_user.is_authenticated:
-                can_delete = _self.USERS_CAN_DELETE or current_user.is_admin
-        except:
+                from src.services.recording_deletion import may_delete_recordings
+                can_delete = may_delete_recordings(current_user)
+        except Exception:
             pass  # If not authenticated, use default
 
         # The "Audio removed" filter matters when retention removes audio, or
         # when the user can remove audio by hand (same right as deleting).
         enable_audio_removed_filter = (_self.ENABLE_AUTO_DELETION and _self.DELETION_MODE == 'audio_only') or can_delete
 
-        # Get connector capabilities (new architecture)
-        # Defaults to USE_ASR_ENDPOINT for backwards compatibility
-        connector_supports_diarization = USE_ASR_ENDPOINT
-        connector_supports_speaker_count = USE_ASR_ENDPOINT  # ASR endpoint supports min/max speakers
+        # The capabilities of the default connector: the default model saved
+        # in System settings, else the environment. Without a connector every
+        # capability is off. The deprecated flag decides only with
+        # USE_NEW_TRANSCRIPTION_ARCHITECTURE=false.
+        legacy_asr = USE_ASR_ENDPOINT and not USE_NEW_TRANSCRIPTION_ARCHITECTURE
+        connector_supports_diarization = legacy_asr
+        connector_supports_speaker_count = legacy_asr  # ASR endpoint supports min/max speakers
         connector_supports_exact_speaker_count = False  # Exact-N connectors (openasr) declare it (#362)
-        connector_supports_hotwords = USE_ASR_ENDPOINT
-        connector_supports_initial_prompt = USE_ASR_ENDPOINT
+        connector_supports_hotwords = legacy_asr
+        connector_supports_initial_prompt = legacy_asr
         is_asr_connector = False
         if USE_NEW_TRANSCRIPTION_ARCHITECTURE:
             try:
-                from src.services.transcription import get_registry
-                registry = get_registry()
-                connector = registry.get_active_connector()
+                from src.services import asr_config
+                connector = asr_config.default_connector()
                 if connector:
                     connector_supports_diarization = connector.supports_diarization
                     connector_supports_speaker_count = connector.supports_speaker_count_control
                     connector_supports_exact_speaker_count = connector.supports_exact_speaker_count
                     connector_supports_hotwords = connector.supports_hotwords
                     connector_supports_initial_prompt = connector.supports_initial_prompt
-                    is_asr_connector = registry.get_active_connector_name() == 'asr_endpoint'
+                    is_asr_connector = asr_config.default_connector_name() == 'asr_endpoint'
             except Exception as e:
                 current_app.logger.warning(f"Could not get connector capabilities: {e}")
 
-        # Derive ASR status from connector or legacy env var
-        asr_enabled = is_asr_connector or USE_ASR_ENDPOINT
+        # ASR status: the default connector, or the deprecated flag with the
+        # legacy architecture.
+        asr_enabled = is_asr_connector or legacy_asr
 
         # Get user's default transcription language if authenticated
         user_transcription_language = ''
@@ -360,7 +395,7 @@ def get_config():
                     user_transcription_language = current_user.transcription_language
                 if current_user.summary_prompt:
                     user_summary_prompt = current_user.summary_prompt
-        except:
+        except Exception:
             pass
 
         # Admin-defined default summary prompt. Used by the upload form to
@@ -379,23 +414,24 @@ def get_config():
             'connector_supports_exact_speaker_count': connector_supports_exact_speaker_count,  # Exact-N only (#362)
             'connector_supports_hotwords': connector_supports_hotwords,
             'connector_supports_initial_prompt': connector_supports_initial_prompt,
-            'enable_internal_sharing': _self.ENABLE_INTERNAL_SHARING,
             'enable_audio_removed_filter': enable_audio_removed_filter,
-            'show_usernames_in_ui': _self.SHOW_USERNAMES_IN_UI,
+            # The hot settings the browser reads (src/utils/system_settings.py),
+            # with the search scope in effect in place of the saved one.
+            **system_settings.exposed_values(),
+            # An unreadable allow-list is null here. exposed_values sends the
+            # stored text, which would look like a list the picker could use.
+            'allowed_attachment_extensions': system_settings.attachment_extensions_for_client(),
             'user_search_scope': _user_search_scope(),
             'can_delete_recordings': can_delete,
-            'users_can_delete_enabled': _self.USERS_CAN_DELETE,
-            'enable_incognito_mode': _self.ENABLE_INCOGNITO_MODE,
-            'incognito_mode_default': _self.INCOGNITO_MODE_DEFAULT,
-            'enable_folders': SystemSetting.get_setting('enable_folders', False) == True,
+            'users_can_delete_enabled': users_can_delete(),
+            'enable_folders': _folders_enabled(),
             'enable_auto_export': ENABLE_AUTO_EXPORT,
-            'video_retention': _self.VIDEO_RETENTION,
             'max_audio_only_video_size_mb': max_audio_only_video_size_mb,
-            'max_concurrent_uploads': _self.MAX_CONCURRENT_UPLOADS,
             'user_transcription_language': user_transcription_language,
             'user_summary_prompt': user_summary_prompt,
             'admin_default_summary_prompt': admin_default_summary_prompt,
             'transcription_model_options': _get_transcription_model_options(),
+            'transcription_environment_option': _get_transcription_environment_option(),
             **chunking_info
         }
         # "What's new" after an update (src/config/version.py release_key)
@@ -403,18 +439,21 @@ def get_config():
             from flask_login import current_user
             if current_user and current_user.is_authenticated:
                 from src.config.version import get_version, release_key
+                from src.services.meeting_calendar import service as meeting_calendar
                 payload['whats_new'] = {
                     'enabled': bool(SystemSetting.get_setting('show_whats_new', True)),
                     'release': release_key(),
                     'version': get_version(),
                     'seen': current_user.whats_new_seen,
+                    # Notes about a feature are shown only to users who have it.
+                    'features': {'meeting_calendar': meeting_calendar.available_for(current_user)},
                 }
         except Exception as e:
             current_app.logger.warning(f"Could not read the What's new state: {e}")
         return jsonify(payload)
     except Exception as e:
         current_app.logger.error(f"Error fetching configuration: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -429,7 +468,7 @@ def get_csrf_token():
         return jsonify({'csrf_token': token})
     except Exception as e:
         current_app.logger.error(f"Error generating CSRF token: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 # --- Flask Routes ---
 
@@ -439,28 +478,18 @@ def get_csrf_token():
 def check_deletion_permission():
     """Check if the current user can delete recordings."""
     try:
-        can_delete = _self.USERS_CAN_DELETE or current_user.is_admin
+        from src.services.recording_deletion import may_delete_recordings
         return jsonify({
-            'can_delete': can_delete,
+            'can_delete': may_delete_recordings(current_user),
             'is_admin': current_user.is_admin,
-            'users_can_delete_enabled': _self.USERS_CAN_DELETE
+            'users_can_delete_enabled': users_can_delete()
         })
     except Exception as e:
         current_app.logger.error(f"Error checking deletion permissions: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "SHOW_USERNAMES_IN_UI": ('show_usernames_in_ui', 'SHOW_USERNAMES_IN_UI', False),
-    "ENABLE_INCOGNITO_MODE": ('enable_incognito_mode', 'ENABLE_INCOGNITO_MODE', False),
-    "INCOGNITO_MODE_DEFAULT": ('incognito_mode_default', 'INCOGNITO_MODE_DEFAULT', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "DELETION_MODE": ('deletion_mode', 'DELETION_MODE', 'full_recording'),
-    "VIDEO_RETENTION": ('video_retention', 'VIDEO_RETENTION', False),
-    "MAX_CONCURRENT_UPLOADS": ('max_concurrent_uploads', 'MAX_CONCURRENT_UPLOADS', 3),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils import system_settings
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_AUTO_DELETION', 'DELETION_MODE')

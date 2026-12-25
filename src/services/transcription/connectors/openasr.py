@@ -10,6 +10,7 @@ import logging
 import httpx
 from typing import Dict, Any, Set
 
+from ..base import effective_asr_timeout
 from ..base import (
     BaseTranscriptionConnector,
     TranscriptionCapability,
@@ -17,8 +18,12 @@ from ..base import (
     TranscriptionResponse,
     TranscriptionSegment,
     ConnectorSpecifications,
+    PROBE_TIMEOUT_SECONDS,
+    ProbeResult,
+    probe_failure,
+    probe_result_from_response,
 )
-from ..exceptions import TranscriptionError, ConfigurationError
+from ..exceptions import TranscriptionError, ConfigurationError, ProviderError
 from src.utils.error_body import summarize_error_body
 
 from src.utils.error_text import describe_body, log_failure
@@ -32,6 +37,7 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
         TranscriptionCapability.DIARIZATION,
         TranscriptionCapability.TIMESTAMPS,
         TranscriptionCapability.LANGUAGE_DETECTION,
+        TranscriptionCapability.LANGUAGE_SELECTION,
         TranscriptionCapability.CHUNKING,
         TranscriptionCapability.HOTWORDS,
         TranscriptionCapability.INITIAL_PROMPT,
@@ -40,6 +46,8 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
         TranscriptionCapability.EXACT_SPEAKER_COUNT,
     }
     PROVIDER_NAME = "openasr"
+    DISPLAY_NAME = "OpenASR"
+    DESCRIPTION = "OpenASR's OpenAI-compatible transcription server, with an exact speaker count."
 
     SPECIFICATIONS = ConnectorSpecifications(
         max_file_size_bytes=None,
@@ -54,7 +62,7 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
         self.base_url = base_url
         self.api_key = config.get('api_key', '')
         self.model = config.get('model', '')
-        self.default_diarize = config.get('diarize', False)
+        self.default_diarize = config.get('diarize', True)
         # Per-speaker voice embeddings (#380). OpenASR mirrors the WhisperX
         # contract: `return_speaker_embeddings=true` on the request, a
         # `speaker_embeddings` map keyed by speaker label in the verbose_json
@@ -65,6 +73,12 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
         super().__init__(config)
         if self.return_embeddings:
             self.CAPABILITIES = self.CAPABILITIES | {TranscriptionCapability.SPEAKER_EMBEDDINGS}
+
+    @property
+    def timeout(self):
+        """The asr_timeout_seconds setting (saved, else ASR_TIMEOUT in .env),
+        else the timeout of the connector's configuration. Read per request."""
+        return effective_asr_timeout(self._config_timeout)
 
     def _validate_config(self) -> None:
         if not self.config.get('base_url'):
@@ -118,7 +132,7 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
                 headers['Authorization'] = f'Bearer {self.api_key}'
 
             timeout = httpx.Timeout(
-                None, connect=30.0, read=float(self._config_timeout), write=float(self._config_timeout)
+                None, connect=30.0, read=float(self.timeout), write=float(self.timeout)
             )
 
             logger.info(f"OpenASR transcription: model={model}, diarize={should_diarize}")
@@ -139,13 +153,15 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
             body_excerpt = summarize_error_body(body, 800)
             logger.error(f"OpenASR request failed: {describe_body(e.response.status_code, body)}")
             logger.debug(f"OpenASR request failed: {e.response.status_code} {body_excerpt}")
-            raise TranscriptionError(
-                f"OpenASR request failed (status {e.response.status_code}): {body_excerpt}"
+            raise ProviderError(
+                f"OpenASR request failed (status {e.response.status_code}): {body_excerpt}",
+                provider=self.PROVIDER_NAME,
+                status_code=e.response.status_code,
             ) from e
 
         except httpx.TimeoutException as e:
-            logger.error(f"OpenASR request timed out after {self._config_timeout}s")
-            raise TranscriptionError(f"OpenASR request timed out after {self._config_timeout}s") from e
+            logger.error(f"OpenASR request timed out after {self.timeout}s")
+            raise TranscriptionError(f"OpenASR request timed out after {self.timeout}s") from e
 
         except Exception as e:
             error_msg = str(e)
@@ -157,7 +173,7 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
         speakers = set()
         full_text = data.get('text', '')
 
-        for seg in data.get('segments', []):
+        for seg in data.get('segments') or []:
             text = seg.get('text', '').strip()
             if diarize:
                 speaker = seg.get('speaker')
@@ -194,6 +210,29 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
             raw_response=data,
         )
 
+    def probe(self) -> ProbeResult:
+        headers = {}
+        if self.api_key:
+            headers['Authorization'] = f'Bearer {self.api_key}'
+        try:
+            response = httpx.get(
+                f'{self.base_url}/models',
+                headers=headers,
+                timeout=PROBE_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as error:
+            return probe_failure(error)
+        if response.status_code == 200:
+            return probe_result_from_response(response)
+        health_root = self.base_url[:-3] if self.base_url.endswith('/v1') else self.base_url
+        try:
+            health = httpx.get(f'{health_root}/health', headers=headers, timeout=PROBE_TIMEOUT_SECONDS)
+        except httpx.HTTPError as error:
+            return probe_failure(error)
+        if health.status_code < 400:
+            return ProbeResult(ok=True, models=[], status=health.status_code, message='Connected.')
+        return ProbeResult(ok=False, status=health.status_code, message=f'HTTP {health.status_code}')
+
     @classmethod
     def get_config_schema(cls) -> Dict[str, Any]:
         return {
@@ -206,21 +245,29 @@ class OpenASRTranscriptionConnector(BaseTranscriptionConnector):
                 },
                 "api_key": {
                     "type": "string",
+                    "writeOnly": True,
+                    "default": "",
                     "description": "API key (optional for loopback)"
                 },
                 "model": {
                     "type": "string",
+                    "default": "",
                     "description": "Model name (e.g. qwen3-asr-0.6b)"
                 },
                 "diarize": {
                     "type": "boolean",
-                    "default": False,
+                    "default": True,
                     "description": "Enable speaker diarization"
                 },
                 "timeout": {
                     "type": "integer",
                     "default": 1800,
                     "description": "Timeout in seconds"
+                },
+                "return_speaker_embeddings": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Request speaker embeddings (OpenASR >= #379)"
                 },
             },
         }

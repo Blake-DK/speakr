@@ -8,11 +8,33 @@ If a feature you care about is not on this list, the right place to ask
 is a GitHub discussion or issue. Roadmap order reflects design readiness
 and community demand, not strict priority.
 
-## Shipped in v0.9.0
+## Shipped releases
+
+The notes of every release are on the [GitHub Releases page](https://github.com/murtaza-nasir/speakr/releases).
+
+### v0.10 and v0.11 in brief
+
+- **v0.10** added the segment editor with a timeline and drafts, fast display
+  of long transcripts, and settings for who can create groups and who users
+  can find when sharing.
+- **v0.11** added the phone layout, the processing queue, the audit log,
+  keyboard shortcuts, one Transcription models settings section, the
+  audio.cpp connector, and the offline recorder page.
+
+### v0.12 in brief
+
+- **v0.12.5 and v0.12.6** put speaker stats in a folded section of the
+  Summary tab, added file attachments to recordings, and brought the
+  official Android app with full API v1 parity for mobile clients.
+- **v0.12.7 to v0.12.9** completed the API v1 parity for preferences, tags
+  and capability flags, added SSO group rules and the attachment extension
+  limit, and closed with security fixes and faster pages in v0.12.9.
+
+### Shipped in v0.9.0
 
 The first non-patch release in the v0.8 line. Everything in this
 section is released and available. Full detail in the
-[v0.9.0 release notes](https://github.com/murtaza-nasir/speakr/blob/master/release_notes_v0.9.0.md).
+[v0.9.0 release notes](https://github.com/murtaza-nasir/speakr/releases/tag/v0.9.0-alpha).
 
 ### Recording and capture
 
@@ -43,6 +65,10 @@ section is released and available. Full detail in the
   a browser download, so the recording never silently disappears (issues
   #297, #287, #313). File uploads from disk are excluded — the original
   still exists, so nothing is persisted or downloaded for them.
+- **File attachments on recordings (issue #174).** Shipped in v0.12.5.
+  Files can be attached in the Notes tab once an administrator enables
+  attachments, with per-file and per-recording limits and an optional
+  extension allowlist; see [Recording attachments](admin-guide/system-settings.md#recording-attachments).
 
 ### Interface
 
@@ -56,13 +82,14 @@ section is released and available. Full detail in the
   member of the design system: 56 px bottom navigation, contextual icons
   in the chevron row, edge-to-edge content, sticky speaker pills, a
   sticky editor Cancel / Save footer, and audio-player polish.
-- **Stats tab.** A per-recording tab showing total length, speaker count,
-  turns, and word count as headline cards, plus a per-speaker
-  time / % / turns / words / WPM breakdown and a silence row. Available
-  on desktop and mobile.
-- **Inquire `?upload=1` deep-link.** The "+ New Recording" button in
-  inquire mode now opens the main app's upload modal directly via a
-  query param instead of dropping you on the empty list.
+- **Speaker stats.** Per-recording stats showing total length, speaker
+  count, turns, and word count as headline cards, plus a per-speaker
+  time / % / turns / words / WPM breakdown and a silence row. A fold of
+  the Summary tab on desktop, a sheet on mobile.
+- **Inquire `?upload=1` deep-link.** The "+ New Recording" button on the
+  [Ask Ambrose](user-guide/inquire-mode.md) page now opens the main app's
+  upload modal directly via a query param instead of dropping you on the
+  empty list.
 - **Audio-player position preference.** A new Display tab in account
   settings lets you choose whether the desktop audio player sits at the
   bottom (default) or top of the recording detail surface.
@@ -90,12 +117,15 @@ section is released and available. Full detail in the
   speaker labelling now respects the user-configured confidence
   threshold rather than a hard-coded default.
 
-**Known follow-up — debounce `recording.updated`.** Rapid edits
-(notes autosave, retitling, tag changes) currently emit one
-`recording.updated` event per mutation. A 30s per-recording debounce
-window was in the original design and is planned for a later release.
-Receivers that want to deduplicate today can group on
-`(recording_id, fields_changed)` within a short window.
+**Debounce of `recording.updated`.** Rapid edits (notes autosave,
+retitling, tag changes) are folded into a pending `recording.updated`
+delivery for the same recording and `fields_changed` when one has
+not been attempted yet, so an autosave burst gives one delivery.
+After a delivery has been attempted, further edits emit their own
+event. A 30s per-recording debounce window was in the original
+design but has not been implemented. Receivers that want to
+deduplicate can group on `(recording_id, fields_changed)` within a
+short window.
 
 ## Open ideas (not yet designed)
 
@@ -111,8 +141,6 @@ in detail yet:
 - **Worker priority / fallback routing for hybrid transcription setups.**
   Schema changes required for proper worker identity tracking (issue
   #255).
-- **File attachments on recordings.** Attach slides, related docs, or
-  other supporting material to a recording (issue #174).
 
 ## How to influence priority
 

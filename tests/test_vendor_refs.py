@@ -15,10 +15,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF = re.compile(r"vendor/(js|css|fonts|webfonts)/([A-Za-z0-9_.\-]+)")
 
 
-def _downloaded():
+def _script():
     spec = importlib.util.spec_from_file_location("deps", os.path.join(ROOT, "scripts", "download_offline_deps.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def _downloaded():
+    mod = _script()
     names = set()
     for group in mod.DEPENDENCIES.values():
         if isinstance(group, dict):
@@ -49,7 +54,19 @@ def test_referenced_vendor_files_are_downloaded_by_the_build():
     assert not missing, f"vendor files referenced but not downloaded at build: {missing}"
 
 
-def test_the_page_header_loads_the_downloaded_vue_build():
-    text = open(os.path.join(ROOT, "static", "js", "global-header.js"), encoding="utf-8").read()
-    assert "vendor/js/vue.global.js" in text
-    assert "vue.global.prod.js" not in text
+def test_the_font_awesome_css_names_only_downloaded_fonts():
+    mod = _script()
+    css = "".join(
+        f'@font-face{{src:url(../webfonts/{name}.woff2) format("woff2"),url(../webfonts/{name}.ttf) format("truetype")}}'
+        for name in ("fa-solid-900", "fa-regular-400", "fa-brands-400", "fa-v4compatibility"))
+    urls = re.findall(r"url\(([^)]*)\)", mod.local_font_urls(css))
+    assert urls and sorted(urls) == sorted(f"../fonts/webfonts/{name}" for name in mod.FONTAWESOME_FONTS)
+
+
+def test_the_image_has_minified_stylesheets_with_versioned_fonts():
+    docker = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read()
+    assert "esbuild static/css/*.css static/css/themes/*.css --minify" in docker
+    assert 'sed -i "s/\\.woff2/&?v=$(cat VERSION)/g"' in docker
+    copied = docker.index("COPY --from=js-stage /build/static/css /app/static/css")
+    # After the sources, and before the compiled Tailwind stylesheet.
+    assert docker.index("COPY . .") < copied < docker.index("COPY --from=css-stage")

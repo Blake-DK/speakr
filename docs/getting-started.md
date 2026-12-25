@@ -6,7 +6,7 @@ Get Speakr up and running in a few minutes using the pre-built Docker image! Thi
 
 ## Prerequisites
 
-Before you begin, make sure you have Docker and Docker Compose installed on your system. You'll also need an API key for either OpenAI or OpenRouter (or a compatible service), at least 2GB of available RAM, and about 10GB of available disk space for storing recordings and transcriptions.
+Before you begin, make sure you have Docker and Docker Compose installed on your system. You will also need a way to reach a text model and a transcription service: a cloud API key such as OpenAI or OpenRouter, a local server, or a transcription service configured in System settings after the first start. For the system requirements of a production deployment, see [Prerequisites](getting-started/installation.md#prerequisites).
 
 ## Step 1: Create Project Directory
 
@@ -15,33 +15,38 @@ First, create a directory for your Speakr installation and navigate into it:
 ```bash
 mkdir speakr
 cd speakr
+mkdir -p uploads instance
 ```
+
+The `uploads` and `instance` directories hold your recordings and database and are mounted by the Compose file. Files written by the container in these directories are owned by root, so `sudo` can be required to change or remove them on the host.
 
 ## Step 2: Download Configuration Files
 
-Download the Docker Compose configuration and the unified environment template:
+Download the Docker Compose configuration and the environment reference:
 
 ```bash
 # Download docker compose example
 wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/docker-compose.example.yml -O docker-compose.yml
 
-# Download the unified configuration template (supports all providers)
-wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.transcription.example -O .env
+# Download the environment reference (supports all providers)
+wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.example -O .env
 ```
 
-The unified configuration auto-detects your transcription provider based on your settings:
+If `wget` is not installed (for example on a stock macOS install), download the same URLs with `curl -o <file> <url>` instead.
 
-- **OpenAI with diarization**: Set `TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize`
-- **Self-hosted ASR/WhisperX**: Set `ASR_BASE_URL=http://your-asr:9000`
+The transcription provider is detected from these settings:
+
+- **OpenAI**: Set `TRANSCRIPTION_MODEL=gpt-transcribe`. Use `gpt-4o-transcribe-diarize` instead if you need OpenAI to identify speakers, keeping in mind that OpenAI shuts it down on 26 February 2027.
+- **Self-hosted ASR/WhisperX**: Set `ASR_BASE_URL=http://your-asr:9000`, and `ASR_API_KEY` only when the service requires a key
 - **Legacy Whisper**: Set `TRANSCRIPTION_MODEL=whisper-1`
 
 > **Note:** For self-hosted ASR with speaker diarization, you'll need an additional Docker container. See [Running ASR Service for Speaker Diarization](getting-started/installation.md#running-asr-service-for-speaker-diarization) for complete setup instructions.
 
 ## Step 3: Configure Your API Keys
 
-Open the `.env` file in your preferred text editor. Speakr requires **two types of API keys**:
+Open the `.env` file in your preferred text editor. Configure a text model and a transcription service; each works with a cloud API key or with a self-hosted or local server:
 
-### Required: Text Generation Model (for summaries, titles, chat)
+### Text Generation Model (for summaries, titles, chat)
 
 ```bash
 # For text generation - OpenRouter (recommended, access to many models)
@@ -63,22 +68,25 @@ A local server such as Ollama, vLLM or llama.cpp works as well: set `TEXT_MODEL_
 
 For OpenAI's latest GPT-5 models (`gpt-5`, `gpt-5-mini`, `gpt-5-nano`), you must use the OpenAI API directly. See the [Model Configuration Guide](admin-guide/model-configuration.md) for detailed GPT-5 setup.
 
-### Required: Transcription Service
+### Transcription Service
 
-Choose ONE of the following options:
+Choose ONE of the following options. The transcription service can also be configured after the first start, in **Admin -> System settings -> Transcription models**, with no transcription variable in `.env`; see [Transcription without environment variables](admin-guide/model-configuration.md#transcription-without-environment-variables). Until a default model exists, recordings fail with the message "No default transcription model is configured".
 
-**Option A: OpenAI with Speaker Diarization (Recommended)**
+**Option A: OpenAI Transcribe (Recommended for a quick start)**
 ```bash
 TRANSCRIPTION_API_KEY=sk-your_openai_api_key
-TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize
+TRANSCRIPTION_MODEL=gpt-transcribe
 ```
-This provides high-quality transcription with automatic speaker identification - no GPU or self-hosted service required. Note: For longer files (over ~23 minutes), speaker tracking across chunks supports up to 4 speakers.
+This needs no GPU and no self-hosted service. Whether speakers are identified depends on the connector: OpenAI's `gpt-4o-transcribe-diarize` labels them, while `gpt-transcribe` does not, and self-hosted ASR endpoints and the other diarizing connectors return speaker labels of their own. For longer files (over ~23 minutes) with `gpt-4o-transcribe-diarize`, speaker tracking across chunks supports up to 4 speakers.
+
+> **Note:** OpenAI shuts down `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` and `gpt-4o-transcribe-diarize` on 26 February 2027. `gpt-transcribe` replaces them but does not identify speakers. For speaker labels, use a [self-hosted ASR endpoint](getting-started/installation.md#for-self-hosted-asr-endpoint-recommended-for-best-quality) or another connector that diarizes.
 
 **Option B: Self-hosted ASR/WhisperX (Best for privacy)**
 ```bash
 ASR_BASE_URL=http://whisper-asr:9000
+# ASR_API_KEY=the_key_of_the_service  # only when the service requires a key
 ASR_DIARIZE=true
-# Optional: Enable voice profiles (WhisperX only)
+# Optional: Enable voice profiles (WhisperX, or OpenASR from openasr#379 onward)
 ASR_RETURN_SPEAKER_EMBEDDINGS=true
 ```
 Requires running an additional ASR container. See [Running ASR Service for Speaker Diarization](getting-started/installation.md#running-asr-service-for-speaker-diarization) for setup instructions.
@@ -89,7 +97,7 @@ TRANSCRIPTION_API_KEY=sk-your_openai_api_key
 TRANSCRIPTION_MODEL=whisper-1
 ```
 
-When using ASR or OpenAI diarization models, [speaker diarization](features.md#speaker-diarization) is automatically enabled, allowing Speakr to identify different speakers in your recordings. After transcription, you'll need to [identify speakers](user-guide/transcripts.md#speaker-identification) to build your speaker library.
+Speaker [diarization](features.md#speaker-diarization) is enabled automatically by the connectors that support it, such as a self-hosted ASR endpoint or OpenAI's `gpt-4o-transcribe-diarize`, and lets Speakr label different speakers in your recordings. After transcription, you'll need to [identify speakers](user-guide/transcripts.md#speaker-identification) to build your speaker library.
 
 ## Step 4: Configure Admin Account
 
@@ -98,10 +106,10 @@ Speakr automatically creates an admin user on first startup. Configure these cre
 ```bash
 ADMIN_USERNAME=admin
 ADMIN_EMAIL=admin@example.com
-ADMIN_PASSWORD=changeme
+ADMIN_PASSWORD=your-own-password
 ```
 
-Make sure to change these values to something secure, especially the password. This admin account will be created automatically when you first start Speakr, and you'll use these credentials to sign in. The first user created through this method becomes the system administrator with full access to all features including user management and system settings.
+The example file leaves `ADMIN_PASSWORD` empty: set a password of your own, 8 characters or more. No admin account is created while it is empty, and with registration closed nobody can sign in. This admin account will be created automatically when you first start Speakr, and you'll use these credentials to sign in. The first user created through this method becomes the system administrator with full access to all features including user management and system settings.
 
 ## Step 5: Launch Speakr
 
@@ -111,13 +119,13 @@ With your configuration complete, start Speakr using Docker Compose:
 docker compose up -d
 ```
 
-The first launch will take a few minutes as Docker downloads the pre-built image (about 3GB) and initializes the database. You can monitor the startup process by viewing the logs:
+The first launch will take a few minutes as Docker downloads the pre-built image (about 4.4GB for the full image, or about 725MB for the `lite` tag) and initializes the database. You can monitor the startup process by viewing the logs:
 
 ```bash
 docker compose logs -f app
 ```
 
-Look for a message indicating that the Flask application is running and ready to accept connections. Press Ctrl+C to exit the log view (this won't stop the container).
+Look for a Gunicorn message indicating that the server is listening on port 8899. Press Ctrl+C to exit the log view (this won't stop the container).
 
 ## Step 6: Access Speakr
 
@@ -127,11 +135,11 @@ Once the container is running, open your web browser and navigate to:
 http://localhost:8899
 ```
 
-Sign in with the admin credentials you configured in Step 4. You should now see the Speakr main screen, ready for your first recording.
+Sign in with the email address and password from Step 4 (`ADMIN_EMAIL` and `ADMIN_PASSWORD`). The sign-in form asks for an email address, not the `ADMIN_USERNAME`. You should now see the Speakr main screen, ready for your first recording.
 
 ## Your First Recording
 
-After signing in, you can immediately start using Speakr. Click the "New recording" button in the top navigation to either upload an existing audio file or start a [live recording](user-guide/recording.md). For detailed instructions, see the [recording guide](user-guide/recording.md). For uploads, Speakr supports [common audio formats](faq.md#what-audio-formats-does-speakr-support) like MP3, M4A, WAV, and more, with files up to 500MB by default. You can adjust this limit in [system settings](admin-guide/system-settings.md). For live recording, you can capture from your microphone, system audio, or both simultaneously.
+After signing in, you can immediately start using Speakr. Click the "New recording" button in the top navigation to either upload an existing audio file or start a [live recording](user-guide/recording.md). For detailed instructions, see the [recording guide](user-guide/recording.md). For uploads, Speakr supports [common audio formats](faq.md#what-audio-formats-does-speakr-support) like MP3, M4A, WAV, and more, with files up to 250MB by default. You can adjust this limit in [system settings](admin-guide/system-settings.md). For live recording, you can capture from your microphone, system audio, or both simultaneously.
 
 ## Setting Up Collaboration (Optional)
 
@@ -184,9 +192,9 @@ For more details on collaboration features, see the [Sharing & Collaboration gui
 
 ## Optional Features
 
-### Enable Inquire Mode
+### Enable Ask Ambrose
 
-[Inquire Mode](user-guide/inquire-mode.md) allows you to search across all your recordings using natural language questions. Learn more about [semantic search capabilities](features.md#semantic-search-inquire-mode) in the features guide. To enable it, set this in your `.env` file:
+[Ask Ambrose](user-guide/inquire-mode.md) allows you to search across all your recordings using natural language questions. Learn more about [semantic search capabilities](features.md#semantic-search-ask-ambrose) in the features guide. To enable it, set this in your `.env` file:
 
 ```bash
 ENABLE_INQUIRE_MODE=true
@@ -194,7 +202,7 @@ ENABLE_INQUIRE_MODE=true
 
 Then restart the container with `docker compose restart` for the change to take effect.
 
-Once Inquire Mode works, you can additionally try the [agentic mode beta](user-guide/inquire-mode.md#agent-mode-beta) (`ENABLE_INQUIRE_AGENT=true`), which answers by iteratively searching and reading your recordings, with live activity display and timestamped, click-to-play citations. The agent also gives the recording chat access to your library. See [Ambrose settings](admin-guide/ambrose.md).
+Once Ask Ambrose works, you can additionally try the [agentic mode beta](user-guide/inquire-mode.md#agent-mode-beta) (`ENABLE_INQUIRE_AGENT=true`), which answers by iteratively searching and reading your recordings, with live activity display and timestamped, click-to-play citations. The agent also gives the recording chat access to your library. See [Ambrose settings](admin-guide/ambrose.md).
 
 ### Enable User Registration
 

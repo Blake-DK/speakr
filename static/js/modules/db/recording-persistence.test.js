@@ -176,6 +176,11 @@ describe('recording-persistence', () => {
             expect(mock.stores.get(STORE_NAME).get('current')).toMatchObject({ mode: 'meeting' });
         });
 
+        it('keeps the account it was recorded under, and none when not given (#650)', async () => {
+            expect((await mod.startRecordingSession({ mode: 'microphone', ownerId: 7 })).ownerId).toBe('7');
+            expect((await mod.startRecordingSession({ mode: 'microphone' })).ownerId).toBeNull();
+        });
+
         it('keeps caller-provided values', async () => {
             const session = await mod.startRecordingSession({
                 mode: 'voice', notes: 'hi', tags: ['x'], asrOptions: { diarize: true }, mimeType: 'audio/ogg',
@@ -253,7 +258,8 @@ describe('recording-persistence', () => {
         it('warns and returns when there is no active session', async () => {
             await mod.initDB();
             await mod.updateRecordingMetadata({ duration: 1 });
-            expect(console.warn).toHaveBeenCalled();
+            expect(console.warn).toHaveBeenCalledWith('[RecordingDB] No active session to update');
+            expect(mock.stores.get(STORE_NAME).get('current')).toBeUndefined();
         });
 
         it('swallows errors from the store', async () => {

@@ -4,40 +4,48 @@ Group management and collaboration.
 This blueprint was auto-generated from app.py route extraction.
 """
 
-import os
-import json
-import re
-from datetime import datetime, timedelta
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, Response, current_app
+from flask import Blueprint, jsonify, current_app
 from flask_login import login_required, current_user
-from werkzeug.utils import secure_filename
 
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import (Group, GroupMembership, Recording,
+                        RecordingTag, Tag, User)
 from src.utils.localization import api_error, translate
+from src.utils.request_body import flag_fields, is_db_id, json_object_body
+
+# Group.name is String(100); PostgreSQL refuses a longer one at commit.
+GROUP_NAME_MAX_LENGTH = 100
+
+
+def _group_fields_error(data):
+    """The 400 for a name or description that is not a string (null is
+    no value) or a name past the column length, or None (#687)."""
+    for field in ('name', 'description'):
+        if data.get(field) is not None and not isinstance(data[field], str):
+            return jsonify(api_error('field_must_be_string', field=field)), 400
+    if len((data.get('name') or '').strip()) > GROUP_NAME_MAX_LENGTH:
+        return jsonify(api_error('field_too_long', field='name', max=GROUP_NAME_MAX_LENGTH)), 400
+    return None
 from src.services import audit
-from src.services.auto_shares import drop_stale_auto_shares, ensure_recipient_state
+from src.services.auto_shares import drop_stale_auto_shares
+from src.services.retention import keep_as_before, keeping_state, source_recordings
+from src.services.tag_sharing import apply_tag_shares
 from src.auth.permissions import CREATE_GROUPS, group_has_grant, set_group_grant, user_can
 from sqlalchemy.exc import IntegrityError
+
+from src.utils.search import text_equals
 
 # Create blueprint
 groups_bp = Blueprint('groups', __name__)
 
-# Configuration from environment
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
-USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
-
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_groups_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -81,14 +89,14 @@ def _group_name_taken(name, exclude_id=None):
     Checked when a group is created or renamed to a different name
     (update_team), never for a group keeping its own name.
     """
-    query = Group.query.filter(db.func.lower(Group.name) == name.lower())
+    query = Group.query.filter(text_equals(Group.name, name))
     if exclude_id is not None:
         query = query.filter(Group.id != exclude_id)
     return query.first() is not None
 
 
 def _find_user_exactly(identifier):
-    """The account with exactly this username, or else this email address.
+    """The account with exactly this username or this email address.
 
     The email comparison ignores case. No partial match, so a group admin who
     is not a site admin can add a person whose username or email they already
@@ -145,44 +153,9 @@ def sync_team_tag_shares(group_id):
         for recording in recordings:
             recordings_processed += 1
 
-            # Determine who to share with
-            if tag.auto_share_on_apply:
-                group_members = GroupMembership.query.filter_by(group_id=group_id).all()
-            elif tag.share_with_group_lead:
-                group_members = GroupMembership.query.filter_by(group_id=group_id, role='admin').all()
-            else:
-                continue
-
-            for membership_to_share in group_members:
-                # Skip the recording owner
-                if membership_to_share.user_id == recording.user_id:
-                    continue
-
-                # Check if already shared
-                existing_share = InternalShare.query.filter_by(
-                    recording_id=recording.id,
-                    shared_with_user_id=membership_to_share.user_id
-                ).first()
-
-                if not existing_share:
-                    # Create internal share with correct permissions
-                    # Group admins get edit permission, regular members get read-only
-                    share = InternalShare(
-                        recording_id=recording.id,
-                        owner_id=recording.user_id,
-                        shared_with_user_id=membership_to_share.user_id,
-                        can_edit=(membership_to_share.role == 'admin'),
-                        can_reshare=False,
-                        source_type='group_tag',
-                        source_tag_id=tag.id
-                    )
-                    db.session.add(share)
-
-                    # The recipient's state row, reused when an earlier share left one (#571)
-                    ensure_recipient_state(recording.id, membership_to_share.user_id)
-
-                    shares_created += 1
-                    current_app.logger.info(f"Synced share: Recording {recording.id} with user {membership_to_share.user_id} (role={membership_to_share.role}) via group tag {tag.id}")
+            # The rule of applying the tag and of the end of processing: the
+            # current members, by what the tag gives this recording
+            shares_created += apply_tag_shares(recording, tag, sharing_enabled=_self.ENABLE_INTERNAL_SHARING)
 
     db.session.commit()
 
@@ -239,7 +212,12 @@ def create_team():
     if not _self.ENABLE_INTERNAL_SHARING:
         return jsonify(api_error('groups_require_internal_sharing')), 403
 
-    data = request.get_json(silent=True) or {}
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
+    field_error = _group_fields_error(data)
+    if field_error:
+        return field_error
     name = (data.get('name') or '').strip()
     description = (data.get('description') or '').strip()
 
@@ -313,7 +291,15 @@ def update_team(group_id):
     if not current_user.is_admin and not is_group_admin:
         return jsonify(api_error('admin_required')), 403
 
-    data = request.get_json(silent=True) or {}
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
+    field_error = _group_fields_error(data)
+    if field_error:
+        return field_error
+    flags, flag_error = flag_fields(data, ('members_create_groups_granted',))
+    if flag_error:
+        return flag_error
     name = (data.get('name') or '').strip()
     description = (data.get('description') or '').strip()
 
@@ -321,7 +307,7 @@ def update_team(group_id):
         # A permission grant, which only a site admin may change (#576)
         if not current_user.is_admin:
             return jsonify(api_error('admin_required')), 403
-        set_group_grant(CREATE_GROUPS, group.id, bool(data['members_create_groups_granted']))
+        set_group_grant(CREATE_GROUPS, group.id, flags['members_create_groups_granted'])
 
     if name:
         # Only a rename to a different name is checked against the other
@@ -367,17 +353,22 @@ def delete_team(group_id):
 
     group_name = group.name
     member_ids = [m.user_id for m in group.memberships]
-    # The group's folders become personal folders of their creators. A
-    # parent created by someone else would then be in another user's
-    # scope, so that child becomes top level (#585).
-    group_folders = {folder.id: folder for folder in group.folders}
-    for folder in group_folders.values():
-        parent = group_folders.get(folder.parent_id)
-        if folder.parent_id is not None and (parent is None or parent.user_id != folder.user_id):
-            folder.parent_id = None
+    # The group's tags and folders go with it. As personal ones of their
+    # creators they would stay on recordings of other members, whose owners
+    # could neither see nor remove them.
+    from src.studio.sharing import keep_folders_of as _studio_keep_folders_of  # studio add-on
+    _studio_keep_folders_of(group)  # studio add-on: a project keeps its folder and its recordings
+    tags, folders = list(group.tags), list(group.folders)
+    states = {recording: keeping_state(recording) for recording in source_recordings(tags, folders)}
+    for source in (*tags, *folders):
+        db.session.delete(source)
+    db.session.flush()
     db.session.delete(group)
     # The group's tags and folders no longer share anything (#570)
     drop_stale_auto_shares(user_ids=member_ids)
+    # A recording that only the group protected from deletion, or kept for
+    # longer, is exempt from now on
+    keep_as_before(states)
     audit.record_in_tx('group.deleted', group_id=group_id)
     db.session.commit()
 
@@ -408,13 +399,17 @@ def add_team_member(group_id):
     if not current_user.is_admin and not is_group_admin:
         return jsonify(api_error('admin_required')), 403
 
-    data = request.get_json(silent=True) or {}
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
     role = data.get('role', 'member')
     identifier = data.get('identifier')
     identifier = identifier.strip() if isinstance(identifier, str) else ''
 
     if role not in ['admin', 'member']:
         return jsonify(api_error('invalid_group_role')), 400
+    if data.get('user_id') and not is_db_id(data['user_id']):
+        return jsonify(api_error('invalid_integer_value')), 400
 
     if current_user.is_admin and data.get('user_id'):
         # Site admins pick from the full user list (/admin/users)
@@ -467,7 +462,9 @@ def update_team_member(group_id, user_id):
     if not current_user.is_admin and not is_group_admin:
         return jsonify(api_error('admin_required')), 403
 
-    data = request.get_json()
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     role = data.get('role')
 
     if role not in ['admin', 'member']:
@@ -521,10 +518,5 @@ def remove_team_member(group_id, user_id):
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_INTERNAL_SHARING', 'ENABLE_AUTO_DELETION')

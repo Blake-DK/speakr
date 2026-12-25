@@ -15,6 +15,7 @@
  */
 
 import { createPageShortcuts, globalBindings, openShortcutHelp } from '../utils/shortcut-help.js';
+import { canDeleteRecording } from '../utils/recording-rules.js';
 
 /** The id after `current` in `ids`, `step` rows on (the first row from nowhere); the ends do not wrap. */
 export function neighborId(ids, current, step) {
@@ -48,7 +49,7 @@ export function useAppShortcuts(ctx) {
     const {
         t, currentView, selectedRecording, recordings, visibleRecordingIds, selectedTab, isSidebarCollapsed,
         showAdvancedFilters, selectionMode, chatPanelState, queuePopupShown, queuePanelOpen, videoFullscreen,
-        hasRecordingStats, processedTranscription, viewingTranslation, editingSummary, editingNotes, transcriptFind,
+        showRecordingStats, setStatsExpanded, processedTranscription, viewingTranslation, editingSummary, editingNotes, transcriptFind,
         playbackRate, playbackSpeeds, canDeleteRecordings, menus,
         selectRecording, toggleHighlight, toggleInbox, toggleArchive, confirmDelete, switchToUploadView,
         toggleSidebar, toggleAudioPlayback, skipAudio, setPlaybackRate, copyTranscription, copySummary, copyNotes,
@@ -141,10 +142,18 @@ export function useAppShortcuts(ctx) {
         const field = chatField();
         if (field) field.focus();
     };
+    // 3 was the Stats tab: the speaker stats are now a folded section at the
+    // end of the summary tab, and the key opens that section.
+    const TAB_KEYS = ['summary', 'notes', 'stats', 'events'];
     const tab = (name, shown = () => true) => ({
-        keys: [String(['summary', 'notes', 'stats', 'events'].indexOf(name) + 1)], scope: 'recording', group: 'recording',
+        keys: [String(TAB_KEYS.indexOf(name) + 1)], scope: 'recording', group: 'recording',
         label: `shortcuts.tab.${name}`, when: () => !!open() && shown(), run: () => { selectedTab.value = name; },
     });
+    const showStats = () => {
+        selectedTab.value = 'summary';
+        // The stats are docked at an edge of the Summary pane: open, they are in view
+        setStatsExpanded(true);
+    };
 
     // ---- Escape, from the top down -------------------------------------------
 
@@ -192,12 +201,12 @@ export function useAppShortcuts(ctx) {
         { keys: ['a'], scope: ['list', 'recording'], group: 'list', label: 'shortcuts.archive',
             when: () => !!target(), run: () => toggleArchive(target()) },
         { keys: ['#'], scope: ['list', 'recording'], group: 'list', label: 'shortcuts.delete',
-            when: () => !!target() && canDeleteRecordings.value && target().can_delete !== false, run: () => confirmDelete(target()) },
+            when: () => canDeleteRecording(target(), { canDeleteRecordings: canDeleteRecordings.value }), run: () => confirmDelete(target()) },
         { keys: ['Ctrl+A'], scope: 'list', group: 'list', label: 'shortcuts.selectAll' },
 
         tab('summary'),
         tab('notes'),
-        tab('stats', () => !!hasRecordingStats.value),
+        { ...tab('stats', () => !!showRecordingStats.value && !editingSummary.value), run: showStats },
         tab('events', () => { const r = open(); return !!(r.events && r.events.length > 0); }),
         { keys: ['v'], scope: 'recording', group: 'recording', label: 'shortcuts.toggleView',
             when: () => !!processedTranscription.value.hasDialogue, run: () => toggleTranscriptionViewMode() },

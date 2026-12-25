@@ -7,7 +7,7 @@ reference is read again with the access of the person sending that turn:
 - a material: anyone who may see the project may read it; a PDF or an image
   goes as a file, a slide deck as its extracted text;
 - a recording: only if Speakr lets that person open it
-  (``has_recording_access``); its transcript goes as text, whole when it fits
+  (``src/services/recording_access.py``); its transcript goes as text, whole when it fits
   and otherwise cut, with a line that says so.
 
 One that is gone, or that the person may not open, becomes a one-line note,
@@ -196,9 +196,9 @@ def cost(ref):
 
 def load(ref, project, user):
     """One stored reference as a provider attachment, read with this person's access; a note otherwise."""
-    from src.app import has_recording_access
     from src.database import db
     from src.models import Recording
+    from src.services import recording_access
     from src.studio.models import StudioMaterial
     if not isinstance(ref, dict):
         return None
@@ -219,7 +219,7 @@ def load(ref, project, user):
                 'data': data}
     if ref.get('type') == 'recording':
         rec = db.session.get(Recording, ref.get('id'))
-        if rec is None or not has_recording_access(rec, user):
+        if rec is None or not recording_access.can(user, rec, recording_access.VIEW):
             return _note(ref, 'gone')
         text, _full, _cut = transcript_for_model(rec)
         if text is None:

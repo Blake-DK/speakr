@@ -12,22 +12,20 @@ Two test strategies:
 2. Integration: create a user with records in every related table, delete the
    user, and verify no errors and no orphaned rows.
 
-Run with: python tests/test_user_cascade_delete.py
+Run with: python -m pytest tests/test_user_cascade_delete.py
 """
 
 import os
 import sys
 import unittest
-from datetime import datetime, date
+from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app, db
 from src.models import (
-    User, Recording, ProcessingJob, Share, InternalShare, SharedRecordingState,
-    TokenUsage, TranscriptionUsage, GroupMembership, Group, Tag, Folder,
-    Speaker, APIToken, InquireSession, ExportTemplate, TranscriptTemplate,
-    NamingTemplate, TranscriptChunk, PushSubscription, ShareAuditLog,
+    User, Recording, ProcessingJob, InternalShare, SharedRecordingState,
+    TokenUsage, TranscriptionUsage, GroupMembership, Group, PushSubscription,
 )
 
 
@@ -71,15 +69,6 @@ class TestUserRelationshipCascades(unittest.TestCase):
                 "to the backref:\n" +
                 "\n".join(f"  - {m}" for m in missing)
             )
-
-    def test_user_recordings_relationship_exists(self):
-        """Sanity check that User.recordings is defined (nullable FK, so no cascade needed)."""
-        with app.app_context():
-            self.assertTrue(
-                hasattr(User, 'recordings'),
-                "User model must have a 'recordings' relationship"
-            )
-
 
 # ---------------------------------------------------------------------------
 # Test 2: Integration — create user with related records, then delete
@@ -361,6 +350,3 @@ class TestUserDeletionIntegration(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)

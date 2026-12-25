@@ -9,7 +9,6 @@ SHARED-DB: every test uses its own users and removes what it created.
 """
 
 import io
-import json
 import os
 import shutil
 import subprocess
@@ -17,11 +16,10 @@ import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import pytest
-from flask import g
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -30,14 +28,9 @@ from src.models import User, Recording, Tag, Folder, RecordingTag, ProcessingJob
 from src.models.upload_join import UploadJoinPart
 from src.services import upload_join as uj
 
+from tests.support import LoginClient as _Client, login_client
+
 app.config["WTF_CSRF_ENABLED"] = False
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
-
 
 _users = []
 
@@ -69,77 +62,16 @@ def _user():
     return u
 
 
-def _client(user):
-    c = _Client(app, app.response_class)
-    with c.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    return c
+_client = partial(login_client, app, client_class=_Client)
 
 
-class _Stored:
-    def __init__(self, locator):
-        self.locator = locator
-        self.key = locator
+from tests.upload_join_support import _Stored, _FakeStorage, _upload_mocks, _part
 
 
-class _FakeStorage:
-    """Upload-side fake: records stored and deleted locators, moves nothing."""
-
-    def __init__(self, staging):
-        self.staging = str(staging)
-        self.stored = []
-        self.deleted = []
-
-    def get_staging_dir(self):
-        os.makedirs(self.staging, exist_ok=True)
-        return self.staging
-
-    def build_recording_key(self, original_filename, recording_id=None, *, now=None):
-        return f"recordings/test/{recording_id}/{uuid.uuid4().hex[:6]}_{original_filename}"
-
-    def upload_local_file(self, local_path, key, *, content_type=None, delete_source=False):
-        self.stored.append(key)
-        return _Stored(f"local://{key}")
-
-    def delete(self, locator, missing_ok=True):
-        self.deleted.append(locator)
-        return True
-
-    def exists(self, locator):
-        return locator not in self.deleted
 
 
-@contextmanager
-def _upload_mocks(staging, durations=None):
-    storage = _FakeStorage(staging)
-    durations = list(durations or [])
-
-    def _convert(filepath, **kwargs):
-        r = MagicMock()
-        r.output_path = filepath
-        r.was_converted = r.was_compressed = False
-        return r
-
-    def _duration(path, timeout=30):
-        return durations.pop(0) if durations else 60.0
-
-    with patch("src.api.recordings.get_storage_service", return_value=storage), \
-         patch("src.services.recording_ingestion.get_codec_info",
-               return_value={"has_video": False, "audio_codec": "mp3", "duration": 60.0}), \
-         patch("src.services.recording_ingestion.convert_if_needed", side_effect=_convert), \
-         patch("src.services.recording_ingestion.get_duration", side_effect=_duration), \
-         patch("src.services.recording_ingestion.get_creation_date", return_value=None), \
-         patch("src.services.webhook_dispatch.emit_webhook_event") as webhook, \
-         patch("src.services.job_queue.job_queue.enqueue", return_value=1) as enqueue:
-        yield storage, enqueue, webhook
 
 
-def _part(client, group, index, count, name=None, payload=None, **form):
-    data = {"join_group": group, "join_index": str(index), "join_count": str(count)}
-    data.update(form)
-    data["file"] = (io.BytesIO(payload or os.urandom(2048)), name or f"meeting_part{index + 1}.mp3")
-    return client.post("/upload", data=data, content_type="multipart/form-data")
 
 
 def _group():
@@ -149,6 +81,8 @@ def _group():
 # ------------------------------------------------------------ the join
 
 def test_three_files_become_one_recording_with_the_upload_options(ctx):
+    from src.models import SystemSetting
+    SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
     user = _user()
     tag = Tag(name=f"t_{uuid.uuid4().hex[:6]}", user_id=user.id)
     folder = Folder(name=f"f_{uuid.uuid4().hex[:6]}", user_id=user.id)
@@ -185,6 +119,37 @@ def test_three_files_become_one_recording_with_the_upload_options(ctx):
     assert Recording.query.filter_by(user_id=user.id).count() == 1
 
 
+def test_each_part_keeps_its_own_range(ctx):
+    user = _user()
+    c, group = _client(user), _group()
+    # Each part is probed when the range is read and again for its stored length.
+    with _upload_mocks(ctx, durations=[60.0, 60.0, 40.0, 40.0]) as (_, enqueue, _):
+        first = _part(c, group, 0, 2, trim_start="10")
+        last = _part(c, group, 1, 2, trim_end="15")
+    assert first.status_code == 202 and last.status_code == 202
+    rec = db.session.get(Recording, last.get_json()["id"])
+    parts = UploadJoinPart.query.filter_by(user_id=user.id, group_id=group).order_by(UploadJoinPart.part_index).all()
+    assert [(p.trim_start, p.trim_end, p.audio_duration_seconds) for p in parts] == [(10, None, 60.0), (None, 15, 40.0)]
+    # 50 seconds of the first part and 15 of the second.
+    assert rec.audio_duration_seconds == pytest.approx(65.0)
+    assert enqueue.call_args.kwargs["params"]["part_ids"] == [p.id for p in parts]
+
+
+def test_a_part_without_a_range_is_joined_whole(ctx):
+    user = _user()
+    c, group = _client(user), _group()
+    # The first part has no range, so it is probed once. The second names a
+    # range that covers it, so it is probed for the range and for its length.
+    with _upload_mocks(ctx, durations=[60.0, 40.0, 40.0]):
+        _part(c, group, 0, 2, trim_start="", trim_end="")
+        last = _part(c, group, 1, 2, trim_start="0", trim_end="40")
+    rec = db.session.get(Recording, last.get_json()["id"])
+    assert rec.audio_duration_seconds == pytest.approx(100.0)
+    parts = UploadJoinPart.query.filter_by(user_id=user.id, group_id=group).order_by(UploadJoinPart.part_index).all()
+    assert parts[0].trim_start is None and parts[0].trim_end is None
+    assert parts[1].trim_start is None and parts[1].trim_end is None
+
+
 def test_parts_may_arrive_in_any_order(ctx):
     user = _user()
     c, group = _client(user), _group()
@@ -208,6 +173,33 @@ def test_a_user_title_is_kept(ctx):
 
 
 # ------------------------------------------------------------ retries and races
+
+@pytest.mark.parametrize("replay_on", [False, True])
+def test_join_parts_do_not_replay_an_existing_recording_of_the_same_bytes(ctx, replay_on):
+    from tests.duplicate_replay_support import replay_setting
+    user = _user()
+    c, group = _client(user), _group()
+    payload = b"same-join-bytes" * 128
+    with _upload_mocks(ctx) as (storage, enqueue, webhook), replay_setting(replay_on):
+        plain = c.post("/upload", data={"file": (io.BytesIO(payload), "single.mp3")},
+                       content_type="multipart/form-data")
+        assert plain.status_code == 202, plain.data
+        existing_id = plain.get_json()["id"]
+
+        pending = _part(c, group, 0, 2, payload=payload).get_json()
+        assert pending["join_pending"] and pending["received"] == 1
+        assert "idempotent_replay" not in pending
+
+        joined = _part(c, group, 1, 2, payload=payload)
+        assert joined.status_code == 202, joined.data
+        body = joined.get_json()
+        assert body["id"] != existing_id
+        assert body["joined_parts"] == 2
+        assert body["duplicate_warning"]["existing_recording_id"] == existing_id
+
+    assert Recording.query.filter_by(user_id=user.id).count() == 2
+    assert enqueue.call_count == 2
+
 
 def test_retrying_a_part_after_the_join_returns_the_same_recording(ctx):
     user = _user()
@@ -353,7 +345,7 @@ def test_merge_job_joins_parts_and_queues_one_transcription(ctx):
     rec, parts, params = _claimed_group(user)
     storage = _MergeStorage(ctx)
 
-    def _fake_concat(inputs, output):
+    def _fake_concat(inputs, output, spans=None):
         assert len(inputs) == 2
         with open(output, "wb") as f:
             f.write(b"\x00" * 1024)
@@ -370,6 +362,30 @@ def test_merge_job_joins_parts_and_queues_one_transcription(ctx):
     assert sorted(storage.deleted) == ["local://p0", "local://p1"]
     assert enqueue.call_args.kwargs["job_type"] == "transcribe"
     assert enqueue.call_args.kwargs["params"] == {"language": "fr"}
+
+
+def test_a_rename_while_the_parts_are_joined_is_kept(ctx):
+    """The title is set when the joined recording is created; the merge job
+    leaves a later rename alone."""
+    from src.services import recording_merge
+    user = _user()
+    rec, _parts, params = _claimed_group(user)
+    assert rec.title == "Recording - p0.m4a" and rec.title_source is None
+    rec.title, rec.title_source = "Renamed", "user"
+    db.session.commit()
+
+    def _fake_concat(inputs, output, spans=None):
+        with open(output, "wb") as f:
+            f.write(b"\x00" * 1024)
+
+    with patch("src.services.recording_merge.get_storage_service", return_value=_MergeStorage(ctx)), \
+         patch("src.services.recording_merge._concat_audio", side_effect=_fake_concat), \
+         patch("src.services.recording_merge.job_queue.enqueue", return_value=1):
+        recording_merge.run_merge_job(rec, params)
+
+    db.session.expire_all()
+    rec = db.session.get(Recording, rec.id)
+    assert rec.audio_path and (rec.title, rec.title_source) == ("Renamed", "user")
 
 
 def test_merge_job_refuses_parts_of_another_recording(ctx):

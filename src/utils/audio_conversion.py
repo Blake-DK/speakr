@@ -12,8 +12,7 @@ Callers should ONLY use convert_if_needed() - it handles everything.
 
 import os
 import logging
-from pathlib import Path
-from typing import Optional, Tuple, Set, Dict, Any
+from typing import Optional, Set, Dict, Any
 
 from src.utils.ffprobe import get_codec_info, is_lossless_audio, FFProbeError
 from src.utils.ffmpeg_utils import (compress_audio, describe_size_change, describe_size_reduction,
@@ -111,6 +110,95 @@ def get_supported_codecs(needs_chunking: bool = False, connector_specs: Optional
     return base_codecs
 
 
+_MP3_NOT_GIVEN = object()
+
+
+def needs_conversion_for_upload(
+    filepath: str,
+    *,
+    codec_info: Optional[Dict[str, Any]],
+    needs_chunking: bool = False,
+    is_asr_endpoint: bool = False,
+    connector_specs: Optional[Any] = None,
+    keep_start: Optional[int] = None,
+    keep_end: Optional[int] = None,
+    stored_extension: Optional[str] = None,
+    mp3_estimated: Any = _MP3_NOT_GIVEN,
+) -> bool:
+    """Whether ``convert_if_needed`` would change the upload.
+
+    This mirrors :func:`convert_if_needed`'s decision for the upload path,
+    where the convert job is skipped when the stored bytes would stay the
+    same. It is conservative: any condition it cannot rule out returns True,
+    and only a file ``convert_if_needed`` would certainly keep unchanged
+    returns False.
+
+    ``stored_extension`` is the extension the stored file will have, which is
+    the one the convert job sees. The staging path can lack it: a name
+    written only in non-ASCII letters keeps no extension there. Without it
+    the extension of ``filepath`` is read.
+
+    ``mp3_estimated`` is the answer a probe already read for an MP3. Omitted
+    derives it from ``codec_info``'s raw probe; an explicit None checks the
+    file.
+    """
+    try:
+        real_cut = bool(keep_start) or keep_end is not None
+        if real_cut:
+            return True
+        if codec_info is None:
+            return True
+        if getattr(connector_specs, 'preserve_original_audio', False):
+            return True
+        if codec_info.get('has_video', False):
+            return True
+        if needs_chunking:
+            return True
+        audio_codec = codec_info.get('audio_codec')
+        if not audio_codec:
+            return True
+
+        if stored_extension is None:
+            stored_extension = os.path.splitext(filepath)[1]
+        file_ext = stored_extension.lower()
+        container = codec_info.get('format_name') or ''
+        container_names = {part.strip().lower() for part in container.split(',') if part.strip()}
+        is_webm_container = not container_names or bool(container_names & {'webm', 'matroska'})
+        if file_ext in ('.webm', '.weba') and is_webm_container:
+            return True
+
+        if is_asr_endpoint and audio_codec == 'aac':
+            return True
+        if audio_codec not in get_supported_codecs(False, connector_specs):
+            return True
+
+        if AUDIO_COMPRESS_UPLOADS:
+            compress_target_codec = AUDIO_CODEC
+            if connector_specs and connector_specs.unsupported_codecs:
+                if AUDIO_CODEC in connector_specs.unsupported_codecs:
+                    compress_target_codec = 'mp3'
+            if is_lossless_audio(filepath, codec_info=codec_info) and audio_codec != compress_target_codec:
+                return True
+
+        if audio_codec == 'mp3':
+            estimated = mp3_estimated
+            if estimated is _MP3_NOT_GIVEN:
+                from src.utils.ffprobe import mp3_duration_is_estimated_from_probe
+                estimated = mp3_duration_is_estimated_from_probe(codec_info)
+            if estimated is None:
+                from src.utils.ffprobe import mp3_duration_is_estimated
+                estimated = mp3_duration_is_estimated(filepath)
+            if estimated:
+                return True
+        return False
+    except Exception as e:
+        logger.warning(
+            f"Could not determine whether {loggable_path(filepath)} needs conversion: "
+            f"{loggable_error(e, filepath)}. Keeping conversion."
+        )
+        return True
+
+
 def convert_if_needed(
     filepath: str,
     original_filename: Optional[str] = None,
@@ -118,7 +206,10 @@ def convert_if_needed(
     needs_chunking: bool = False,
     is_asr_endpoint: bool = False,
     delete_original: bool = True,
-    connector_specs: Optional[Any] = None
+    connector_specs: Optional[Any] = None,
+    keep_start: Optional[int] = None,
+    keep_end: Optional[int] = None,
+    mp3_estimated: Any = _MP3_NOT_GIVEN,
 ) -> ConversionResult:
     """
     Handle ALL audio conversion needs in one place.
@@ -139,6 +230,13 @@ def convert_if_needed(
         is_asr_endpoint: Whether using ASR endpoint (affects AAC handling)
         delete_original: Whether to delete original file after successful conversion
         connector_specs: Optional ConnectorSpecifications with provider-specific codec restrictions
+        keep_start: Whole second to keep from, when a head is dropped
+        keep_end: Whole second to keep through, when a tail is dropped. None reads
+            through the real end. A range that is the whole file leaves both unset,
+            so a file that needs no conversion is still stored as it arrived.
+        mp3_estimated: Whether an MP3's duration had to be estimated, as a
+            probe of this file already read it. Omitted derives it from
+            ``codec_info``'s raw probe; an explicit None checks the file.
 
     Returns:
         ConversionResult with output path, mime type, and conversion stats
@@ -155,11 +253,11 @@ def convert_if_needed(
 
     # Get original file size
     original_size = os.path.getsize(filepath)
-    if getattr(connector_specs, 'preserve_original_audio', False):
-        from src.utils.mime import guess_media_type
+    real_cut = bool(keep_start) or keep_end is not None
+    if getattr(connector_specs, 'preserve_original_audio', False) and not real_cut:
         return ConversionResult(
             output_path=filepath,
-            mime_type=guess_media_type(original_filename) or 'application/octet-stream',
+            mime_type=_output_mime_type(filepath, codec_info=codec_info),
             was_converted=False, was_compressed=False,
             original_size=original_size, final_size=original_size)
 
@@ -203,7 +301,12 @@ def convert_if_needed(
                 is_lossless = is_lossless_audio(filepath, codec_info=codec_info)
                 can_remux = not is_lossless or not AUDIO_COMPRESS_UPLOADS
             except Exception as e:
-                logger.warning(f"Could not determine if audio is lossless: {e}. Will transcode.")
+                logger.warning(f"Could not determine if audio is lossless: {loggable_error(e, filepath)}. Will transcode.")
+
+        # A real cut has to encode the kept span. A stream copy would land on a
+        # keyframe, not the whole second.
+        if real_cut:
+            can_remux = False
 
         try:
             if can_remux:
@@ -212,7 +315,9 @@ def convert_if_needed(
                     filepath,
                     output_format='copy',
                     cleanup_original=delete_original,
-                    copy_stream=True
+                    copy_stream=True,
+                    keep_start=keep_start,
+                    keep_end=keep_end,
                 )
                 final_codec = audio_codec
             else:
@@ -222,7 +327,9 @@ def convert_if_needed(
                     output_format=video_target_codec,
                     bitrate=AUDIO_BITRATE,
                     cleanup_original=delete_original,
-                    copy_stream=False
+                    copy_stream=False,
+                    keep_start=keep_start,
+                    keep_end=keep_end,
                 )
                 final_codec = video_target_codec
 
@@ -280,7 +387,9 @@ def convert_if_needed(
         needs_conversion = True
         logger.info(f"Converting {loggable_path(filepath)} (codec: {audio_codec}) - unsupported for processing")
     
-    if needs_conversion:
+    # A supported file is stored as it arrived unless a real cut has to
+    # encode the kept span. That encode is the conversion, not a second one.
+    if needs_conversion or real_cut:
         # Determine target codec
         # If chunking is needed, always convert to MP3 (chunking requires MP3 anyway)
         # This avoids double conversion: original → configured codec → mp3
@@ -306,7 +415,9 @@ def convert_if_needed(
                 codec=target_codec,
                 bitrate=AUDIO_BITRATE,
                 delete_original=delete_original,
-                codec_info=codec_info
+                codec_info=codec_info,
+                keep_start=keep_start,
+                keep_end=keep_end,
             )
             
             final_size = os.path.getsize(output_filepath)
@@ -356,7 +467,7 @@ def convert_if_needed(
                     logger.info(f"File already in target codec {compress_target_codec}, no compression needed")
                     return ConversionResult(
                         output_path=filepath,
-                        mime_type=_guess_mime_type(filepath),
+                        mime_type=_output_mime_type(filepath, codec_info=codec_info),
                         was_converted=False,
                         was_compressed=False,
                         original_size=original_size,
@@ -373,7 +484,9 @@ def convert_if_needed(
                     codec=compress_target_codec,
                     bitrate=AUDIO_BITRATE,
                     delete_original=delete_original,
-                    codec_info=codec_info
+                    codec_info=codec_info,
+                    keep_start=keep_start,
+                    keep_end=keep_end,
                 )
 
                 final_size = os.path.getsize(compressed_path)
@@ -395,7 +508,7 @@ def convert_if_needed(
                     final_codec=compress_target_codec
                 )
         except Exception as e:
-            logger.warning(f"Failed to compress lossless audio: {e}. Continuing with original.")
+            logger.warning(f"Failed to compress lossless audio: {loggable_error(e, filepath)}. Continuing with original.")
             # Fall through to return original file
 
     # No processing needed - the file is stored as-is. Before returning,
@@ -407,9 +520,19 @@ def convert_if_needed(
     final_size = original_size
     if audio_codec == 'mp3':
         try:
-            from src.utils.ffprobe import mp3_duration_is_estimated
+            from src.utils.ffprobe import (mp3_duration_is_estimated,
+                                           mp3_duration_is_estimated_from_probe)
             from src.utils.ffmpeg_utils import remux_mp3_in_place
-            if mp3_duration_is_estimated(filepath):
+            # A caller that already probed this file (a job handed the upload
+            # probe through its params) passes the answer; an explicit None
+            # is an unknown answer and checks the file, as an omitted one does.
+            if mp3_estimated is _MP3_NOT_GIVEN or mp3_estimated is None:
+                estimated = mp3_duration_is_estimated_from_probe(codec_info)
+            else:
+                estimated = mp3_estimated
+            if estimated is None:
+                estimated = mp3_duration_is_estimated(filepath)
+            if estimated:
                 logger.info(
                     f"MP3 {loggable_path(filepath)} is missing a Xing/VBR header "
                     f"(duration estimated from bitrate) — remuxing losslessly"
@@ -424,7 +547,7 @@ def convert_if_needed(
 
     return ConversionResult(
         output_path=filepath,
-        mime_type=_guess_mime_type(filepath),
+        mime_type=_output_mime_type(filepath, codec_info=codec_info),
         was_converted=False,
         was_compressed=False,
         original_size=original_size,
@@ -434,15 +557,13 @@ def convert_if_needed(
     )
 
 
-def _guess_mime_type(filepath: str) -> str:
-    """
-    Guess MIME type from file extension.
+def _output_mime_type(filepath: str, codec_info=None) -> str:
+    """The MIME type of the file conversion left, from its contents (#759).
 
-    Args:
-        filepath: Path to the file
-
-    Returns:
-        MIME type string
+    An output the conversion did not change is still the uploaded bytes, so an
+    MP3 named ``.flac`` reports ``audio/mpeg``, not the extension's guess. The
+    probe already ran for such a file; ``codec_info`` carries it when the
+    caller has one. The extension counts only when no probe can read the file.
     """
-    from src.utils.mime import guess_media_type
-    return guess_media_type(filepath) or 'application/octet-stream'
+    from src.utils.mime import stored_media_mime
+    return stored_media_mime(filepath, codec_info=codec_info)

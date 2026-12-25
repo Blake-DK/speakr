@@ -2,6 +2,8 @@
 
 This guide explains how to enable Single Sign-On (SSO) for Speakr using any OpenID Connect (OIDC) identity provider such as Keycloak, Azure AD/Entra ID, Google, or Auth0.
 
+An LDAP directory or Active Directory is connected either through an OIDC provider that reads the directory (Keycloak and Authentik can act as such a broker), which is described here, or directly with the login and password of the directory, which is described in [LDAP and Active Directory Setup](ldap-setup.md). The broker keeps multi-factor authentication; the direct sign-in has none.
+
 ## Prerequisites
 
 - Speakr server reachable by the IdP at the redirect URL you configure.
@@ -10,7 +12,7 @@ This guide explains how to enable Single Sign-On (SSO) for Speakr using any Open
 
 ## Required environment variables
 
-Set these variables (see `config/env.sso.example`):
+Set these variables (see section 17 of the reference, `config/env.example`; `config/env.sso.example` is a merge-only supplement):
 
 ```
 ENABLE_SSO=true
@@ -101,8 +103,122 @@ Set `SSO_DISABLE_PASSWORD_LOGIN=true` to enforce SSO-only authentication for reg
 - The sign-in page shows only the SSO sign-in button
 - Regular users cannot sign in with email/password
 - **Administrators can still use password sign-in** as a fallback (behind the "Administrator sign-in" link)
+- [LDAP sign-in](ldap-setup.md), when it is configured, is off as well, since it is a password sign-in
 
 This is useful for organizations that want to enforce SSO for all users while keeping emergency admin access available.
+
+## Access and Administrators From Groups
+
+Access to Speakr and the admin right can be taken from a claim of the provider that lists the groups or the roles of the user. Four variables in `.env` control this. All four are unset by default, and an installation that sets none of them behaves as before. Speakr is restarted after a change.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SSO_GROUPS_CLAIM` | `groups` | The claim that lists the groups of the user. See [How the claim is read](#how-the-claim-is-read). |
+| `SSO_ALLOWED_GROUPS` | unset | Comma-separated groups. When set, an SSO sign-in is refused unless the claim holds at least one of them. |
+| `SSO_ADMIN_GROUPS` | unset | Comma-separated groups whose members are administrators. When set, the admin right is given or taken away at each SSO sign-in. See [Administrators](#administrators). |
+| `SSO_SCOPES` | `openid email profile` | The scopes of the authorization request, separated by spaces or commas. `openid` is always sent. An extra scope is added here for a provider that sends the group claim only for that scope. |
+
+```
+SSO_GROUPS_CLAIM=groups
+SSO_ALLOWED_GROUPS=speakr-users,speakr-admins
+SSO_ADMIN_GROUPS=speakr-admins
+```
+
+A group in `SSO_ADMIN_GROUPS` is not allowed to sign in by that alone. With `SSO_ALLOWED_GROUPS` set, the administrator groups are listed there too.
+
+### How the claim is read
+
+- The claim is looked up by its exact name first, so a namespaced claim such as `https://example.com/groups` is found. A name that is not a claim is then read as a path with dots: `realm_access.roles` is the `roles` entry of the `realm_access` claim.
+- The claim is taken from the ID token. When a group rule is set and the ID token lacks the claim, the UserInfo endpoint is requested for it.
+- The claim is a list of strings. A claim that is one string is read as one group and is never split at spaces or commas.
+- Values are compared exactly, after spaces at both ends are removed. Upper and lower case count: `Staff` does not match `staff`, and an object ID is written as the provider sends it.
+- The groups of a setting are separated by commas, so a group whose name has a comma cannot be listed.
+- A missing claim is read as no group at all. With `SSO_ALLOWED_GROUPS`, the sign-in is refused, and with `SSO_ADMIN_GROUPS`, the user is not an administrator. In both cases, a line that names the missing claim is written to the Speakr log at WARNING level.
+
+### What is refused
+
+With `SSO_ALLOWED_GROUPS` set, the rule applies wherever an SSO identity is presented:
+
+| Path | Result outside the groups |
+|---|---|
+| SSO sign-in in the browser | The sign-in page is shown with a message. No account is created, and no existing account is linked. |
+| **Account > Sign-in & security > Link** | The account is not linked. |
+| Native mobile app, sign-in through the server | The same check as in the browser. No sign-in code is given to the app. |
+| [SSO access token](#api-access-with-sso-access-tokens) on the API | `401`, as for an invalid token. |
+| `POST /api/v1/tokens/exchange` | `403` with `"code": "sso_group_not_allowed"`. A native mobile app that signs in at the provider itself uses this route. |
+
+Each refusal is recorded in the [audit log](audit-log.md) as `auth.login.failed` with the reason `sso_group_not_allowed`.
+
+!!! warning "Access tokens need the group claim too"
+    With `SSO_ALLOWED_GROUPS` set, the access token of another app (Open WebUI, a mail client, the direct sign-in of a mobile app) must hold the group claim itself. No UserInfo request is made for such a token, so a token without the claim is refused with `401`, and the token exchange answers `403` with the code `sso_group_not_allowed`. Configure the provider to add the claim to the access tokens of each such app before you set `SSO_ALLOWED_GROUPS`. A refused token is named in the log with the missing claim.
+
+A sign-in with a password is not checked against the groups. With `SSO_DISABLE_PASSWORD_LOGIN=true`, regular users sign in through SSO only, and the groups then decide who has access.
+
+An account that exists already is not deleted or changed when its user leaves the groups. The next SSO sign-in is refused, and the recordings stay with the account.
+
+### Administrators
+
+With `SSO_ADMIN_GROUPS` set, the admin right is set at each SSO sign-in, in the browser and in the native mobile app through the server: a member of a listed group becomes an administrator, and every other user loses the admin right. A new account of a member is an administrator from its first sign-in.
+
+- The admin right is never taken from the last administrator. A warning is written to the log, and the account stays an administrator.
+- A sign-in with a password changes nothing. An administrator who signs in with a password only, such as the account from `ADMIN_USERNAME`, is not affected and remains as emergency access.
+- Linking an account under **Account > Sign-in & security** changes nothing. The rule applies at the next SSO sign-in of the linked account.
+- An SSO access token and the token exchange never change the admin right.
+- A change made in **User Management** to an account that signs in with SSO lasts until the next SSO sign-in of that account.
+- Each change is recorded in the audit log as `admin.user.role_changed` with `source` set to `sso_groups`.
+
+### When membership is checked
+
+Membership is checked at the sign-in, and for an SSO access token at each request. A browser session that is running and the API tokens of an account, including tokens from the token exchange and the token of the native mobile app, are not checked again. After a user is removed from a group at the provider, the session and the tokens keep working until the session ends or the tokens expire or are revoked. The same holds for the admin right, which changes at the next SSO sign-in.
+
+### Microsoft Entra ID
+
+The recommended setup uses app roles, because the `roles` claim holds readable names and has no limit that depends on the number of groups of a user.
+
+1. In the Microsoft Entra admin center, open **App registrations**, the registration of Speakr, then **App roles**. Create one role for users and one for administrators, for example with the values `Speakr.User` and `Speakr.Admin`.
+2. Open **Enterprise apps**, the application of Speakr, then **Users and groups**, and assign users or groups to the roles. Assigning a group needs a Microsoft Entra ID P1 license or higher.
+3. Set the variables. The `roles` claim of the ID token holds the value of each assigned role.
+
+    ```
+    SSO_GROUPS_CLAIM=roles
+    SSO_ALLOWED_GROUPS=Speakr.User,Speakr.Admin
+    SSO_ADMIN_GROUPS=Speakr.Admin
+    ```
+
+The groups of the directory can be used directly instead:
+
+1. In the registration of Speakr, open **Token configuration** and select **Add groups claim**. Select the group types. The claim must be in the ID token, because the UserInfo endpoint of Entra does not return groups.
+2. By default, the `groups` claim holds the object ID of each group. `SSO_ALLOWED_GROUPS` and `SSO_ADMIN_GROUPS` then list object IDs, written exactly as they appear in the token.
+3. Group names in place of object IDs are available for groups that are synchronized from an on-premises Active Directory (`sAMAccountName`). For groups that exist only in Entra, display names are sent only with the **Groups assigned to the application** option and the `cloud_displayname` property of the claim.
+
+For a user in more than 200 groups, Entra leaves the `groups` claim out of the token and sends the `_claim_names` and `_claim_sources` claims in its place. Microsoft Graph is not queried by Speakr. Such a sign-in is refused, and `too many groups` is written to the log. This is avoided with app roles, or with the **Groups assigned to the application** option, which limits the claim to the groups that are assigned to the application. That option needs a P1 license, and only direct members of an assigned group are counted.
+
+For [SSO access tokens](#entra-id-with-open-webui), the access token for the Speakr API must hold the same claim.
+
+### Keycloak
+
+No group claim is sent by default.
+
+- **Groups.** Add a protocol mapper of the type **Group Membership** to the client of Speakr, with the claim name `groups`, and have it add the claim to the ID token. With **Full group path** on, each value is a path such as `/staff/admins`, and the path is written in `SSO_ALLOWED_GROUPS` with its leading slash. With it off, each value is the name of the group alone, such as `admins`.
+- **Realm roles.** Set `SSO_GROUPS_CLAIM=realm_access.roles`. The built-in mapper adds realm roles to the access token only, so the **realm roles** mapper of the `roles` client scope is changed to add the claim to the ID token as well. Client roles are in `resource_access.<client-id>.roles`.
+
+### Authentik
+
+The default `profile` scope mapping returns the names of the groups of the user in the `groups` claim, so no extra scope is needed. The default values of `SSO_GROUPS_CLAIM` and `SSO_SCOPES` apply.
+
+### Authelia
+
+The `groups` claim belongs to the `groups` scope. Add the scope to the request, and allow it for the client of Speakr in the Authelia configuration:
+
+```
+SSO_SCOPES=openid email profile groups
+```
+
+By default, Authelia makes the claim available at the UserInfo endpoint and not in the ID token. The claim is read from there.
+
+## PKCE
+
+Speakr sends a PKCE code challenge (`S256`, RFC 7636) with every authorization request and the matching verifier at the token exchange. Nothing needs to be configured for it. Providers that enforce PKCE for confidential clients, such as kanidm in its default mode, accept the login; providers that ignore PKCE are unaffected.
 
 ## Security note
 
@@ -116,14 +232,26 @@ If your IdP does not send an `email_verified` claim and you trust it, set `SSO_R
 
 > **Changed in v0.10.2-alpha:** `SSO_REQUIRE_VERIFIED_EMAIL` now defaults to `true` (previously `false`). Deployments whose IdP does not send `email_verified` must set it to `false` to keep the old behavior.
 
+### First sign-in to an existing account
+
+An account may have been registered with an email address by someone other than its owner. When an account is linked by its email address for the first time, all access from before the link is therefore removed: the password, every browser session, the API tokens, the push subscriptions and a connected calendar are deleted, and webhooks are turned off. Recordings, settings and shares stay. The user can set a new password with **Forgot password**.
+
+Two kinds of account keep their earlier access: accounts whose email address was confirmed through a verification email from Speakr, and administrators.
+
+The sign-in is refused, and nothing is changed, in these cases:
+
+- The account is linked to another SSO identity. An exception is a sign-in from Microsoft Entra ID with the same tenant and object ID, which are unchanged when the app registration is replaced. For a move to another identity provider, set `SSO_RELINK_BY_EMAIL=true` until every user has signed in once, and remove it afterwards.
+- The account belongs to the LDAP directory and `LDAP_ENABLED` is `true`.
+
 ## Linking existing users
 
-- In **Account > Single Sign-On**, click **Link {PROVIDER} account** while logged in.
+- In **Account > Sign-in & security**, click **Link {PROVIDER} account** while logged in.
 - If the SSO subject is already linked to another user, the link is rejected.
+- Linking and unlinking require a browser sign-in. A request with an API token gets `403`.
 
 ## Unlinking SSO
 
-Users can unlink their SSO account from **Account > Single Sign-On** by clicking **Unlink {PROVIDER} account**. This removes the SSO association while keeping the local account intact.
+Users can unlink their SSO account from **Account > Sign-in & security** by clicking **Unlink {PROVIDER} account**. This removes the SSO association while keeping the local account intact.
 
 **Important:** Users who created their account via SSO (and have no password set) must first set a password before unlinking. Otherwise they would be locked out of their account.
 
@@ -134,7 +262,7 @@ Apps that sign users in through the same OIDC provider as Speakr can call the Sp
 - A tool server connection that sends each user's own access token on every call, such as Open WebUI with the **System OAuth** connection type.
 - An app that works in the background, such as a mail client that syncs on a schedule. A short-lived access token is not enough there, so the app exchanges the access token once for a normal Speakr API token at `POST /api/v1/tokens/exchange` and stores that token.
 
-The feature is off by default. Six settings control it. Each can be set in **System Settings** or in `.env` (see [Settings That Fall Back to .env](system-settings.md#settings-that-fall-back-to-env)), and a value saved in System Settings takes effect without a restart.
+The feature is off by default. Seven settings control it. Each can be set in **System Settings** or in `.env` (see [Settings That Fall Back to .env](system-settings.md#settings-that-fall-back-to-env)), and a value saved in System Settings takes effect without a restart.
 
 | Setting | Variable in `.env` | Default | Meaning |
 |---|---|---|---|
@@ -144,6 +272,7 @@ The feature is off by default. Six settings control it. Each can be set in **Sys
 | `sso_api_scopes` | `SSO_API_SCOPES` | `read` | Comma-separated [scopes](../user-guide/api-tokens.md#scopes) that a request with an SSO access token has. A token created through the exchange may have these scopes and no others. `full` is not accepted here, and unknown names are ignored. |
 | `sso_api_client_names` | `SSO_API_CLIENT_NAMES` | empty | Display names for client IDs, as `client_id=Name` pairs separated by commas or new lines, for example `abc123=Open WebUI`. The name is shown in **Account settings > API tokens** for a token created through the exchange. Malformed pairs are ignored, and a name is cut to 60 characters. |
 | `sso_api_client_scopes` | `SSO_API_CLIENT_SCOPES` | empty | Scope limits per client ID, as `client_id=scope1 scope2` pairs separated by commas or new lines. The scopes of a pair are separated by spaces, `+` or `\|`. See [Scopes per app](#scopes-per-app). |
+| `sso_api_subject_claim` | `SSO_API_SUBJECT_CLAIM` | `sub` | The claim of an access token by which the user is found: `sub` or `oid`. With `oid`, a token whose `sub` matches no account is matched by its `tid` and `oid` claims. Set `oid` for Microsoft Entra ID, as described in [Entra ID with Open WebUI](#entra-id-with-open-webui). Any other value is read as `sub`. |
 
 `sso_api_scopes` applies to every allowed client that `sso_api_client_scopes` does not list. Give it the largest set that any of those apps needs.
 
@@ -153,7 +282,7 @@ A tool server such as Open WebUI belongs in `sso_api_allowed_clients` only, neve
 
 With `sso_api_client_scopes`, the scopes of single apps are narrowed. A listed client gets the scopes of its pair that are also in `sso_api_scopes`, so `sso_api_scopes` stays the outer limit for every app. A client that is not listed keeps `sso_api_scopes`. The limit applies to each request made with an access token of that app, and to the exchange: the scopes requested there must be within the limit of the exchanging client, and a token from a request without `scopes` is given every scope within that limit.
 
-Unknown scope names are ignored, and `full` is never granted. A pair without `=` or without a client ID is ignored. A listed client that ends up with no scope, for example `abc123=` or `abc123=bogus`, is refused: its access tokens get the same `401` as an invalid token, and an exchange for it gets `400` with `"allowed_scopes": []`.
+Unknown scope names are ignored, and `full` and `voice` are never granted: neither `sso_api_scopes` nor `sso_api_client_scopes` gives an SSO access token or an exchanged token the `voice` scope of [voice identification](system-settings.md#voice-identification-through-the-api). A pair without `=` or without a client ID is ignored. A listed client that ends up with no scope, for example `abc123=` or `abc123=bogus`, is refused: its access tokens get the same `401` as an invalid token, and an exchange for it gets `400` with `"allowed_scopes": []`.
 
 In the following example, an assistant tool server such as Open WebUI (client ID `owui-client`) is limited to `read`, and a mail app that syncs in the background (client ID `mail-client`) is given `read`, `write`, `upload`, `share` and `webhooks`. In `.env`:
 
@@ -180,10 +309,14 @@ No new client has to be registered in the provider for Speakr. The client IDs to
 Every check must pass:
 
 1. The signature is verified with a key from the `jwks_uri` in the discovery document. The discovery document and the key set are kept for an hour. When a token names a key ID (`kid`) that the kept key set lacks, as happens after the provider rotates its keys, the key set is fetched again, at most once every 30 seconds. No address taken from the token itself is ever fetched.
-2. `iss` equals the issuer in the discovery document.
+2. `iss` equals the issuer in the discovery document. With `SSO_EXPECTED_ISSUER` set in `.env`, the discovery document must name that issuer, or every access token is refused. Without the setting, the issuer of the document is used as it is, and a warning is written to the log when it differs from the address of `SSO_DISCOVERY_URL`.
 3. `exp` is in the future, and `nbf` and `iat` are not in the future. A clock difference of up to 60 seconds is allowed.
-4. The client of the token is in `sso_api_allowed_clients`. For a token whose header has `typ` set to `at+jwt` or `application/at+jwt` (RFC 9068), the client is the `client_id` claim, which is then required; `aud` and `azp` are not used. For any other JWT, the client is named by `aud` (a string or a list) or `azp`, and a token that carries `nonce` or `at_hash` is refused, because those claims mark an ID token.
-5. `sub` equals the SSO subject of an existing, active Speakr account. The subject is stored when the user first signs in to Speakr with SSO or links SSO under **Account > Single Sign-On**. The email address is never used to find an account. When no account has that subject, the token is refused, as described in [Accounts that do not exist yet](#accounts-that-do-not-exist-yet).
+4. The client of the token is in `sso_api_allowed_clients`. For a token whose header has `typ` set to `at+jwt` or `application/at+jwt` (RFC 9068), the client is the `client_id` claim, which is then required; `aud` and `azp` are not used. For any other JWT, the client is named by `aud` (a string or a list) or `azp`, and a token that carries `nonce` or `at_hash` is refused, because those claims mark an ID token. When such a token names more than one allowed client, the client is `azp` if `azp` is allowed, else the first allowed entry of `aud`. The scopes and the permission to exchange are those of that one client: another client that is only listed in `aud` adds nothing.
+5. `sub` equals the SSO subject of an existing, active Speakr account. The subject is stored when the user first signs in to Speakr with SSO or links SSO under **Account > Sign-in & security**. The email address is never used to find an account. When no account has that subject, the token is refused, as described in [Accounts that do not exist yet](#accounts-that-do-not-exist-yet).
+
+    With `sso_api_subject_claim` set to `oid`, a token whose `sub` matches no account is matched by its `tid` and `oid` claims. Both claims must equal the tenant ID and object ID that were stored at the last SSO sign-in to Speakr. They are stored only when the ID token of the sign-in has both claims, as with Microsoft Entra ID.
+
+With `SSO_ALLOWED_GROUPS` set, the token must also hold the group claim with at least one allowed group, as described in [What is refused](#what-is-refused).
 
 A token that fails any check gets the same `401` answer as an invalid API token. The reason is written to the Speakr log at INFO level, without the token.
 
@@ -211,6 +344,39 @@ An app with no token yet reads at `GET /api/v1/sso/status`, which needs no authe
 4. In Open WebUI, add Speakr as a tool server with the **System OAuth** connection type, as described in [Open WebUI with SSO](../user-guide/api-reference.md#open-webui-with-sso).
 5. Each user signs in to Speakr with SSO once, so that the account is created or linked.
 
+### Entra ID with Open WebUI
+
+With the default scopes `openid email profile`, the access token of Open WebUI is issued for Microsoft Graph. A Graph token cannot be verified outside Graph, so it is refused with `401`, and `nonce in the header, as in a Microsoft Graph access token` is written to the Speakr log. For a token that can be accepted, you expose an API on the app registration of Speakr and add its scope to the sign-in scopes of Open WebUI.
+
+The steps assume that Speakr and Open WebUI have their own app registrations in the same tenant. If both use one app registration, follow the same steps with that registration.
+
+1. In Speakr, use the v2.0 discovery URL of your tenant: `SSO_DISCOVERY_URL=https://login.microsoftonline.com/<tenant-id>/v2.0/.well-known/openid-configuration`. The `common` and `organizations` URLs do not work, because their issuer has a `{tenantid}` placeholder.
+2. In the Microsoft Entra admin center, open **App registrations**, then the registration of Speakr, then **Expose an API**.
+    - Next to **Application ID URI**, select **Add** and keep the suggested `api://<speakr-client-id>`.
+    - Select **Add a scope**. Enter `access_as_user` as the name, select **Admins and users**, fill in the display names and descriptions, and save.
+    - Under **Authorized client applications**, add the client ID of Open WebUI and select the `access_as_user` scope. Users then see no consent prompt for it.
+3. In the same registration, open **Manifest** and set `requestedAccessTokenVersion` under `api` to `2`. In the older Azure AD Graph format of the manifest, the property is `accessTokenAcceptedVersion` at the top level. Save the manifest. With `null` or `1`, v1.0 tokens are issued. Their issuer is `https://sts.windows.net/<tenant-id>/`, which does not match the v2.0 discovery document, and `v1.0 access token` is written to the Speakr log.
+4. In the app registration of Open WebUI, open **API permissions**, select **Add a permission**, then **My APIs**, the Speakr registration, **Delegated permissions** and `access_as_user`. Grant admin consent for the tenant if your tenant requires it.
+5. In the environment of Open WebUI, add the scope of the Speakr API and `offline_access` to the scopes of the sign-in:
+
+    ```
+    MICROSOFT_OAUTH_SCOPE=openid email profile offline_access api://<speakr-client-id>/access_as_user
+    OAUTH_REFRESH_TOKEN_INCLUDE_SCOPE=true
+    ```
+
+    For a sign-in through the generic OIDC settings (`OPENID_PROVIDER_URL`), set `OAUTH_SCOPES` to the same value. Each access token is issued for one API only, so the list may hold the scopes of one API, besides `openid`, `email`, `profile` and `offline_access`. With `offline_access`, a refresh token is issued, and the access token is renewed after about an hour without a new sign-in. With `OAUTH_REFRESH_TOKEN_INCLUDE_SCOPE=true`, the same scopes are requested at each renewal. Restart Open WebUI. Each user then signs out of Open WebUI and signs in again.
+6. In Speakr, open **System Settings** and set these values:
+    - `sso_api_allowed_clients`: the client ID of Open WebUI, which is the `azp` claim of the token. Do not add the client ID of Speakr. It is the `aud` claim of every token for the Speakr API, for any app.
+    - `sso_api_subject_claim`: `oid`.
+    - `sso_api_scopes`: `read`, or `read,process`.
+    - `sso_api_tokens_enabled`: true.
+7. Each user signs in to Speakr with Microsoft once after the upgrade to this version, so that the tenant ID and object ID are stored.
+8. In Open WebUI, add Speakr as a tool server with the **System OAuth** connection type, as described in [Open WebUI with SSO](../user-guide/api-reference.md#open-webui-with-sso).
+
+`sso_api_subject_claim` must be `oid` because of pairwise subjects. In Entra, each application is given its own `sub` for the same user, so the `sub` of an access token for the Speakr API can differ from the `sub` that was stored at the Speakr sign-in. The `oid` claim is the same for every application in a tenant, and `tid` is the tenant ID. The email address is still never used to find an account.
+
+The access token of Open WebUI is now issued for the Speakr API, so it cannot be used for Microsoft Graph. The default profile picture is then shown in Open WebUI, because the picture is loaded from Graph. When the ID token of a user has no `email` claim, the Graph UserInfo endpoint is called with this token, and the sign-in to Open WebUI fails. You can add `email` as an optional claim of the ID token under **Token configuration** in the registration of Open WebUI.
+
 ### Enabling it for an app that syncs in the background
 
 1. In the provider, look up the client ID of the app.
@@ -220,11 +386,25 @@ An app with no token yet reads at `GET /api/v1/sso/status`, which needs no authe
 
 A token created this way appears in the user's **Account settings > API tokens** with the note **Created through SSO by** and the name of the app from `sso_api_client_names`, or its client ID when no name is set. It counts toward the per-account token limit, and the user can revoke it there like any other token. Turning the feature off stops access with SSO access tokens and further exchanges. Tokens created earlier through the exchange keep working until they expire or are revoked.
 
+## Native Mobile Apps
+
+A native app learns how to sign in from `GET /api/v1/auth/native-config`. Two modes exist:
+
+- **Server-mediated PKCE** (`server_pkce`), the default whenever SSO is enabled. The app runs the PKCE flow in the browser through Speakr and sends the resulting code to `POST /api/v1/auth/sso/exchange-code`, which answers with an API token for the account. This works out of the box; setting `SSO_NATIVE_SERVER_FLOW=false` refuses the exchange route with a 403.
+- **Direct OIDC** (`direct_oidc`). The app signs in with the identity provider directly, using the public client ID and discovery URL that `native-config` reports. This mode is reported only when `SSO_NATIVE_CLIENT_ID` is set, a discovery URL is configured, and the SSO token exchange is available (see [API Access With SSO Access Tokens](#api-access-with-sso-access-tokens): `sso_api_tokens_enabled` on and `sso_api_exchange_clients` not empty). When a prerequisite is missing, `native-config` falls back to the server-mediated mode.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SSO_NATIVE_CLIENT_ID` | unset | OIDC public client ID for direct native sign-in. |
+| `SSO_NATIVE_SERVER_FLOW` | `true` | Set to `false` to disable the server-mediated exchange route. |
+| `SSO_NATIVE_ALLOW_DEBUG_REDIRECT` | `false` | Allows the debug build redirect scheme. Leave `false` in production; `true` only for debug builds. |
+
 ## Troubleshooting
 
 - **Login fails immediately**: verify `SSO_DISCOVERY_URL`, client credentials, and that the redirect URI matches exactly.
 - **User created without email**: some IdPs do not return `email`; user is created with a placeholder email based on `sub`.
 - **Domain rejected**: confirm `SSO_ALLOWED_DOMAINS` and that the IdP returns an `email` claim.
+- **Sign-in refused because of the group**: the Speakr log names the reason at WARNING level (`SSO sign-in refused for subject ...`): a missing claim, or no value of the claim in `SSO_ALLOWED_GROUPS`. With `LOG_LEVEL=DEBUG`, the values of the claim are listed, which shows the exact form in which the provider sends them. See [Access and Administrators From Groups](#access-and-administrators-from-groups).
 - **Already linked**: ensure each SSO subject is unique; users can unlink from Account settings to re-link to a different account.
-- **An app gets 401 with an SSO access token**: the Speakr log names the failed check at INFO level (`SSO access token refused: ...`). The usual causes are a client ID missing from `sso_api_allowed_clients`, an opaque access token, a user who has never signed in to Speakr with SSO, or a different issuer for the app and for Speakr.
+- **An app gets 401 with an SSO access token**: the Speakr log names the failed check at INFO level (`SSO access token refused: ...`). The usual causes are a client ID missing from `sso_api_allowed_clients`, an opaque access token, a user who has never signed in to Speakr with SSO, or a different issuer for the app and for Speakr. With Microsoft Entra ID, see [Entra ID with Open WebUI](#entra-id-with-open-webui) for a Graph token (`nonce in the header`), a v1.0 token (`v1.0 access token`), and a pairwise `sub` (`no user is linked to this subject`).
 

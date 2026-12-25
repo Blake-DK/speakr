@@ -9,14 +9,15 @@ import hashlib
 import logging
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
 from flask import request, g, has_request_context
-from src.models import APIToken, User
+from src.models import APIToken
 
 logger = logging.getLogger(__name__)
 
-# ?token= is deprecated (#500). It is accepted only on these read-only methods;
+# ?token= is deprecated (#500) and off unless api_query_tokens_enabled is on
+# (#688). When on, it is accepted only on these read-only methods;
 # a token supplied only as ?token= on any other method is refused with 401.
 QUERY_TOKEN_METHODS = frozenset({'GET', 'HEAD'})
 
@@ -97,6 +98,10 @@ def find_api_token(token):
     return api_token
 
 
+# The shortest interval between two writes of a token's last_used_at (#667).
+LAST_USED_INTERVAL = timedelta(minutes=1)
+
+
 def _mark_used(api_token):
     if getattr(api_token, 'is_sso', False):
         return  # an SSO access token has no row
@@ -109,6 +114,13 @@ def _mark_used(api_token):
         audit.record('token.first_used', actor_kind='api_token', actor_user_id=api_token.user_id,
                      actor_token_id=api_token.id, details={'token_id': api_token.id},
                      dedup=audit.DEDUP_ONCE, dedup_extra=audit.stamp(api_token.created_at))
+    else:
+        # At most one write per token and LAST_USED_INTERVAL: a client that
+        # polls with its token wrote and committed on every request (#667).
+        # The time stored is then up to a minute behind the last request.
+        now = datetime.utcnow()
+        if timedelta(0) <= now - api_token.last_used_at < LAST_USED_INTERVAL:
+            return
     api_token.last_used_at = datetime.utcnow()
     from src.database import db
     db.session.commit()
@@ -210,16 +222,9 @@ def _warn_query_token(api_token):
 
 
 def query_tokens_enabled():
-    """api_query_tokens_enabled (API_QUERY_TOKENS_ENABLED); on unless turned off."""
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS['api_query_tokens_enabled'][:2]
-    fallback = env_fallback(env_var, default)
-    try:
-        value = SystemSetting.get_setting('api_query_tokens_enabled', fallback)
-    except Exception:
-        return bool(fallback)
-    return bool(fallback if value is None else value)
+    """api_query_tokens_enabled (API_QUERY_TOKENS_ENABLED); off unless turned on (#688)."""
+    from src.utils import system_settings
+    return bool(system_settings.get('api_query_tokens_enabled'))
 
 
 def query_token_disabled():
@@ -241,12 +246,50 @@ def query_token_used():
     return bool(request.environ.get('_speakr_query_token_used'))
 
 
+def signed_in_by_session():
+    """True when the session cookie of this request signs a user in.
+
+    An id in the session is not enough. The cookie of a deleted account, or
+    one from before the password was last set, still holds an id, but
+    Flask-Login loads nobody for it and goes on to the API token. Such a
+    request is a token request, with every limit of the token. Every
+    decision between "browser session" and "API token" is made here; no
+    other module reads the id for it (tests/test_stale_session_cookie.py).
+    """
+    if not has_request_context():
+        return False
+    from flask import current_app, session
+    user_id = session.get('_user_id')
+    if not user_id:
+        return False
+    # Kept for the request, with the id: a sign-in during it changes the id.
+    known = request.environ.get('_speakr_session_user')
+    if known is None or known[0] != user_id:
+        known = (user_id, current_app.login_manager._user_callback(user_id) is not None)
+        request.environ['_speakr_session_user'] = known
+    return known[1]
+
+
+def browser_session_refusal():
+    """The 403 answer for a request that is not signed in by a browser session, or None.
+
+    For the actions that change how an account is signed in to (SSO link,
+    password, email address, administrator right). A token can expire or be
+    revoked, and an account changed in this way would stay open to whoever
+    held the token.
+    """
+    if signed_in_by_session():
+        return None
+    from flask import jsonify
+    from src.utils.localization import api_error
+    return jsonify(api_error('browser_session_required')), 403
+
+
 def current_api_token():
     """The API token authenticating this request, or None for a session request."""
     if not has_request_context():
         return None
-    from flask import session
-    if session.get('_user_id'):
+    if signed_in_by_session():
         return None
     return resolve_request_token()[0]
 
@@ -276,6 +319,9 @@ _RATE_LIMITS = {
     'read': os.environ.get('API_TOKEN_RATE_LIMIT_READ', '120 per minute'),
     'write': os.environ.get('API_TOKEN_RATE_LIMIT_WRITE', '30 per minute'),
     'process': os.environ.get('API_TOKEN_RATE_LIMIT_PROCESS', '10 per minute'),
+    # Voice identification (#705): a low budget, so that a token cannot be
+    # used to probe the voice profiles with many embeddings.
+    'voice': os.environ.get('API_TOKEN_RATE_LIMIT_VOICE', '20 per minute'),
 }
 
 
@@ -303,6 +349,8 @@ _USER_RATE_LIMITS = {
 
 
 def _rate_category(scopes):
+    if 'voice' in scopes:
+        return 'voice'
     if 'process' in scopes:
         return 'process'
     if not scopes or scopes == {'read'}:
@@ -353,11 +401,13 @@ def _is_public_route():
 
 def require_scope(*scopes):
     """Mark a view with the scopes a scoped token needs, and apply the per-token
-    and the per-account rate limits for its kind (read, write or process).
+    and the per-account rate limits for its kind (read, write, process or voice).
 
     require_scope() with no scopes accepts any valid token. The check itself runs
     in the before_request hook in src/app.py, before the view, so a refused
-    request has no side effect. Full tokens and sessions are not restricted.
+    request has no side effect. Full tokens and sessions are not restricted,
+    except by a scope in EXPLICIT_SCOPES (src/models/api_token.py): a full
+    token does not include it, and the view refuses a session.
     """
     required = frozenset(scopes)
     category = _rate_category(set(scopes))
@@ -447,11 +497,23 @@ def scope_error_response(missing, api_token):
                else f"This token does not have the scopes {', '.join(names)}" if names
                else "This token cannot be used on this route; use a full-access token or a session")
     resp = jsonify({'error': message, 'code': 'insufficient_scope',
-                    'required_scopes': names, 'token_scopes': sorted(api_token.scope_set or [])})
+                    'required_scopes': names, 'token_scopes': api_token.scope_list})
     resp.status_code = 403
     resp.headers['WWW-Authenticate'] = 'Bearer error="insufficient_scope"' + (
         f', scope="{" ".join(names)}"' if names else '')
     return resp
+
+
+def missing_scope_refusal(scope):
+    """The 403 answer when this request's API token lacks scope, else None.
+
+    For a scope that depends on what the request asks for, so that the route
+    cannot declare it with require_scope. Sessions and full tokens pass.
+    """
+    token = current_api_token()
+    if token is None or token.scope_set is None or scope in token.scope_set:
+        return None
+    return scope_error_response({scope}, token)
 
 
 def load_user_from_token_headers_only():

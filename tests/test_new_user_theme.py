@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from functools import partial
 from unittest import mock
 
 import pytest
@@ -37,6 +38,8 @@ from src.models import SystemSetting, User  # noqa: E402
 from src.config import ui_themes  # noqa: E402
 from src.api import auth as auth_mod  # noqa: E402
 from src.auth import sso  # noqa: E402
+
+from tests.support import login_client
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -130,12 +133,7 @@ def _user(cleanup, null_player=False, **fields):
         return u.id
 
 
-def _client(uid):
-    client = app.test_client()
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(uid)
-        sess["_fresh"] = True
-    return client
+_client = partial(login_client, app)
 
 
 def _defaults(html):
@@ -151,23 +149,33 @@ def test_the_install_default_is_cards_and_emerald():
         assert (ui_themes.new_user_theme(), ui_themes.new_user_color_scheme()) == ("cards", "emerald")
 
 
-def test_the_env_variables_set_the_default():
-    with env(DEFAULT_UI_THEME="focus", DEFAULT_COLOR_SCHEME=" Teal "), app.app_context():
-        assert (ui_themes.new_user_theme(), ui_themes.new_user_color_scheme()) == ("focus", "teal")
+@pytest.mark.parametrize('theme, scheme, expected', [
+    pytest.param("focus", " Teal ", ("focus", "teal"), id='the env variables set the default'),
+    pytest.param("default", "blue", ("default", "blue"), id='the standard look can be the default'),
+])
+def test_the_env_variables_set_the_default(theme, scheme, expected):
+    with env(DEFAULT_UI_THEME=theme, DEFAULT_COLOR_SCHEME=scheme), app.app_context():
+        assert (ui_themes.new_user_theme(), ui_themes.new_user_color_scheme()) == expected
 
 
-def test_the_standard_look_can_be_the_default():
-    with env(DEFAULT_UI_THEME="default", DEFAULT_COLOR_SCHEME="blue"), app.app_context():
-        assert (ui_themes.new_user_theme(), ui_themes.new_user_color_scheme()) == ("default", "blue")
-
-
-@pytest.mark.parametrize("theme,scheme", [("neon", "red"), ("", ""), ("<x>", "blue; x")])
+@pytest.mark.parametrize("theme,scheme", [("neon", "red"), ("<x>", "blue; x")])
 def test_invalid_values_fall_back_with_a_warning(theme, scheme, caplog):
     with env(DEFAULT_UI_THEME=theme, DEFAULT_COLOR_SCHEME=scheme), app.app_context(), \
             caplog.at_level(logging.WARNING, logger="src.config.ui_themes"):
         assert (ui_themes.new_user_theme(), ui_themes.new_user_color_scheme()) == ("default", "blue")
     text = caplog.text
     assert "DEFAULT_UI_THEME" in text and "DEFAULT_COLOR_SCHEME" in text
+
+
+def test_a_blank_env_variable_counts_as_unset(caplog):
+    """A blank value is no value, as for every hot setting
+    (src/utils/system_settings.py): the declared default applies, without a
+    warning."""
+    with env(DEFAULT_UI_THEME="", DEFAULT_COLOR_SCHEME=" ", DEFAULT_AUDIO_PLAYER_POSITION=""), \
+            app.app_context(), caplog.at_level(logging.WARNING, logger="src.config.ui_themes"):
+        assert (ui_themes.new_user_theme(), ui_themes.new_user_color_scheme(),
+                ui_themes.new_user_audio_player_position()) == ("cards", "emerald", "top")
+    assert "DEFAULT_" not in caplog.text
 
 
 def test_the_warning_is_logged_once(caplog):
@@ -227,7 +235,7 @@ def test_the_env_variable_sets_the_player_position(value, expected):
         assert ui_themes.new_user_audio_player_position() == expected
 
 
-@pytest.mark.parametrize("value", ["middle", "", "<x>"])
+@pytest.mark.parametrize("value", ["middle", "<x>"])
 def test_an_invalid_player_position_falls_back_to_bottom_with_one_warning(value, caplog):
     with env(DEFAULT_AUDIO_PLAYER_POSITION=value), app.app_context(), \
             caplog.at_level(logging.WARNING, logger="src.config.ui_themes"):
@@ -272,12 +280,14 @@ def test_admins_can_save_a_valid_player_position(cleanup):
         assert ui_themes.new_user_audio_player_position() == "bottom"
 
 
-def test_the_player_error_and_description_exist_in_every_locale():
+def test_the_player_error_exists_in_every_locale():
     for name in sorted(os.listdir(os.path.join(ROOT, "static", "locales"))):
         if not name.endswith(".json"):
             continue
         data = json.load(open(os.path.join(ROOT, "static", "locales", name), encoding="utf-8"))
-        assert data["adminDashboard"]["settings"]["defaultAudioPlayerPositionDesc"], name
+        # The setting is shown in the User defaults panel, with the labels of
+        # the Account page (tests/test_user_defaults.py).
+        assert data["display"]["audioPlayerPositionLabel"], name
         assert "{{positions}}" in data["server"]["apiError"]["invalid_default_audio_player_position"], name
 
 
@@ -372,7 +382,7 @@ def _admin_env(work, **extra):
     env_vars.update({
         "SQLALCHEMY_DATABASE_URI": f"sqlite:///{work}/t.db",
         "UPLOAD_FOLDER": f"{work}/uploads",
-        "SECRET_KEY": "admin-test",
+        "SECRET_KEY": "admin-test-secret-key-for-tests-0123",
         "TEXT_MODEL_API_KEY": "test-key",
         "TRANSCRIPTION_API_KEY": "test-key",
         "TRANSCRIPTION_BASE_URL": "https://api.openai.com/v1",
@@ -381,8 +391,12 @@ def _admin_env(work, **extra):
         "SKIP_EMAIL_DOMAIN_CHECK": "true",
     })
     env_vars.update(extra)
-    subprocess.run([sys.executable, "-c", "from src.app import app, db; app.app_context().push(); db.create_all()"],
-                   cwd=ROOT, env=env_vars, check=True, capture_output=True, timeout=300)
+    from sqlalchemy import create_engine
+    engine = create_engine(f"sqlite:///{work}/t.db")
+    try:
+        db.metadata.create_all(engine)
+    finally:
+        engine.dispose()
     return env_vars
 
 
@@ -395,6 +409,7 @@ def _db_look(work, username):
         con.close()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("extra,expected", [({}, ("cards", "emerald", "top")),
                                             ({"DEFAULT_UI_THEME": "desk", "DEFAULT_COLOR_SCHEME": "teal",
                                               "DEFAULT_AUDIO_PLAYER_POSITION": "bottom"},
@@ -412,6 +427,7 @@ def test_the_admin_from_the_environment_gets_the_defaults(extra, expected):
         shutil.rmtree(work, ignore_errors=True)
 
 
+@pytest.mark.slow
 def test_the_interactive_admin_script_writes_the_defaults():
     work = tempfile.mkdtemp(prefix="speakr-newtheme-")
     try:
@@ -522,18 +538,18 @@ def test_signed_out_pages_use_the_install_default(path):
     assert "(window.speakrThemeDefaults || {}).uiTheme" in head
 
 
-def test_signed_out_pages_follow_the_env_variables():
-    with env(DEFAULT_UI_THEME="classic", DEFAULT_COLOR_SCHEME="amber"):
-        assert _defaults(_signed_out_page("/login")) == {"colorScheme": "amber", "uiTheme": "classic"}
-
-
-def test_signed_out_pages_fall_back_on_invalid_values():
-    with env(DEFAULT_UI_THEME="neon", DEFAULT_COLOR_SCHEME="red"):
-        assert _defaults(_signed_out_page("/login")) == {"colorScheme": "blue", "uiTheme": "default"}
+@pytest.mark.parametrize('theme, scheme, expected', [
+    pytest.param("classic", "amber", {"colorScheme": "amber", "uiTheme": "classic"}, id='follow the env variables'),
+    pytest.param("neon", "red", {"colorScheme": "blue", "uiTheme": "default"}, id='fall back on invalid values'),
+])
+def test_signed_out_pages(theme, scheme, expected):
+    with env(DEFAULT_UI_THEME=theme, DEFAULT_COLOR_SCHEME=scheme):
+        assert _defaults(_signed_out_page("/login")) == expected
 
 
 def test_every_page_defines_the_defaults_first():
     templates = os.path.join(ROOT, "templates")
+    pages = 0
     for dirpath, _, files in os.walk(templates):
         for name in files:
             text = open(os.path.join(dirpath, name), encoding="utf-8").read()
@@ -541,8 +557,10 @@ def test_every_page_defines_the_defaults_first():
                 continue
             head = text.split("</head>", 1)[0]
             rel = os.path.relpath(os.path.join(dirpath, name), templates)
+            pages += 1
             assert "{% include 'includes/theme_account.html' %}" in head, rel
             first = head.index("{% include 'includes/theme_account.html' %}")
             assert "<script" not in head[:first], rel
             # No reader falls back to blue alone.
             assert "localStorage.getItem('colorScheme') || 'blue'" not in text, rel
+    assert pages >= 6, pages

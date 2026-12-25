@@ -13,7 +13,7 @@ Six cards sit at the top of the tab:
 - **AI requests**: language-model calls for titles, summaries, chat, events, speaker identification and Inquire. Embedding requests are not counted.
 - **AI cost**: language-model, embedding and transcription cost together. It reads "Local" when every model runs locally and costs nothing.
 - **Active users**: users who created at least one recording in the period, out of all users.
-- **Total storage**: audio and video kept on disk, without recordings whose audio was removed.
+- **Total storage** includes retained audio, video and attachments.
 
 The line under each figure gives the change against the previous period.
 
@@ -23,7 +23,7 @@ The line under each figure gives the change against the previous period.
 
 ## Health
 
-The Health card lists every recording state now, across all time: completed, transcribing, summarizing, pending, failed, audio deleted and archived. The job queue line shows jobs waiting and running, and the jobs that failed in the last seven days. The latest failed recordings follow, with their owner, date and error message.
+The Health card lists every recording state now, across all time: completed, transcribing, summarizing, pending, failed, audio deleted and archived. The job queue line shows the jobs waiting and running, and the jobs that failed in the last seven days. Each number opens the [Jobs](jobs.md) tab filtered to those jobs, and **View failed jobs** opens it filtered to the failures. The failed jobs are listed there by number, without the titles of the recordings.
 
 A queue that keeps growing points to a stopped or overloaded background worker. A run of failures with the same error usually means an expired API key, an unreachable transcription service or a wrong model name.
 
@@ -42,6 +42,7 @@ This card checks that the transcription backend still produces voice embeddings 
 **Cost by model** lists every model used in the period with its requests, its volume (tokens, or minutes for transcription) and its cost. Language-model and embedding costs come from the provider's response where it reports one, such as OpenRouter, and otherwise from the configured price. Transcription cost is estimated from the connector:
 
 - OpenAI Whisper API: $0.006 per minute
+- OpenAI Transcribe (gpt-transcribe): $0.0045 per minute
 - OpenAI Transcribe (gpt-4o-transcribe): $0.006 per minute
 - OpenAI Transcribe (gpt-4o-mini-transcribe): $0.003 per minute
 - Self-hosted ASR endpoints: $0

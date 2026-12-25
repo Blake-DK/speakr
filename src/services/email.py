@@ -5,10 +5,12 @@ This module provides email functionality using Python's built-in smtplib.
 All email features are opt-in via environment variables.
 """
 
+import hmac
 import html
 import os
 import smtplib
 import logging
+import unicodedata
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
@@ -20,6 +22,8 @@ from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 from flask import current_app, url_for
 
 from src.utils.localization import match_language, translate
+from src.utils.secret_env import secret_from_env
+from src.utils.titles import TITLE_MAX_LENGTH
 
 logger = logging.getLogger(__name__)
 
@@ -29,22 +33,19 @@ PASSWORD_RESET_EXPIRY = 1 * 60 * 60  # 1 hour in seconds
 
 
 
-def _sys_setting_bool(key, env, default):
-    try:
-        from src.models import SystemSetting
-        return bool(SystemSetting.get_setting(key, os.environ.get(env, str(default).lower()).lower() == 'true'))
-    except Exception:
-        return os.environ.get(env, str(default).lower()).lower() == 'true'
+def _sys_setting_bool(key):
+    from src.utils import system_settings
+    return bool(system_settings.get(key))
 
 def get_email_config():
     """Get email configuration from environment variables."""
     return {
-        'enabled': _sys_setting_bool('enable_email_verification', 'ENABLE_EMAIL_VERIFICATION', False),
-        'required': _sys_setting_bool('require_email_verification', 'REQUIRE_EMAIL_VERIFICATION', False),
+        'enabled': _sys_setting_bool('enable_email_verification'),
+        'required': _sys_setting_bool('require_email_verification'),
         'smtp_host': os.environ.get('SMTP_HOST', ''),
         'smtp_port': int(os.environ.get('SMTP_PORT', '587')),
         'smtp_username': os.environ.get('SMTP_USERNAME', ''),
-        'smtp_password': os.environ.get('SMTP_PASSWORD', ''),
+        'smtp_password': secret_from_env('SMTP_PASSWORD'),
         'smtp_use_tls': os.environ.get('SMTP_USE_TLS', 'true').lower() == 'true',
         'smtp_use_ssl': os.environ.get('SMTP_USE_SSL', 'false').lower() == 'true',
         'from_address': os.environ.get('SMTP_FROM_ADDRESS', 'noreply@yourdomain.com'),
@@ -89,6 +90,17 @@ def generate_password_reset_token(user_id: int) -> str:
     """Generate a password reset token."""
     serializer = get_serializer('password-reset')
     return serializer.dumps(user_id)
+
+
+def stored_token_matches(stored: Optional[str], token: str) -> bool:
+    """Whether a link token belongs to the hash stored on the user (#693).
+
+    Only the SHA-256 hash of a verification or reset token is stored, as for
+    API tokens, so a copy of the database holds no usable link. A link whose
+    token was used, cleared or replaced by a newer one does not match.
+    """
+    from src.utils.token_auth import hash_token
+    return bool(stored) and bool(token) and hmac.compare_digest(stored, hash_token(token))
 
 
 def verify_email_token(token: str) -> Optional[int]:
@@ -350,9 +362,14 @@ def send_verification_email(user) -> bool:
         logger.warning("Cannot send verification email: SMTP not configured")
         return False
 
-    # Generate token and store it
+    if not get_app_base_url():
+        logger.error("Verification email not sent: APP_BASE_URL is not set (#743)")
+        return False
+
+    # Generate token and store its hash (#693)
+    from src.utils.token_auth import hash_token
     token = generate_verification_token(user.id)
-    user.email_verification_token = token
+    user.email_verification_token = hash_token(token)
     user.email_verification_sent_at = datetime.utcnow()
     db.session.commit()
 
@@ -421,9 +438,14 @@ def send_password_reset_email(user) -> bool:
         logger.warning("Cannot send password reset email: SMTP not configured")
         return False
 
-    # Generate token and store it
+    if not get_app_base_url():
+        logger.error("Password reset email not sent: APP_BASE_URL is not set (#743)")
+        return False
+
+    # Generate token and store its hash (#693)
+    from src.utils.token_auth import hash_token
     token = generate_password_reset_token(user.id)
-    user.password_reset_token = token
+    user.password_reset_token = hash_token(token)
     user.password_reset_sent_at = datetime.utcnow()
     db.session.commit()
 
@@ -563,27 +585,43 @@ def get_app_base_url() -> Optional[str]:
     return base.rstrip('/') or None
 
 
-_warned_host_links = False
+# The admin notice for account mail that cannot be sent (#743)
+KIND_APP_BASE_URL_MISSING = 'email.app_base_url_missing'
 
 
 def _account_link(endpoint: str, **values) -> str:
-    """Absolute link for verification and password-reset mail (#436).
+    """Absolute link for verification and password-reset mail (#436, #743).
 
-    Built from APP_BASE_URL when it is set. Otherwise the host comes from the
-    request, including X-Forwarded-Host, which the person asking for a reset
-    link can choose; a warning is logged once so that the variable gets set.
+    Built from APP_BASE_URL only. The request's host is never used: it
+    includes X-Forwarded-Host, which the person asking for a reset link can
+    choose. The senders send nothing when APP_BASE_URL is not set.
     """
-    global _warned_host_links
     base = get_app_base_url()
-    if base:
-        return base + url_for(endpoint, **values)
-    if not _warned_host_links:
-        _warned_host_links = True
-        logger.warning(
-            "APP_BASE_URL is not set, so links in verification and password-reset "
-            "email are built from the request's host header. Set APP_BASE_URL to "
-            "the address users reach Speakr on.")
-    return url_for(endpoint, _external=True, **values)
+    if not base:
+        raise RuntimeError('APP_BASE_URL is not set')
+    return base + url_for(endpoint, **values)
+
+
+def check_account_mail_base_url():
+    """At startup: tell the admins when SMTP is set up but APP_BASE_URL is not
+    (#743). Password-reset and verification mail is then not sent. The error
+    goes to the log and, as a notice, to every admin; it is resolved on the
+    first start with APP_BASE_URL set. Needs an app context."""
+    from src.services.notifications import notify, resolve
+    if not is_smtp_configured() or get_app_base_url():
+        resolve(KIND_APP_BASE_URL_MISSING)
+        return False
+    required = is_email_verification_required()
+    logger.error(
+        "APP_BASE_URL is not set, so password-reset and email-verification mail is not sent. "
+        "Set APP_BASE_URL to the address users reach Speakr on, e.g. https://speakr.example.com."
+        + (" Email verification is required for sign-in, so new accounts cannot be verified "
+           "and cannot sign in until it is set." if required else ""))
+    notify(KIND_APP_BASE_URL_MISSING,
+           'notifications.appBaseUrlMissingVerificationRequired' if required
+           else 'notifications.appBaseUrlMissing',
+           admins=True, level='error')
+    return True
 
 
 def _recording_url(recording_id: int) -> Optional[str]:
@@ -650,6 +688,19 @@ def _format_duration(seconds) -> Optional[str]:
     return f'{secs}s'
 
 
+def _subject_safe_title(title: str) -> str:
+    """Return a readable, bounded title safe for a mail subject.
+
+    C0/C1 controls include CR and LF, which can break MIME serialisation or
+    inject another header. In the subject only, each run of them becomes one
+    space, so the words on either side stay apart; the body keeps the stored
+    title, with user-controlled HTML escaped by ``_h``.
+    """
+    safe = ''.join(' ' if unicodedata.category(ch) == 'Cc' else ch for ch in title)
+    safe = ' '.join(safe.split())
+    return safe[:TITLE_MAX_LENGTH].strip() or 'Untitled recording'
+
+
 def send_transcription_complete_email(user, recording) -> bool:
     """Tell a user their recording finished transcribing.
 
@@ -659,8 +710,9 @@ def send_transcription_complete_email(user, recording) -> bool:
         return False
 
     title = (getattr(recording, 'title', None) or 'Untitled recording').strip()
+    subject_title = _subject_safe_title(title)
     url = _recording_url(recording.id)
-    subject = f'Transcription ready: {title}'
+    subject = f'Transcription ready: {subject_title}'
 
     rows = [('Recording', title)]
     duration = _format_duration(getattr(recording, 'audio_duration_seconds', None))
@@ -710,8 +762,9 @@ def send_transcription_failed_email(user, recording, error: str = None) -> bool:
         return False
 
     title = (getattr(recording, 'title', None) or 'Untitled recording').strip()
+    subject_title = _subject_safe_title(title)
     url = _recording_url(recording.id)
-    subject = f'Transcription failed: {title}'
+    subject = f'Transcription failed: {subject_title}'
 
     # The worker's error text can carry an upstream URL or key, so it is
     # summarised rather than forwarded in full.

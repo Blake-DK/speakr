@@ -10,11 +10,13 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 from datetime import datetime
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any
 
 from src.utils.ffmpeg_utils import decode_ffmpeg_output
 from src.utils.log_filters import loggable_error, loggable_path
+from src.utils.media_input import MEDIA_INPUT
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,38 @@ class FFProbeTimeoutError(FFProbeError):
 class FFProbeNotFoundError(FFProbeError):
     """Raised when the ffprobe executable is not found."""
     pass
+
+
+class ProbeData(dict):
+    """The JSON object ffprobe printed, plus its warning log on stderr.
+
+    The mapping holds exactly the keys ffprobe returned, so comparisons and
+    JSON serialization match a plain dict. ``stderr`` carries the decoded
+    log of the same run, where ffprobe writes its duration-estimate warning.
+    """
+
+    __slots__ = ('stderr',)
+
+    def __init__(self, *args, stderr: str = '', **kwargs):
+        super().__init__(*args, **kwargs)
+        self.stderr = stderr
+
+
+class CodecInfo(dict):
+    """Codec information derived from one raw ffprobe payload.
+
+    The mapping holds exactly the codec fields, so comparisons and JSON
+    serialization match a plain dict. ``probe_data`` is the raw payload it
+    was read from, ``repaired`` marks a probe of a repaired file.
+    """
+
+    __slots__ = ('probe_data', 'repaired')
+
+    def __init__(self, *args, probe_data: Optional[Dict[str, Any]] = None,
+                 repaired: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.probe_data = probe_data
+        self.repaired = repaired
 
 
 def has_audio_stream(codec_info: Dict[str, Any]) -> bool:
@@ -71,7 +105,7 @@ def probe(filename: str, cmd: str = 'ffprobe', timeout: Optional[int] = None) ->
     Raises:
         FFProbeError: if ffprobe returns a non-zero exit code
     """
-    args = [cmd, '-show_format', '-show_streams', '-of', 'json', filename]
+    args = [cmd, '-show_format', '-show_streams', '-of', 'json', *MEDIA_INPUT, filename]
     p = None
 
     # Always bound the probe: a caller that passes no explicit timeout still
@@ -92,7 +126,10 @@ def probe(filename: str, cmd: str = 'ffprobe', timeout: Optional[int] = None) ->
 
         # ffprobe copies metadata tag values into its JSON as raw bytes, so
         # the output is not guaranteed to be valid UTF-8 (e.g. GBK ID3 tags).
-        return json.loads(decode_ffmpeg_output(out))
+        parsed = json.loads(decode_ffmpeg_output(out))
+        if isinstance(parsed, dict):
+            return ProbeData(parsed, stderr=decode_ffmpeg_output(err))
+        return parsed
     except subprocess.TimeoutExpired:
         if p:
             p.kill()
@@ -128,7 +165,7 @@ def mp3_duration_is_estimated(filename: str, timeout: Optional[int] = None) -> b
         except (TypeError, ValueError):
             timeout = 60
 
-    args = ['ffprobe', '-v', 'warning', '-show_format', '-of', 'json', filename]
+    args = ['ffprobe', '-v', 'warning', '-show_format', '-of', 'json', *MEDIA_INPUT, filename]
     try:
         result = subprocess.run(
             args,
@@ -143,6 +180,54 @@ def mp3_duration_is_estimated(filename: str, timeout: Optional[int] = None) -> b
         return False
 
 
+def mp3_duration_is_estimated_from_probe(codec_info: Optional[Dict[str, Any]]) -> Optional[bool]:
+    """Whether the probe that produced ``codec_info`` warned about MP3 duration.
+
+    The raw probe's stderr carries ffprobe's "Estimating duration from
+    bitrate" warning, the same signal :func:`mp3_duration_is_estimated` reads.
+    Returns None when no probe log is available, so the caller checks the file.
+    """
+    probe_data = getattr(codec_info, 'probe_data', None)
+    stderr = getattr(probe_data, 'stderr', None)
+    if stderr is None:
+        return None
+    return 'Estimating duration from bitrate' in stderr
+
+
+def file_probe_stat(filename: str):
+    """The ``(size, mtime_ns)`` pair of a file, or None when it cannot be stated.
+
+    A caller that hands probe facts to a later job records this pair with
+    them, so the job can tell whether the file it opens is still the file
+    that was probed.
+    """
+    try:
+        st = os.stat(filename)
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def probe_stat_matches(stat, filename: str, *, local_copy: bool = True) -> bool:
+    """Whether a stat taken at probe time still describes ``filename``.
+
+    ``local_copy`` is False when ``filename`` is a fresh copy of the stored
+    object (a remote materialization): its mtime is the copy's, so only the
+    size can match. A missing or malformed stat never matches, so callers
+    fall back to probing the file themselves.
+    """
+    if not stat:
+        return False
+    try:
+        size, mtime_ns = stat
+        st = os.stat(filename)
+    except (OSError, TypeError, ValueError):
+        return False
+    if st.st_size != size:
+        return False
+    return not local_copy or st.st_mtime_ns == mtime_ns
+
+
 def _positive_or_absent(value) -> bool:
     """True when an ffprobe stream field is missing or a positive number."""
     if value is None:
@@ -153,7 +238,7 @@ def _positive_or_absent(value) -> bool:
         return False
 
 
-def get_codec_info(filename: str, timeout: Optional[int] = None) -> Dict[str, Any]:
+def get_codec_info(filename: str, timeout: Optional[int] = None) -> CodecInfo:
     """
     Get codec information for a media file.
 
@@ -236,7 +321,7 @@ def get_codec_info(filename: str, timeout: Optional[int] = None) -> Dict[str, An
                 if result['video_codec'] is None:  # Use first video stream
                     result['video_codec'] = codec_name
 
-    return result
+    return CodecInfo(result, probe_data=probe_data)
 
 
 def try_repair_malformed_webm(filename: str, timeout: Optional[int] = None,
@@ -307,6 +392,8 @@ def try_repair_malformed_webm(filename: str, timeout: Optional[int] = None,
         return None
 
     logger.info(f"WebM repair: trimmed {offset} leading bytes to reach EBML header in {loggable_path(filename)}")
+    if isinstance(codec_info, CodecInfo):
+        codec_info.repaired = True
     return codec_info
 
 
@@ -338,88 +425,6 @@ def is_video_file(filename: str, timeout: Optional[int] = None, codec_info: Opti
     except FFProbeError as e:
         logger.warning(f"Failed to probe {loggable_path(filename)}: {loggable_error(e, filename)}")
         return False
-
-
-def is_audio_file(filename: str, timeout: Optional[int] = None, codec_info: Optional[Dict[str, Any]] = None) -> bool:
-    """
-    Check if a file contains audio streams.
-
-    Args:
-        filename: Path to the media file
-        timeout: Optional timeout in seconds
-        codec_info: Optional pre-fetched codec info to avoid redundant probe calls
-
-    Returns:
-        True if file contains audio streams, False otherwise
-    """
-    try:
-        if codec_info is None:
-            codec_info = get_codec_info(filename, timeout=timeout)
-        return codec_info['has_audio']
-    except FFProbeError as e:
-        logger.warning(f"Failed to probe {loggable_path(filename)}: {loggable_error(e, filename)}")
-        return False
-
-
-def get_audio_codec(filename: str, timeout: Optional[int] = None, codec_info: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """
-    Get the audio codec name for a file.
-
-    Args:
-        filename: Path to the media file
-        timeout: Optional timeout in seconds
-        codec_info: Optional pre-fetched codec info to avoid redundant probe calls
-
-    Returns:
-        Audio codec name (e.g., 'pcm_s16le', 'aac', 'mp3', 'opus'), or None if no audio
-    """
-    try:
-        if codec_info is None:
-            codec_info = get_codec_info(filename, timeout=timeout)
-        return codec_info['audio_codec']
-    except FFProbeError as e:
-        logger.warning(f"Failed to probe {loggable_path(filename)}: {loggable_error(e, filename)}")
-        return None
-
-
-def needs_audio_conversion(filename: str, supported_codecs: list, timeout: Optional[int] = None, codec_info: Optional[Dict[str, Any]] = None) -> Tuple[bool, Optional[str]]:
-    """
-    Check if a file needs audio conversion based on its codec.
-
-    Args:
-        filename: Path to the media file
-        supported_codecs: List of supported audio codec names
-        timeout: Optional timeout in seconds
-        codec_info: Optional pre-fetched codec info to avoid redundant probe calls
-
-    Returns:
-        Tuple of (needs_conversion: bool, current_codec: str or None)
-    """
-    try:
-        if codec_info is None:
-            codec_info = get_codec_info(filename, timeout=timeout)
-        
-        # If it has video, it likely needs conversion
-        if codec_info['has_video']:
-            return True, codec_info.get('audio_codec')
-        
-        # If no audio at all, cannot convert
-        if not codec_info['has_audio']:
-            logger.warning(f"File {loggable_path(filename)} has no audio streams")
-            return False, None
-        
-        audio_codec = codec_info['audio_codec']
-        
-        # Check if codec is in supported list
-        if audio_codec in supported_codecs:
-            return False, audio_codec
-        
-        return True, audio_codec
-        
-    except FFProbeError as e:
-        logger.warning(f"Failed to probe {loggable_path(filename)}: {loggable_error(e, filename)}")
-        # Default to attempting conversion on error
-        return True, None
 
 
 def is_lossless_audio(filename: str, timeout: Optional[int] = None, codec_info: Optional[Dict[str, Any]] = None) -> bool:
@@ -498,46 +503,69 @@ def _get_duration_from_packets(filename: str, timeout: Optional[int] = None) -> 
     Returns:
         Duration in seconds, or None if unable to determine
     """
+    # Same always-bounded default as the format probe: a caller that passes
+    # no explicit timeout still must not hang a worker forever.
+    if timeout is None:
+        try:
+            timeout = max(10, int(os.getenv('FFPROBE_TIMEOUT_SECONDS', '60')))
+        except (TypeError, ValueError):
+            timeout = 60
+
+    p = None
     try:
         args = [
             'ffprobe', '-v', 'error',
             '-show_entries', 'packet=pts_time',
             '-select_streams', 'a:0',  # First audio stream
             '-of', 'csv=p=0',
-            filename
+            *MEDIA_INPUT, filename
         ]
 
-        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        communicate_kwargs = {}
-        if timeout is not None:
-            communicate_kwargs['timeout'] = timeout
-        out, err = p.communicate(**communicate_kwargs)
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        # Stream the packet timestamps, retaining only the last valid one
+        # instead of buffering the whole scan in memory.
+        last_valid_time = None
+
+        def _scan_packets():
+            nonlocal last_valid_time
+            for raw_line in p.stdout:
+                line = decode_ffmpeg_output(raw_line).strip()
+                if line and line != 'N/A':
+                    try:
+                        last_valid_time = float(line)
+                    except ValueError:
+                        continue
+
+        reader = threading.Thread(target=_scan_packets, daemon=True)
+        reader.start()
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning(f"Packet scan timed out for {loggable_path(filename)}")
+            p.kill()
+            p.wait()
+            reader.join(timeout=5)
+            return None
+        reader.join()
 
         if p.returncode != 0:
             logger.debug(f"Packet scan failed for {filename}")
             return None
-
-        # Parse the output to find the last timestamp
-        lines = decode_ffmpeg_output(out).strip().split('\n')
-        last_valid_time = None
-        for line in reversed(lines):
-            line = line.strip()
-            if line and line != 'N/A':
-                try:
-                    last_valid_time = float(line)
-                    break
-                except ValueError:
-                    continue
 
         if last_valid_time is not None:
             logger.debug(f"Got duration from packets for {filename}: {last_valid_time}")
             return last_valid_time
 
         return None
-    except subprocess.TimeoutExpired:
-        logger.warning(f"Packet scan timed out for {loggable_path(filename)}")
-        return None
     except Exception as e:
+        if p is not None:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            except Exception:
+                pass
         logger.warning(f"Error scanning packets for {loggable_path(filename)}: {loggable_error(e, filename)}")
         return None
 
@@ -561,7 +589,6 @@ def get_creation_date(filename: str, timeout: Optional[int] = None, use_file_mti
     Returns:
         datetime object if creation date found, None otherwise
     """
-    import os
 
     try:
         probe_data = probe(filename, timeout=timeout)
@@ -572,6 +599,17 @@ def get_creation_date(filename: str, timeout: Optional[int] = None, use_file_mti
             return _get_file_mtime(filename)
         return None
 
+    return creation_date_from_probe(probe_data, filename=filename, use_file_mtime=use_file_mtime)
+
+
+def creation_date_from_probe(probe_data: Dict[str, Any], filename: Optional[str] = None,
+                             use_file_mtime: bool = True) -> Optional[datetime]:
+    """Extract the recording date from a probe payload already in hand.
+
+    The tag search and log lines are :func:`get_creation_date`'s; that helper
+    calls this one for the payload of the file it probes. ``filename`` names
+    the file in logs and supplies the modification time fallback.
+    """
     # Tags to check for creation date (in order of preference)
     date_tags = ['creation_time', 'date', 'encoded_date', 'date_recorded', 'recording_time']
 
@@ -601,13 +639,14 @@ def get_creation_date(filename: str, timeout: Optional[int] = None, use_file_mti
                             return parsed
 
     # Fall back to file modification time
-    if use_file_mtime:
+    if use_file_mtime and filename is not None:
         mtime = _get_file_mtime(filename)
         if mtime:
             logger.debug(f"Using file modification time as creation date: {mtime}")
             return mtime
 
-    logger.debug(f"No creation date found for {filename}")
+    if filename is not None:
+        logger.debug(f"No creation date found for {filename}")
     return None
 
 

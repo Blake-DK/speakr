@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+from functools import partial
 
 import pytest
 
@@ -17,6 +18,8 @@ from src.app import app, db
 from src.config import ui_themes
 from src.config.ui_themes import STATIC_DIR
 from src.models import User
+
+from tests.support import login_client
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -37,11 +40,7 @@ def user():
         db.session.commit()
 
 
-def _client(uid):
-    client = app.test_client()
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(uid)
-    return client
+_client = partial(login_client, app, fresh=False)
 
 
 def test_all_six_themes_are_offered():
@@ -60,13 +59,16 @@ def test_every_rule_of_a_theme_is_scoped_to_that_theme(theme_id):
     css = open(os.path.join(STATIC_DIR, "css", "themes", f"{theme_id}.css"), encoding="utf-8").read()
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
     scope = f'html[data-ui-theme="{theme_id}"]'
+    checked = 0
     # Selectors of style rules: the text before each "{" that is not an at-rule.
     for selector in re.findall(r"([^{}]+)\{", css):
         selector = selector.strip()
         if not selector or selector.startswith("@") or re.fullmatch(r"(from|to|[\d.]+%)(\s*,\s*[\d.]+%)*", selector):
             continue
         for part in _top_level_parts(selector):
+            checked += 1
             assert part.strip().startswith(scope), f"{theme_id}.css: unscoped selector {part.strip()!r}"
+    assert checked > 20, f"{theme_id}.css: only {checked} selectors found"
 
 
 def _top_level_parts(selector):
@@ -97,11 +99,13 @@ def test_the_header_controls_are_styled_on_every_page_header(theme_id):
     name = "styles.css" if theme_id == "default" else f"themes/{theme_id}.css"
     css = open(os.path.join(STATIC_DIR, "css", name), encoding="utf-8").read()
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    controls = 0
     for selector in re.findall(r"([^{}]+)\{", css):
         for part in _top_level_parts(selector):
             part = part.strip()
             if "header-action" not in part and "data-user-menu-toggle" not in part:
                 continue
+            controls += 1
             if "#app" not in part or EVERY_PAGE_HEADER in part:
                 continue
             # The recordings page's own controls: the detail view's header and
@@ -109,6 +113,8 @@ def test_the_header_controls_are_styled_on_every_page_header(theme_id):
             if "app-header--detail" in part or "btn--primary.header-action" in part:
                 continue
             raise AssertionError(f"{name}: header controls styled on the recordings page only: {part!r}")
+    # Every theme styles the header controls, so the rules above were read.
+    assert controls >= 2, f"{name}: no rule for the header controls found"
 
 
 def test_the_picker_offers_all_six(user):

@@ -20,7 +20,6 @@ import os
 import sqlite3
 
 import pytest
-from flask import Flask
 from sqlalchemy import inspect
 
 from src.database import db
@@ -28,8 +27,7 @@ from src.init_db import initialize_database
 from src.models import User, Recording
 
 
-FIXTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "schemas")
-FIXTURES = sorted(f for f in os.listdir(FIXTURE_DIR) if f.endswith(".sql"))
+from tests.upgrade_support import FIXTURE_DIR, FIXTURES, _fixture_app
 
 # Columns whose values must survive an upgrade. Seeded only where the fixture
 # already has them, so one list covers every version.
@@ -49,18 +47,6 @@ REALISTIC = {
 }
 
 
-def _fixture_app(db_path):
-    """A second Flask app bound to the fixture database.
-
-    Flask-SQLAlchemy supports one db instance across several apps, so this runs
-    the real initialize_database() against an arbitrary file without disturbing
-    the suite-wide app that conftest configured.
-    """
-    app = Flask(f"upgrade_test_{os.path.basename(db_path)}")
-    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
-    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-    db.init_app(app)
-    return app
 
 
 def _seed(db_path):
@@ -102,11 +88,16 @@ def _seed(db_path):
     return snapshot
 
 
-@pytest.fixture(params=FIXTURES, ids=[f[:-4] for f in FIXTURES])
-def upgraded(request, tmp_path):
-    """An old database, seeded, then upgraded by the current migrations."""
+@pytest.fixture(scope="module", params=FIXTURES, ids=[f[:-4] for f in FIXTURES])
+def upgraded(request, tmp_path_factory):
+    """An old database, seeded, then upgraded by the current migrations.
+
+    Each version is upgraded once for the module. The tests that take this
+    fixture only read the database; test_second_startup_is_a_no_op starts it
+    again and fails when a second start changes anything.
+    """
     version = request.param[:-4]
-    db_path = str(tmp_path / f"{version}.db")
+    db_path = str(tmp_path_factory.mktemp("upgraded") / f"{version}.db")
 
     with open(os.path.join(FIXTURE_DIR, request.param)) as fh:
         schema_sql = fh.read()
@@ -185,6 +176,11 @@ def test_schema_reaches_the_current_model(upgraded):
     assert expected - set(columns) == set()
 
 
+def test_existing_accounts_start_without_transcript_corrections(upgraded):
+    with sqlite3.connect(upgraded['path']) as con:
+        assert con.execute('SELECT transcription_corrections FROM "user" WHERE id = 1').fetchone() == (None,)
+
+
 def test_password_ends_up_nullable(upgraded):
     """SSO and LDAP provisioning depend on this, and it is what #379 blocked."""
     with upgraded["app"].app_context():
@@ -224,6 +220,24 @@ def test_recording_schema_reaches_current_model(upgraded):
 
     expected = {column.name for column in Recording.__table__.columns}
     assert expected - after_cols == set()
+
+
+def test_attachments_are_private_on_existing_public_links(tmp_path):
+    path = str(tmp_path / "old-links.db")
+    with sqlite3.connect(path) as con:
+        with open(os.path.join(FIXTURE_DIR, "v0.10.10-alpha.sql")) as schema:
+            con.executescript(schema.read())
+        con.execute('INSERT INTO "user" (id, username, email, password) VALUES (1, ?, ?, ?)',
+                    ('user', 'a@b.test', 'x'))
+        con.execute("INSERT INTO recording (id, user_id, title, keep_audio_only) VALUES (1, 1, 'Meeting', 0)")
+        con.execute("INSERT INTO share (public_id, recording_id, user_id, share_notes) VALUES ('old', 1, 1, 1)")
+    app = _fixture_app(path)
+    with app.app_context():
+        initialize_database(app)
+        initialize_database(app)
+        assert inspect(db.engine).has_table('recording_attachment')
+    with sqlite3.connect(path) as con:
+        assert con.execute("SELECT share_notes, share_attachments FROM share WHERE public_id='old'").fetchone() == (1, 0)
 
 
 def test_transcript_template_header_column_is_added(tmp_path):
@@ -325,10 +339,10 @@ class TestSectionIsolation:
 
         real_add = init_db.add_column_if_not_exists
 
-        def poisoned(engine, table, column, column_type):
+        def poisoned(engine, table, column, column_type, logger=None):
             if column == "mime_type":  # first statement of its section
                 raise RuntimeError("poisoned migration")
-            return real_add(engine, table, column, column_type)
+            return real_add(engine, table, column, column_type, logger=logger)
 
         monkeypatch.setattr(init_db, "add_column_if_not_exists", poisoned)
 
@@ -406,10 +420,10 @@ class TestSectionIsolation:
 
         real_add = init_db.add_column_if_not_exists
 
-        def poisoned(engine, table, column, column_type):
+        def poisoned(engine, table, column, column_type, logger=None):
             if column == "mime_type":
                 raise RuntimeError("poisoned migration")
-            return real_add(engine, table, column, column_type)
+            return real_add(engine, table, column, column_type, logger=logger)
 
         monkeypatch.setattr(init_db, "add_column_if_not_exists", poisoned)
         app = _fixture_app(old_db)

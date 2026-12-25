@@ -12,7 +12,8 @@ import os
 
 import pytest
 
-from src.app import app, db, has_recording_access
+from src.app import app, db
+from src.services.recording_access import EDIT, VIEW, can
 from src.models import Folder, Group, GroupMembership, InternalShare, Recording, SharedRecordingState, User
 from src.studio import access, admin_access, projects
 from src.studio.models import StudioAdminGrant, StudioAdminProject, StudioProject, StudioProjectMember
@@ -49,7 +50,7 @@ def _grants(project_id):
 
 def _opens(user_id, recording_id):
     db.session.expire_all()
-    return has_recording_access(db.session.get(Recording, recording_id), db.session.get(User, user_id))
+    return can(db.session.get(User, user_id), db.session.get(Recording, recording_id), VIEW)
 
 
 def _startup():
@@ -126,8 +127,7 @@ def test_on_the_start_up_pass_gives_admins_read_only_shares(private, admins_see)
         share = _shares(rid)[private['admin']]
         assert share.source_type == 'group_folder' and share.can_edit is False and share.can_reshare is False
         assert _opens(private['admin'], rid)
-        assert not has_recording_access(db.session.get(Recording, rid), db.session.get(User, private['admin']),
-                                        require_edit=True)
+        assert not can(db.session.get(User, private['admin']), db.session.get(Recording, rid), EDIT)
         # Not a burst of "new" recordings in the admin's inbox.
         state = SharedRecordingState.query.filter_by(recording_id=rid, user_id=private['admin']).one()
         assert state.is_inbox is False
@@ -185,10 +185,10 @@ def test_on_a_new_project_has_its_group_and_the_admins_at_once(world, sharing_on
 
 
 def test_on_a_recording_added_later_is_shared_with_the_admins_by_speakr(private, admins_see):
-    from src.api.folders import apply_group_folder_shares
+    from src.services.auto_shares import apply_folder_shares
     _startup()
     later = private['world'].recording(private['owner'], folder_id=private['folder'], title='Later')
-    apply_group_folder_shares(db.session.get(Recording, later), db.session.get(Folder, private['folder']))
+    apply_folder_shares(db.session.get(Recording, later), db.session.get(Folder, private['folder']))
     db.session.commit()
     assert _shares(later)[private['admin']].can_edit is False
     assert _opens(private['admin'], later)
@@ -306,8 +306,8 @@ def test_a_demoted_admins_own_recordings_leave_the_project(private, admins_see):
     world = private['world']
     _startup()
     own = world.recording(private['admin'], folder_id=private['folder'], title="The admin's own")
-    from src.api.folders import apply_group_folder_shares
-    apply_group_folder_shares(db.session.get(Recording, own), db.session.get(Folder, private['folder']))
+    from src.services.auto_shares import apply_folder_shares
+    apply_folder_shares(db.session.get(Recording, own), db.session.get(Folder, private['folder']))
     db.session.commit()
     assert _opens(private['owner'], own)
     other_admin = world.user(admin=True)
@@ -351,8 +351,8 @@ def test_off_again_takes_back_exactly_what_the_rule_made(private, admins_see, mo
     world.share(private['owner'], shared_id, person)
     shared_folder = _project(shared_id).folder_id
     shared_rec = world.recording(private['owner'], folder_id=shared_folder, title='Shared one')
-    from src.api.folders import apply_group_folder_shares
-    apply_group_folder_shares(db.session.get(Recording, shared_rec), db.session.get(Folder, shared_folder))
+    from src.services.auto_shares import apply_folder_shares
+    apply_folder_shares(db.session.get(Recording, shared_rec), db.session.get(Folder, shared_folder))
     db.session.commit()
     assert _opens(private['admin'], shared_rec) and _opens(person, shared_rec)
 

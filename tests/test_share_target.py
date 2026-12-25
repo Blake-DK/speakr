@@ -25,6 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.app import app, db
 from src.models import User, Recording
 
+from tests.support import login as _login
+
 
 def _setup_user(prefix):
     suffix = uuid.uuid4().hex[:8]
@@ -37,14 +39,6 @@ def _setup_user(prefix):
     db.session.add(user)
     db.session.commit()
     return user
-
-
-def _login(client, user):
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-
-
 
 from contextlib import contextmanager as _contextmanager
 
@@ -267,13 +261,6 @@ def teardown_module(module):
         db.session.commit()
 
 
-if __name__ == "__main__":
-    test_manifest_share_target_action()
-    test_share_target_missing_file_redirects_with_error_flag()
-    test_share_target_creates_recording_and_enqueues_job()
-    test_share_target_requires_login()
-    test_share_target_is_csrf_exempt()
-    print("All share-target tests passed.")
 
 
 def test_share_target_is_limited_per_user():

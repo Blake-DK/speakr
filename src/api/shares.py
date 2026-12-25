@@ -8,62 +8,49 @@ This blueprint handles:
 """
 
 import os
-import re
 import json
-from flask import Blueprint, render_template, request, redirect, url_for, jsonify, send_file, current_app
+from flask import Blueprint, abort, render_template, request, redirect, jsonify, current_app
 from flask_login import login_required, current_user
 from sqlalchemy.exc import IntegrityError
 from werkzeug.exceptions import HTTPException
 
+from src.services import recording_access
+from src.services.auto_shares import VIEW_ONLY, limit_member, note_revoked
+from src.services.recording_access import (
+    CHANGE_LINK, CHANGE_SHARE, LOWER_SHARE, PUBLIC_LINK, SEE_SHARES, SHARE_USER, authorized, can, is_owner,
+    owned_condition)
 from src.database import db
-from src.models import Recording, Share, InternalShare, SharedRecordingState, User, TranscriptChunk, Folder
+from src.models import Recording, Share, InternalShare, SharedRecordingState, User, Folder
 from src.services import audit
 from src.utils import md_to_html
+from src.utils.route_errors import internal_error
 from src.services.storage import get_storage_service
-from src.services.public_shares import active_share_or_404, link_is_https, public_url
-from src.utils.mime import served_media_mime, sandbox_media_response
-from src.utils.log_filters import loggable_locator
+from src.services.public_shares import (active_share_or_404, link_includes_attachments, link_is_https,
+                                        public_attachments_enabled, public_sharing_enabled, public_url,
+                                        user_can_share_publicly)
+from src.utils.mime import (served_media_mime, recording_media_response,
+                            stale_media_redirect_response)
+from src.utils.log_filters import loggable_error, loggable_locator
 from src.utils.localization import api_error, translate, request_language
+from src.utils.request_body import flag_fields, json_body, json_object_body
 
 # Configuration from environment
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
 READABLE_PUBLIC_LINKS = os.environ.get('READABLE_PUBLIC_LINKS', 'false').lower() == 'true'
 
 # Create blueprint
 shares_bp = Blueprint('shares', __name__)
 
-# Import has_recording_access from app context
-has_recording_access = None
 limiter = None
 
-def init_shares_helpers(_has_recording_access, _limiter=None):
+def init_shares_helpers(_limiter=None):
     """Initialize helper functions from app."""
-    global has_recording_access, limiter
-    has_recording_access = _has_recording_access
+    global limiter
     limiter = _limiter
 
 
-def rate_limit(limit_string, **limit_options):
-    """Apply an endpoint limit after the app injects Flask-Limiter.
+from src.utils.rate_limit import make_rate_limit as _make_rate_limit
 
-    Applied lazily, as in src/api/auth.py and src/api/api_v1.py: the limiter
-    is injected after this module is imported.
-    """
-    def decorator(f):
-        from functools import wraps
-        state = {'limited': None}
-
-        @wraps(f)
-        def wrapper(*args, **kwargs):
-            if limiter is not None and getattr(limiter, 'enabled', True):
-                if state['limited'] is None:
-                    state['limited'] = limiter.limit(limit_string, **limit_options)(f)
-                return state['limited'](*args, **kwargs)
-            return f(*args, **kwargs)
-
-        wrapper._rate_limit = limit_string
-        return wrapper
-    return decorator
+rate_limit = _make_rate_limit(lambda: limiter)
 
 
 def public_transcript(transcription_str):
@@ -114,6 +101,34 @@ def public_transcript(transcription_str):
 
 # --- Public Sharing Routes ---
 
+# The translation namespaces the public share page reads, so a visitor with
+# only a link does not receive the other 90-odd namespaces of the catalogue.
+# Derived from the page and everything it loads: templates/share.html, its
+# includes (components/detail/_transcript-find.html, the transcript-turn slot
+# of every UI theme), static/js/share-page.js and the modules that script
+# imports (composables/transcript-view.js for noMatches, utils/toast.js for
+# toast.dismiss, and the pure helpers that translate nothing). Every key was
+# checked; the copy confirmations are passed from share-page.js to copy()
+# rather than written inline as t('messages.…'), which is why messages is
+# here. A new t('namespace.…') call on the page needs its namespace added.
+SHARE_PAGE_I18N_NAMESPACES = frozenset({
+    'attachments',
+    'buttons',
+    'common',
+    'fileSize',
+    'findReplace',
+    'help',
+    'messages',
+    'notes',
+    'sharePage',
+    'speakerModal',
+    'summary',
+    'toast',
+    'tooltips',
+    'transcription',
+})
+
+
 def _audit_public_link(event, share):
     """An open or a play through a public link: one row per half hour, share
     and visitor. The public_id is the access secret and is never recorded."""
@@ -122,9 +137,9 @@ def _audit_public_link(event, share):
                  dedup=audit.DEDUP_VIEW, dedup_extra=f's{share.id}{audit.stamp(share.created_at)}')
 
 
-def _audit_internal_share(action, share, old=None, cascade=False):
+def _audit_internal_share(action, share, old=None, cascade=False, **actor):
     """share.internal.created, .changed or .revoked, in the transaction of the
-    share. The caller commits."""
+    share. The caller commits. actor: actor_kind, where it is not the caller."""
     recording = db.session.get(Recording, share.recording_id)
     details = {'share_id': share.id}
     if action != 'revoked':
@@ -135,7 +150,35 @@ def _audit_internal_share(action, share, old=None, cascade=False):
         details['cascade'] = True
     audit.record_in_tx(f'share.internal.{action}', recording_id=share.recording_id,
                        recording_owner_id=recording.user_id if recording is not None else None,
-                       target_user_id=share.shared_with_user_id, details=details)
+                       target_user_id=share.shared_with_user_id, details=details, **actor)
+
+
+def share_as_owner(recording, user_id, can_edit=False, can_reshare=False):
+    """Share recording with user_id in the name of its owner, for a share that
+    Speakr makes by itself (the recording of a meeting bot). The owner changes
+    and ends it like one made by hand. The caller has checked that sharing is
+    on. No commit."""
+    share = _add_manual_share(recording.id, user_id, can_edit, can_reshare, granted_by=recording.user_id)
+    db.session.flush()
+    _audit_internal_share('created', share, actor_kind='system')
+    return share
+
+
+def revoke_share(share):
+    """End an internal share and every share below it; no commit. Returns the
+    number of shares that ended below it.
+
+    CASCADE REVOCATION: every share below the user losing access, at any
+    depth (#740). Each of those recipients reached the recording only
+    through this chain, so none of them keeps access.
+    """
+    downstream = InternalShare.find_downstream_shares(share.recording_id, share.shared_with_user_id)
+    for below in downstream:
+        _audit_internal_share('revoked', below, cascade=True)
+        db.session.delete(below)
+    _audit_internal_share('revoked', share)
+    db.session.delete(share)
+    return len(downstream)
 
 
 @shares_bp.route('/share/<string:public_id>', methods=['GET'])
@@ -158,16 +201,21 @@ def view_shared_recording(public_id):
         'notes_raw': recording.notes if share.share_notes else None,
         'meeting_date': recording.meeting_date.isoformat() if recording.meeting_date else None,
         'mime_type': recording.mime_type,
+        'audio_revision': recording.audio_revision,
         'audio_deleted_at': recording.audio_deleted_at.isoformat() if recording.audio_deleted_at else None,
         'audio_duration': recording.get_audio_duration()
     }
+
+    if link_includes_attachments(share) and recording.attachments:
+        recording_data['attachments'] = [item.to_dict() for item in recording.attachments]
 
     # The viewer's language for the embedded translations: their interface
     # language when signed in, otherwise the browser's Accept-Language.
     # With READABLE_PUBLIC_LINKS the transcript is also in the page as plain
     # HTML (in <noscript>), for readers that do not run the page's script.
     return render_template('share.html', recording=recording_data,
-                           readable_mode=READABLE_PUBLIC_LINKS, user_language=request_language())
+                           readable_mode=READABLE_PUBLIC_LINKS, user_language=request_language(),
+                           i18n_namespaces=SHARE_PAGE_I18N_NAMESPACES)
 
 
 @shares_bp.route('/share/audio/<string:public_id>')
@@ -187,19 +235,23 @@ def get_shared_audio(public_id):
             is_public=True,
         )
         if delivery.mode == 'redirect_url':
+            # A range under an earlier revision is refused here (#707)
+            rejection = stale_media_redirect_response(recording)
+            if rejection is not None:
+                return rejection
             _audit_public_link('share.public.media.played', share)
             return redirect(delivery.url, code=302)
         if not delivery.local_path or not os.path.exists(delivery.local_path):
             current_app.logger.error(f"Audio file of recording {recording.id} missing from server: {loggable_locator(recording.audio_path)}")
             return jsonify(api_error('audio_file_missing')), 404
         _audit_public_link('share.public.media.played', share)
-        return sandbox_media_response(send_file(delivery.local_path, mimetype=serve_mime, conditional=True))
+        return recording_media_response(recording, delivery.local_path, serve_mime)
     except HTTPException:
         # Let first_or_404() (and any other HTTP error) keep its real status —
         # an unknown public_id must stay a 404, not be masked as a 500.
         raise
     except Exception as e:
-        current_app.logger.error(f"Error serving shared audio for public_id {public_id}: {e}", exc_info=True)
+        current_app.logger.error(f"Error serving shared audio for public_id {public_id}: {loggable_error(e)}", exc_info=True)
         return jsonify(api_error('unexpected_error')), 500
 
 
@@ -207,9 +259,12 @@ def get_shared_audio(public_id):
 @login_required
 def get_existing_share(recording_id):
     """Check if a share already exists for this recording."""
-    recording = db.session.get(Recording, recording_id)
-    if not recording or recording.user_id != current_user.id:
-        return jsonify(api_error('recording_not_found_or_no_view')), 404
+    # Public links are the owner's: a recording the user cannot see answers
+    # 404, one the user sees through a share 403 (recording_access)
+    recording, error = authorized(recording_id, current_user, PUBLIC_LINK, 'recording_share_denied',
+                                  missing='recording_not_found_or_no_view')
+    if error:
+        return error
 
     existing_share = Share.query.filter_by(
         recording_id=recording.id,
@@ -237,7 +292,7 @@ def get_existing_share(recording_id):
 def create_share(recording_id):
     """Create a public share link for a recording."""
     # Check if public sharing is globally enabled
-    if not _self.ENABLE_PUBLIC_SHARING:
+    if not public_sharing_enabled():
         return jsonify(api_error('public_sharing_disabled')), 403
 
     # Check if user has permission to create public shares
@@ -247,19 +302,29 @@ def create_share(recording_id):
     if not link_is_https():
         return jsonify(api_error('sharing_https_required')), 403
 
-    recording = db.session.get(Recording, recording_id)
-    if not recording or recording.user_id != current_user.id:
-        return jsonify(api_error('recording_not_found_or_no_share')), 404
+    recording, error = authorized(recording_id, current_user, PUBLIC_LINK, 'recording_share_denied',
+                                  missing='recording_not_found_or_no_share')
+    if error:
+        return error
 
-    data = request.json
-    share_summary = data.get('share_summary', True)
-    share_notes = data.get('share_notes', True)
-    force_new = data.get('force_new', False)
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
+    # Flags, read like every other one: "false" is false (#665, #687)
+    flags, flag_error = flag_fields(data, ('share_summary', 'share_notes', 'share_attachments', 'force_new'))
+    if flag_error:
+        return flag_error
+    share_summary = flags.get('share_summary', True)
+    share_notes = flags.get('share_notes', True)
+    share_attachments = flags.get('share_attachments', False)
+    if share_attachments and not public_attachments_enabled():
+        return jsonify(api_error('public_attachments_disabled')), 403
+    force_new = flags.get('force_new', False)
 
     # The web dialog sets the flags of a reused link to what it sent.
     from src.services.public_shares import get_or_create
     share, created, _ = get_or_create(recording, current_user, share_summary, share_notes,
-                                      force_new=force_new, update_existing=True)
+                                      force_new=force_new, update_existing=True, share_attachments=share_attachments)
     if not created:
         share_url = public_url(share.public_id)
         return jsonify({
@@ -285,7 +350,7 @@ def create_share(recording_id):
 def get_shares():
     """Get all public shares for the current user."""
     shares = Share.query.filter_by(user_id=current_user.id).order_by(Share.created_at.desc()).all()
-    enabled = _self.ENABLE_PUBLIC_SHARING
+    enabled = public_sharing_enabled()
     return jsonify([share.to_dict(sharing_enabled=enabled) for share in shares])
 
 
@@ -301,7 +366,8 @@ def get_shares_overview():
     The recordings, users, source tags and source folders of the shares are
     read once per list (D#483), with only the recording columns shown here.
     """
-    from sqlalchemy.orm import joinedload, load_only, selectinload
+    from sqlalchemy import or_
+    from sqlalchemy.orm import joinedload, selectinload
     folders = {}
 
     def _source(share):
@@ -312,8 +378,8 @@ def get_shares_overview():
             return {'type': 'group_folder', 'name': folder.name if folder else None}
         return {'type': 'manual', 'name': None}
 
-    def _internal(*criteria):
-        shares = (InternalShare.query.filter(*criteria)
+    def _internal(query):
+        shares = (query
                   .options(selectinload(InternalShare.recording).load_only(
                                Recording.id, Recording.user_id, Recording.title, Recording.original_filename,
                                Recording.status),
@@ -326,7 +392,7 @@ def get_shares_overview():
             folders.update({f.id: f for f in Folder.query.filter(Folder.id.in_(sorted(wanted)))})
         return shares
 
-    sharing_enabled = _self.ENABLE_PUBLIC_SHARING
+    sharing_enabled = public_sharing_enabled()
     public_links = [s.to_dict(sharing_enabled=sharing_enabled) for s in
                     Share.query.filter_by(user_id=current_user.id)
                     .options(selectinload(Share.recording).load_only(
@@ -334,22 +400,25 @@ def get_shares_overview():
                     .order_by(Share.created_at.desc(), Share.id.desc()).all()]
     shared_by_me, shared_with_me = [], []
     if _self.ENABLE_INTERNAL_SHARING:
-        received = _internal(InternalShare.shared_with_user_id == current_user.id)
+        from src.services import user_lookup
+        show_usernames = _self.SHOW_USERNAMES_IN_UI
+        received = _internal(recording_access.received_shares_query(current_user))
         # What the user may grant on each recording, for changing a share's
         # permissions in place (D#517): everything on their own recordings,
         # their own flags on a recording shared with them.
         # Without re-share permission they can no longer grant anything.
-        held = {s.recording_id: {'can_edit': bool(s.can_edit and s.can_reshare), 'can_reshare': bool(s.can_reshare)}
-                for s in received}
+        held = {s.recording_id: recording_access.grantable_from_share(s) for s in received}
         by_recording = {}
-        for share in _internal(InternalShare.owner_id == current_user.id):
+        # The shares the user made, and every share of the user's own recordings
+        for share in _internal(InternalShare.query.join(InternalShare.recording).filter(
+                or_(InternalShare.owner_id == current_user.id, owned_condition(current_user)))):
             recording = share.recording
             if recording is None:
                 continue
             entry = by_recording.setdefault(recording.id, {
                 'recording_id': recording.id,
                 'recording_title': recording.title or recording.original_filename or f'#{recording.id}',
-                'grantable': ({'can_edit': True, 'can_reshare': True} if recording.user_id == current_user.id
+                'grantable': ({'can_edit': True, 'can_reshare': True} if is_owner(recording, current_user)
                               else held.get(recording.id, {'can_edit': False, 'can_reshare': False})),
                 'recipients': [],
             })
@@ -357,14 +426,16 @@ def get_shares_overview():
             entry['recipients'].append({
                 'share_id': share.id,
                 'user_id': share.shared_with_user_id,
-                'username': share.shared_with.username if share.shared_with else None,
+                # With usernames hidden, the owner of the recording is given
+                # its recipients, and a person who shared it onward is given
+                # the people they added.
+                'username': user_lookup.visible_username(
+                    share.shared_with, show_usernames or _recipient_named(recording, share)),
                 'can_edit': bool(share.can_edit),
                 'can_reshare': bool(share.can_reshare),
                 'source': source,
-                # A group share follows its tag or folder; removing the tag or
-                # folder ends it, so only a manual share is revoked here.
-                'revocable': source['type'] == 'manual',
-                'permissions_editable': _permissions_editable(share),
+                'revocable': can(current_user, recording, LOWER_SHARE, share=share),
+                **_change_options(recording, share),
                 'created_at': share.created_at.isoformat() if share.created_at else None,
             })
         shared_by_me = list(by_recording.values())
@@ -377,7 +448,7 @@ def get_shares_overview():
                 'share_id': share.id,
                 'recording_id': recording.id,
                 'recording_title': recording.title or recording.original_filename or f'#{recording.id}',
-                'owner_username': share.owner.username if _self.SHOW_USERNAMES_IN_UI and share.owner else None,
+                'owner_username': user_lookup.visible_username(share.owner, show_usernames),
                 'can_edit': bool(share.can_edit),
                 'can_reshare': bool(share.can_reshare),
                 'source': _source(share),
@@ -386,7 +457,9 @@ def get_shares_overview():
             })
 
     return jsonify({
-        'public_sharing_enabled': _self.ENABLE_PUBLIC_SHARING,
+        'public_sharing_enabled': sharing_enabled,
+        'can_share_publicly': user_can_share_publicly(current_user, sharing_enabled),
+        'can_share_attachments': user_can_share_publicly(current_user, sharing_enabled) and public_attachments_enabled(),
         'internal_sharing_enabled': _self.ENABLE_INTERNAL_SHARING,
         'public_links': public_links,
         'shared_by_me': shared_by_me,
@@ -394,23 +467,38 @@ def get_shares_overview():
     })
 
 
+def _own_link(share_id):
+    """The public link when the current user made it, else 404."""
+    share = db.session.get(Share, share_id)
+    if share is None or not can(current_user, None, CHANGE_LINK, share=share):
+        abort(404)
+    return share
+
+
 @shares_bp.route('/api/share/<int:share_id>', methods=['PUT'])
 @login_required
 def update_share(share_id):
     """Update a public share's settings."""
-    share = Share.query.filter_by(id=share_id, user_id=current_user.id).first_or_404()
-    data = request.json
+    share = _own_link(share_id)
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
+    flags, flag_error = flag_fields(data, ('share_summary', 'share_notes', 'share_attachments'))
+    if flag_error:
+        return flag_error
 
-    if 'share_summary' in data:
-        share.share_summary = data['share_summary']
-    if 'share_notes' in data:
-        share.share_notes = data['share_notes']
+    if flags.get('share_attachments') and not (user_can_share_publicly(current_user) and public_attachments_enabled()):
+        return jsonify(api_error('public_attachments_disabled')), 403
+    if 'share_attachments' in flags:
+        share.share_attachments = flags['share_attachments']
+    if 'share_summary' in flags:
+        share.share_summary = flags['share_summary']
+    if 'share_notes' in flags:
+        share.share_notes = flags['share_notes']
 
     audit.record_in_tx('share.public.changed', recording_id=share.recording_id,
                        recording_owner_id=share.user_id,
-                       details={'share_id': share.id, 'share_summary': bool(share.share_summary),
-                                'share_notes': bool(share.share_notes),
-                                'expires': share.expires_at is not None})
+                       details={'share_id': share.id, **share.content_flags(), 'expires': share.expires_at is not None})
     db.session.commit()
     return jsonify({'success': True, 'share': share.to_dict()})
 
@@ -419,7 +507,7 @@ def update_share(share_id):
 @login_required
 def delete_share(share_id):
     """Delete a public share."""
-    share = Share.query.filter_by(id=share_id, user_id=current_user.id).first_or_404()
+    share = _own_link(share_id)
     from src.services.public_shares import revoke
     revoke(share)
     return jsonify({'success': True})
@@ -472,20 +560,25 @@ def _valid_identifier(value):
     return isinstance(value, str) and 0 < len(value.strip()) <= MAX_IDENTIFIER_LENGTH
 
 
-def _add_manual_share(recording_id, user_id, can_edit, can_reshare):
-    """Add a manual share and put the recording in the recipient's inbox.
+def _add_manual_share(recording_id, user_id, can_edit, can_reshare, granted_by=None):
+    """Add a manual share and put the recording in the recipient's inbox. A
+    share by the owner ends the limit the owner had set on group shares.
+    granted_by: the id of the user who shares, the current user by default.
 
     The caller has already checked access and the permission ceiling. Does not
     commit.
     """
+    granted_by = current_user.id if granted_by is None else granted_by
     share = InternalShare(
         recording_id=recording_id,
-        owner_id=current_user.id,
+        owner_id=granted_by,
         shared_with_user_id=user_id,
         can_edit=can_edit,
         can_reshare=can_reshare
     )
     db.session.add(share)
+    if is_owner(db.session.get(Recording, recording_id), granted_by):
+        limit_member(recording_id, user_id, None)
 
     state = SharedRecordingState.query.filter_by(
         recording_id=recording_id,
@@ -546,18 +639,16 @@ def _share_with_many(recording_id, data):
             return jsonify(api_error('share_permissions_invalid')), 400
         flags[key] = value
 
-    recording = db.session.get(Recording, recording_id)
-    if not recording or not has_recording_access(recording, current_user):
-        return jsonify(api_error('recording_not_found')), 404
-    if not has_recording_access(recording, current_user, require_reshare=True):
-        return jsonify(api_error('recording_share_denied')), 403
+    recording, error = authorized(recording_id, current_user, SHARE_USER, 'recording_share_denied')
+    if error:
+        return error
 
-    is_valid, error_code = InternalShare.validate_reshare_permissions(recording, current_user, flags)
-    if not is_valid:
+    error_code = recording_access.reshare_refusal(recording, current_user, flags)
+    if error_code:
         return jsonify(api_error(error_code)), 403
 
     from src.services import user_lookup
-    named = {identifier: user_lookup.find_user_exactly(identifier) for identifier in identifiers}
+    named = user_lookup.find_named_users(identifiers, user_ids)
     named_ids = {user.id for user in named.values() if user is not None}
     # One row per person: an identifier of somebody already in user_ids adds none.
     targets = [(user_id, None) for user_id in user_ids]
@@ -583,7 +674,7 @@ def _share_with_many(recording_id, data):
         # about an account the search would not show.
         if user_id is None or user_id not in found:
             status = 'not_found'
-        elif user_id == recording.user_id:
+        elif is_owner(recording, user_id):
             status = 'share_with_owner'
         elif user_id == current_user.id:
             status = 'share_with_self'
@@ -610,7 +701,9 @@ def _share_with_many(recording_id, data):
             db.session.rollback()
             return jsonify(api_error('already_shared')), 409
 
-    shares = {share.shared_with_user_id: share.to_dict() for share in created}
+    shares = {share.shared_with_user_id: share.to_dict(
+                  _self.SHOW_USERNAMES_IN_UI, recipient_named=_recipient_named(recording, share))
+              for share in created}
     for row in results:
         if row.get('user_id') in shares:
             row['share'] = shares[row['user_id']]
@@ -638,7 +731,10 @@ def share_recording_internal(recording_id):
         return jsonify(api_error('internal_sharing_disabled')), 403
 
     try:
-        data = request.json
+        # A value that is not an object keeps its user_id_required answer
+        data, body_error = json_body()
+        if body_error:
+            return body_error
         if isinstance(data, dict) and ('user_ids' in data or 'identifiers' in data):
             return _share_with_many(recording_id, data)
 
@@ -662,18 +758,18 @@ def share_recording_internal(recording_id):
             return jsonify(api_error('user_id_required')), 400
 
         # Check recording exists and user has permission to share it
-        recording = db.session.get(Recording, recording_id)
-        if not recording or not has_recording_access(recording, current_user):
-            return jsonify(api_error('recording_not_found')), 404
-
-        if not has_recording_access(recording, current_user, require_reshare=True):
-            return jsonify(api_error('recording_share_denied')), 403
+        recording, error = authorized(recording_id, current_user, SHARE_USER, 'recording_share_denied')
+        if error:
+            return error
 
         # The target exists and the requester may name it: by the
         # identifier, or by an id the user search would also show. Both
         # failures get the same answer.
         from src.services import user_lookup
-        named = user_lookup.find_user_exactly(identifier) if identifier is not None else None
+        named = None
+        if identifier is not None:
+            ids = () if shared_with_user_id is None else (shared_with_user_id,)
+            named = user_lookup.find_named_users([identifier], ids)[identifier]
         named_ids = {named.id} if named is not None else set()
         if shared_with_user_id is None:
             shared_with_user_id = named.id if named is not None else None
@@ -682,7 +778,7 @@ def share_recording_internal(recording_id):
             return jsonify(api_error('target_user_not_found')), 404
 
         # Prevent sharing back to owner (circular share)
-        if shared_with_user_id == recording.user_id:
+        if is_owner(recording, shared_with_user_id):
             return jsonify(api_error('share_with_owner')), 400
 
         # Prevent sharing with self
@@ -700,11 +796,8 @@ def share_recording_internal(recording_id):
 
         # PERMISSION VALIDATION: Validate that current user can grant the requested permissions
         requested_permissions = {'can_edit': can_edit, 'can_reshare': can_reshare}
-        is_valid, error_code = InternalShare.validate_reshare_permissions(
-            recording, current_user, requested_permissions
-        )
-
-        if not is_valid:
+        error_code = recording_access.reshare_refusal(recording, current_user, requested_permissions)
+        if error_code:
             return jsonify(api_error(error_code)), 403
 
         share = _add_manual_share(recording_id, shared_with_user_id, can_edit, can_reshare)
@@ -714,7 +807,7 @@ def share_recording_internal(recording_id):
 
         return jsonify({
             'success': True,
-            'share': share.to_dict()
+            'share': share.to_dict(_self.SHOW_USERNAMES_IN_UI, recipient_named=_recipient_named(recording, share))
         }), 201
 
     except Exception as e:
@@ -731,31 +824,36 @@ def get_internal_shares(recording_id):
         return jsonify(api_error('internal_sharing_disabled')), 403
 
     # Check recording exists and user has permission to view shares
-    recording = db.session.get(Recording, recording_id)
-    if not recording or not has_recording_access(recording, current_user):
-        return jsonify(api_error('recording_not_found')), 404
+    recording, error = authorized(recording_id, current_user, SEE_SHARES, 'shares_view_denied')
+    if error:
+        return error
 
-    if not has_recording_access(recording, current_user, require_reshare=True):
-        return jsonify(api_error('shares_view_denied')), 403
+    from src.services import user_lookup
 
     # Get all internal shares
+    show_usernames = _self.SHOW_USERNAMES_IN_UI
+    # The owner of the recording always sees who it is shared with. A person
+    # who may share it onward always sees the people they added, and the
+    # other names only while usernames are shown.
+    viewer_owns = is_owner(recording, current_user)
     shares = InternalShare.query.filter_by(recording_id=recording_id).all()
     shares_list = []
     for share in shares:
-        entry = share.to_dict()
-        entry['permissions_editable'] = _permissions_editable(share)
+        entry = share.to_dict(show_usernames, recipient_named=_recipient_named(recording, share))
+        entry.update(_change_options(recording, share))
         shares_list.append(entry)
 
     # Add owner as first entry (owner always has full permissions)
     owner = db.session.get(User, recording.user_id)
     if owner:
+        owner_name = user_lookup.visible_username(owner, show_usernames or viewer_owns)
         owner_entry = {
             'id': None,  # No share ID for owner
             'recording_id': recording_id,
             'owner_id': owner.id,
-            'owner_username': owner.username,
+            'owner_username': owner_name,
             'user_id': owner.id,
-            'username': owner.username,
+            'username': owner_name,
             'can_edit': True,
             'can_reshare': True,
             'is_owner': True,  # Mark as owner
@@ -769,20 +867,35 @@ def get_internal_shares(recording_id):
     return jsonify({'shares': shares_list})
 
 
-def _permissions_editable(share):
-    """Whether the current user may change this share's flags: only the person
-    who granted it, and only a manual share. A group share follows its tag or
-    folder (D#517)."""
-    return share.owner_id == current_user.id and (share.source_type or 'manual') == 'manual'
+def _recipient_named(recording, share):
+    """Whether the current user is given the username of the recipient of a
+    share while usernames are hidden: the owner of the recording, and the
+    person who granted this share. The granter typed the recipient's full
+    username or email address, and is the one who can change the share."""
+    if share.owner_id == current_user.id:
+        return True
+    return recording is not None and is_owner(recording, current_user)
+
+
+def _change_options(recording, share):
+    """What the share windows offer the current user on this share:
+    permissions_editable, and permissions_lower_only when a flag can be turned
+    off but not on (D#517)."""
+    change = can(current_user, recording, CHANGE_SHARE, share=share)
+    lower_only = not change and can(current_user, recording, LOWER_SHARE, share=share)
+    return {'permissions_editable': change or (lower_only and bool(share.can_edit or share.can_reshare)),
+            'permissions_lower_only': lower_only}
 
 
 @shares_bp.route('/api/internal-shares/<int:share_id>', methods=['PATCH'])
 @login_required
 def update_internal_share(share_id):
-    """Change can_edit and can_reshare on a manual share (D#517).
+    """Change can_edit and can_reshare on a share (D#517).
 
-    Only the person who granted the share may change it. A flag can be turned
-    on only within that person's own permissions on the recording. Turning a
+    The person who made the share by hand may turn a flag on within their own
+    permissions on the recording, and off. The recording's owner may turn a
+    flag off on every share of it, also one that someone else, a group tag or
+    a group folder gave (CHANGE_SHARE and LOWER_SHARE). Turning a
     flag off leaves the shares the recipient has granted in place; revoking is
     what removes those. The share id, the recipient's inbox state and notes
     stay as they are.
@@ -793,10 +906,9 @@ def update_internal_share(share_id):
     share = db.session.get(InternalShare, share_id)
     if not share:
         return jsonify(api_error('share_not_found')), 404
-    if share.owner_id != current_user.id:
+    recording = db.session.get(Recording, share.recording_id)
+    if not can(current_user, recording, LOWER_SHARE, share=share):
         return jsonify(api_error('share_update_denied')), 403
-    if (share.source_type or 'manual') != 'manual':
-        return jsonify(api_error('share_source_locked')), 409
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not any(key in data for key in _SHARE_FLAGS):
@@ -810,8 +922,14 @@ def update_internal_share(share_id):
                 return jsonify(api_error('share_permissions_invalid')), 400
             new[key] = data[key]
 
+    from_group = (share.source_type or 'manual') != 'manual'
+    if (not can(current_user, recording, CHANGE_SHARE, share=share)
+            and any(new[key] and (from_group or not old[key]) for key in _SHARE_FLAGS if key in data)):
+        # A group share follows its tag or folder; the owner only lowers it
+        return ((jsonify(api_error('share_source_locked')), 409) if from_group
+                else (jsonify(api_error('share_update_denied')), 403))
+
     if new != old:
-        recording = db.session.get(Recording, share.recording_id)
         if not recording:
             return jsonify(api_error('recording_not_found')), 404
 
@@ -819,26 +937,30 @@ def update_internal_share(share_id):
         # grantor can always narrow a share they made.
         raised = {key: True for key in _SHARE_FLAGS if new[key] and not old[key]}
         if raised:
-            if not has_recording_access(recording, current_user, require_reshare=True):
+            if not can(current_user, recording, SHARE_USER):
                 return jsonify(api_error('recording_share_denied')), 403
-            is_valid, error_code = InternalShare.validate_reshare_permissions(recording, current_user, raised)
-            if not is_valid:
+            error_code = recording_access.reshare_refusal(recording, current_user, raised)
+            if error_code:
                 return jsonify(api_error(error_code)), 403
 
         share.can_edit = new['can_edit']
         share.can_reshare = new['can_reshare']
+        if from_group and not new['can_edit']:
+            limit_member(share.recording_id, share.shared_with_user_id, VIEW_ONLY)
         _audit_internal_share('changed', share, old=old)
         db.session.commit()
 
-    entry = share.to_dict()
-    entry['permissions_editable'] = True
+    entry = share.to_dict(_self.SHOW_USERNAMES_IN_UI,
+                          recipient_named=_recipient_named(recording, share))
+    entry.update(_change_options(recording, share))
     return jsonify({'success': True, 'share': entry})
 
 
 @shares_bp.route('/api/internal-shares/<int:share_id>', methods=['DELETE'])
 @login_required
 def revoke_internal_share(share_id):
-    """Revoke an internal share with cascade revocation."""
+    """Revoke an internal share with cascade revocation. The person who made
+    the share may, and the recording's owner (LOWER_SHARE)."""
     if not _self.ENABLE_INTERNAL_SHARING:
         return jsonify(api_error('internal_sharing_disabled')), 403
 
@@ -846,38 +968,14 @@ def revoke_internal_share(share_id):
     if not share:
         return jsonify(api_error('share_not_found')), 404
 
-    # Only owner can revoke
-    if share.owner_id != current_user.id:
+    recording = db.session.get(Recording, share.recording_id)
+    if not can(current_user, recording, LOWER_SHARE, share=share):
         return jsonify(api_error('share_revoke_denied')), 403
 
-    recording_id = share.recording_id
-    revoked_user_id = share.shared_with_user_id
-    revoked_count = 0
-
     try:
-        # CASCADE REVOCATION: Find downstream shares created by the user losing access
-        downstream_shares = InternalShare.find_downstream_shares(recording_id, revoked_user_id)
-
-        # Recursively revoke downstream shares that don't have alternate paths
-        for downstream in downstream_shares:
-            # Check for alternate access paths (diamond pattern protection)
-            has_alternate = InternalShare.has_alternate_access_path(
-                recording_id,
-                downstream.shared_with_user_id,
-                excluding_grantor_id=revoked_user_id
-            )
-
-            if not has_alternate:
-                # No alternate path - cascade revoke
-                _audit_internal_share('revoked', downstream, cascade=True)
-
-                db.session.delete(downstream)
-                revoked_count += 1
-
-        _audit_internal_share('revoked', share)
-
-        # Delete the primary share
-        db.session.delete(share)
+        if is_owner(recording, current_user):
+            note_revoked(recording, share)
+        revoked_count = revoke_share(share)
         db.session.commit()
 
         return jsonify({
@@ -904,21 +1002,24 @@ def get_shared_with_me():
         # recordings and owners, and the rows' lookups read once (D#483)
         from sqlalchemy.orm import selectinload
         from src.services.recording_list import RecordingListBatch, list_load_options
-        shares = InternalShare.query.filter_by(shared_with_user_id=current_user.id).options(
+        shares = recording_access.received_shares_query(current_user).options(
             selectinload(InternalShare.recording).options(*list_load_options()),
             selectinload(InternalShare.owner),
         ).all()
-        listed = [s for s in shares if s.recording and s.recording.status == 'COMPLETED']
+        listed = [s for s in shares if recording_access.shared_recording_listed(s.recording)]
         batch = RecordingListBatch([s.recording for s in listed], current_user,
                                    {s.recording_id: s for s in listed})
 
+        from src.services import user_lookup
+        show_usernames = _self.SHOW_USERNAMES_IN_UI
         result = []
         for share in listed:
             recording = share.recording
             rec_data = recording.to_list_dict(viewer_user=current_user, batch=batch)
             # Mark as shared recording with owner info
             rec_data['is_shared'] = True
-            rec_data['owner_username'] = share.owner.username if _self.SHOW_USERNAMES_IN_UI else None
+            owner_username = user_lookup.visible_username(share.owner, show_usernames)
+            rec_data['owner_username'] = owner_username
             # Don't show outgoing share counts for recordings you don't own
             rec_data['shared_with_count'] = 0
             rec_data['public_share_count'] = 0
@@ -927,7 +1028,7 @@ def get_shared_with_me():
             rec_data['has_group_tags'] = any(tag.is_group_tag for tag in visible_tags) if visible_tags else False
             rec_data['share_info'] = {
                 'share_id': share.id,
-                'owner_username': share.owner.username if _self.SHOW_USERNAMES_IN_UI else None,
+                'owner_username': owner_username,
                 'can_edit': share.can_edit,
                 'can_reshare': share.can_reshare,
                 'shared_at': share.created_at.isoformat()
@@ -938,23 +1039,25 @@ def get_shared_with_me():
 
     except Exception as e:
         current_app.logger.error(f"Error fetching shared recordings: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 @shares_bp.route('/api/permissions/can-share-publicly', methods=['GET'])
 @login_required
 def can_share_publicly():
     """Check if the current user has permission to create public shares."""
+    allowed = user_can_share_publicly(current_user)
     return jsonify({
-        'can_share_publicly': current_user.can_share_publicly and _self.ENABLE_PUBLIC_SHARING
+        'can_share_publicly': allowed,
+        'can_share_attachments': allowed and public_attachments_enabled(),
     })
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_PUBLIC_SHARING": ('enable_public_sharing', 'ENABLE_PUBLIC_SHARING', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "SHOW_USERNAMES_IN_UI": ('show_usernames_in_ui', 'SHOW_USERNAMES_IN_UI', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_PUBLIC_SHARING',
+    'ENABLE_INTERNAL_SHARING',
+    'SHOW_USERNAMES_IN_UI',
+)

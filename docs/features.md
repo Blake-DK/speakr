@@ -10,11 +10,11 @@ Record your microphone, your system audio, or a mix of both — with platform-aw
 
 ### Multi-Input Recording (Mic + Secondary Device)
 
-A new Input devices picker in the upload modal lets you pick a primary microphone AND an optional secondary device (a Pulse monitor source, BlackHole, VB-Cable, etc.). Speakr captures both streams in parallel and mixes them via Web Audio into a single track — the canonical solution for capturing **both sides of a meeting** on macOS or Linux where the browser can't capture full system audio natively. Virtual / monitor devices are detected and badged in the picker. A separate toggle disables Chrome's echo cancellation / noise suppression / auto-gain — necessary for monitor-source capture because the suppressor otherwise gates sustained speech to silence.
+The **Record** tab of the New recording dialog lets you pick a primary microphone AND an optional secondary device (a Pulse monitor source, BlackHole, VB-Cable, etc.). Speakr captures both streams in parallel and mixes them via Web Audio into a single track — the canonical solution for capturing **both sides of a meeting** on macOS or Linux where the browser can't capture full system audio natively. Virtual / monitor devices are detected and badged in the picker. A separate toggle disables Chrome's echo cancellation / noise suppression / auto-gain — necessary for monitor-source capture because the suppressor otherwise gates sustained speech to silence.
 
 ### Recording Stats
 
-A per-recording Stats tab shows total length, speaker count, conversation turns, and word count as headline metrics, then a per-speaker breakdown table (desktop) or card stack (mobile) showing each speaker's speaking time, percentage of total audio, turn count, words, and WPM. A silence row shows how much of the recording was actually quiet. Stats appear automatically when the transcript has speaker diarisation with per-segment timestamps.
+A Stats fold docked at the bottom or the top of the Summary tab (a sheet on a phone) shows total length, speaker count, conversation turns, and word count as four figures in one row, then a per-speaker table (one block per speaker on a phone) showing each speaker's speaking time, percentage of total audio, turn count, words, and WPM. A silence row shows how much of the recording was actually quiet. Stats appear automatically when the transcript has speaker diarisation with per-segment timestamps.
 
 ### Server-Side Recording Sessions
 
@@ -24,6 +24,10 @@ An opt-in mode (`ENABLE_SERVER_RECORDING_CHUNKS`) streams in-app recording chunk
 
 When a recorder or phone splits a meeting into several files, the upload dialog can join them into one recording: choose **One recording** above the file list, check the order (by modified time and name, adjustable by dragging or with the arrows), and upload. Speakr joins the audio once every file has arrived and transcribes it a single time. See [Joining Several Files into One Recording](user-guide/recording.md#joining-several-files-into-one-recording).
 
+### Meeting Bots
+
+A bot joins a Teams, Zoom, Google Meet or Webex meeting under a name that says it records, records the audio and leaves. While it records, the meeting view shows its state and the recording time and keeps notes that become the notes of the recording. Afterwards the audio is a new recording, transcribed and summarized like an upload. The bots run on a self-hosted meeting-bot service (Vexa or Attendee), and an administrator allows them per user. See [Recording meetings with a bot](user-guide/meeting-bots.md) and the [admin setup](admin-guide/meeting-bots.md).
+
 ### Sliced File Uploads
 
 Uploads of files larger than 16 MB are sent as fixed-size slices through the same session endpoints and reassembled server-side, so a reverse proxy with a request-body limit below the file size (Cloudflare caps bodies at 100 MB on most plans) no longer blocks large uploads. This needs no configuration; see [Recording Sessions](admin-guide/recording-sessions.md#sliced-uploads-of-files-on-disk).
@@ -32,15 +36,17 @@ Uploads of files larger than 16 MB are sent as fixed-size slices through the sam
 
 ### Multi-Engine Support
 
-Speakr supports multiple transcription engines to match your needs and budget. Use [OpenAI's Whisper API](getting-started.md#option-a-openai-whisper-configuration) for quick, cloud-based transcription with excellent accuracy. Deploy the [recommended ASR container](getting-started.md#option-b-custom-asr-endpoint-configuration) for advanced features like speaker diarization and local processing. Use [Mistral Voxtral](getting-started/installation.md#for-mistral-voxtral-cloud-based-diarization) for cloud-based diarization via the Mistral API, or run [VibeVoice ASR](getting-started/installation.md#for-vibevoice-asr-self-hosted-via-vllm) on your own hardware for fully self-hosted transcription with diarization. For long, multi-speaker meetings, [AssemblyAI](getting-started/installation.md#for-assemblyai-cloud-based-diarization) offers cloud diarization and handles multi-hour files in a single job. For Chinese and English meetings, [Tencent Cloud ASR](advanced/tencent-asr.md) provides recording-file recognition with speaker labels and hotwords. See the [installation guide](getting-started/installation.md) for detailed setup instructions. The system automatically handles different audio formats, converting them as needed for optimal transcription quality.
+Speakr supports multiple transcription engines to match your needs and budget. Use [OpenAI's Whisper API](getting-started.md#transcription-service) for quick, cloud-based transcription with excellent accuracy. Deploy the [recommended ASR container](getting-started.md#transcription-service) for advanced features like speaker diarization and local processing. Use [Mistral Voxtral](getting-started/installation.md#for-mistral-voxtral-cloud-based-diarization) for cloud-based diarization via the Mistral API, or run [VibeVoice ASR](getting-started/installation.md#for-vibevoice-asr-self-hosted-via-vllm) on your own hardware for fully self-hosted transcription with diarization. For long, multi-speaker meetings, [AssemblyAI](getting-started/installation.md#for-assemblyai-cloud-based-diarization) offers cloud diarization and handles multi-hour files in a single job. For Chinese and English meetings, [Tencent Cloud ASR](advanced/tencent-asr.md) provides recording-file recognition with speaker labels and hotwords. See the [installation guide](getting-started/installation.md) for detailed setup instructions. The system automatically handles different audio formats, converting them as needed for optimal transcription quality.
 
 ### Speaker Diarization
 
-When using the [ASR endpoint](getting-started.md#option-b-custom-asr-endpoint-configuration), Speakr automatically identifies different speakers in your recordings. If you encounter issues, check the [troubleshooting guide](troubleshooting.md#speaker-identification-not-working). Each speaker gets a unique label that you can later customize with actual names. The system remembers these speaker profiles, building a library that improves identification accuracy over time. Manage your speaker library in [account settings](user-guide/settings.md). This feature transforms multi-person meetings from walls of text into organized conversations.
+When using the [ASR endpoint](getting-started.md#transcription-service), Speakr automatically identifies different speakers in your recordings. If you encounter issues, check the [troubleshooting guide](troubleshooting.md#speaker-identification-not-working). Each speaker gets a unique label that you can later customize with actual names. The system remembers these speaker profiles, building a library that improves identification accuracy over time. Manage your speaker library in [account settings](user-guide/settings.md). This feature transforms multi-person meetings from walls of text into organized conversations.
 
 You can guide diarization with a speaker count. The upload, recording, and reprocess dialogs offer a Range / Exact toggle (remembered per user): Range sends a minimum and maximum, while Exact sends one number, and providers that only accept an exact count (such as OpenASR) show the single field automatically. Tag and folder defaults work with either form.
 
 **Self-Hosted Diarization with OpenASR**: OpenASR runs locally with an OpenAI-compatible API, diarizes with an exact speaker count, and, on servers from openasr#379 onward, returns speaker embeddings when `ASR_RETURN_SPEAKER_EMBEDDINGS=true`, so voice profiles work with it the same way they do with WhisperX.
+
+**Self-Hosted Diarization with audio.cpp**: An audio.cpp server running a model that diarizes, such as VibeVoice ASR or Nemotron 3 Diarization, returns speaker turns that Speakr stores as `SPEAKER_00`, `SPEAKER_01` and so on. Speaker count hints and voice profiles are not available with it, because the server takes no speaker options and returns no embeddings.
 
 **Cloud Diarization with OpenAI**: When using OpenAI's `gpt-4o-transcribe-diarize` model, speaker diarization is also available. The letters returned by the service (A, B, C) are stored as `SPEAKER_00`, `SPEAKER_01`, `SPEAKER_02`. For longer files (over ~23 minutes) that require chunking, the system maintains speaker identity across chunks using audio reference samples. This technique supports **up to 4 speakers** - recordings with more speakers may have inconsistent labels across different sections of the transcript.
 
@@ -67,7 +73,7 @@ Transcribe content in dozens of languages with automatic detection or manual sel
 
 ### Automatic Summarization
 
-Every recording receives an AI-generated summary that captures key points, decisions, and action items. Configure this through [custom prompts](admin-guide/prompts.md). Users can also set [personal prompts](user-guide/settings.md#custom-prompts-tab) for their recordings. Summaries adapt to your content type - technical meetings get detailed technical summaries, while casual conversations receive lighter overviews. Custom prompts let you shape summaries to match your specific needs. For optimal results, Speakr supports [advanced AI models](admin-guide/model-configuration.md) including OpenAI's GPT-5 series with specialized parameters for reasoning depth and output verbosity.
+Every recording receives an AI-generated summary that captures key points, decisions, and action items. Configure this through [custom prompts](admin-guide/prompts.md). Users can also set [personal prompts](user-guide/settings.md#prompt-options-tab) for their recordings. Summaries adapt to your content type - technical meetings get detailed technical summaries, while casual conversations receive lighter overviews. Custom prompts let you shape summaries to match your specific needs. For optimal results, Speakr supports [advanced AI models](admin-guide/model-configuration.md) including OpenAI's GPT-5 series with specialized parameters for reasoning depth and output verbosity.
 
 ### Event Extraction
 
@@ -77,11 +83,11 @@ Speakr can automatically extract calendar-worthy events from your recordings dur
 
 Ambrose, the assistant, answers questions about a recording from its full transcript. Each answer cites passages of the transcript, and a click on a citation plays that moment. You can ask for custom summaries, specific information, or text such as emails or reports, and ask follow-up questions in the same chat. Each recording keeps its own chat until you close the browser tab, and with the agent on, Ambrose can also search your other recordings. See [Ambrose](user-guide/ambrose.md).
 
-### Semantic Search (Inquire Mode)
+### Semantic Search (Ask Ambrose)
 
-Search across all your recordings using natural language questions instead of keywords through [Inquire Mode](user-guide/inquire-mode.md). The [vector store](admin-guide/vector-store.md) must be configured for this feature to work. The semantic search understands meaning and context, finding relevant content even when exact words don't match. Ask questions like "When did we discuss the budget increase?" and get results from any recording that covered that topic, regardless of the specific terminology used.
+Search across all your recordings using natural language questions instead of keywords through [Ask Ambrose](user-guide/inquire-mode.md). The [vector store](admin-guide/vector-store.md) must be configured for this feature to work. The semantic search understands meaning and context, finding relevant content even when exact words don't match. Ask questions like "When did we discuss the budget increase?" and get results from any recording that covered that topic, regardless of the specific terminology used.
 
-An optional [agentic mode](user-guide/inquire-mode.md#agent-mode-beta) (opt-in beta, `ENABLE_INQUIRE_AGENT=true`) replaces the single retrieval pass with an AI agent that searches, lists, and reads your recordings iteratively until it can answer. The interface shows each step live with a stop button, keeps a collapsible activity record on every answer, and cites sources as numbered markers with timestamps; clicking a citation opens the recording and starts playback at the cited moment. Per-user privacy settings control what the agent may read: transcripts are always available, while summaries and private notes are individual opt-ins enforced by removing the corresponding capability from the agent entirely.
+An optional [agentic mode](user-guide/inquire-mode.md#agent-mode-beta) (opt-in beta, `ENABLE_INQUIRE_AGENT=true`) replaces the single retrieval pass with an AI agent that searches, lists, and reads your recordings iteratively until it can answer. The interface shows each step live with a stop button, keeps a collapsible activity record on every answer, and cites sources as numbered markers with timestamps; clicking a citation opens the recording and starts playback at the cited moment. Per-user privacy settings control what the agent may read: transcripts are always available, while summaries are allowed by default and private notes are not, unless the user changes either setting, enforced by removing the corresponding capability from the agent entirely.
 
 ## Organization and Management
 
@@ -95,12 +101,12 @@ Organize recordings into folders for clean, project-based organization. Each rec
 - **Sidebar Selector** - Quick folder dropdown to filter recordings by folder
 - **Folder Pills** - Visual indicators showing which folder a recording belongs to
 - **Group Folders** - Share folders with groups for automatic access when recordings are added
-- **Retention Policies** - Set folder-specific retention periods or protect folder contents from auto-deletion
+- **Deletion Protection** - Protect a folder's recordings from auto-deletion (folder retention periods are stored but not applied yet)
 
 Folders complement tags rather than replacing them. Use folders for primary organization (by project, client, or meeting type) and tags for cross-cutting categorization (status, topics, follow-ups).
 
 !!! note "Enabling Folders"
-    Folders are disabled by default. Administrators must set `enable_folders` to `true` in System Settings or set `ENABLE_FOLDERS=true` in the environment.
+    Folders are disabled by default. Administrators must set `enable_folders` to `true` in System Settings.
 
 See the [Folders Guide](user-guide/folders.md) for detailed usage instructions.
 
@@ -112,10 +118,13 @@ Select multiple recordings in the sidebar to perform batch operations efficientl
 
 - **Delete** - Remove multiple recordings at once with confirmation
 - **Add/Remove Tags** - Apply or remove tags from all selected recordings
-- **Reprocess** - Regenerate transcriptions or summaries for multiple recordings
+- **Move to folder** - Assign the selected recordings to a folder (when folders are enabled)
 - **Toggle Inbox/Star** - Mark recordings as inbox items, or star and unstar them
+- **Toggle Archive** - Archive the selected recordings, or bring archived ones back
+- **Reprocess** - Regenerate transcriptions or summaries for multiple recordings
+- **Merge** - Combine the selected recordings into one (needs at least two)
 
-The floating action bar appears when recordings are selected, showing the count and available operations. Press Escape to exit multi-select mode or click outside the selection area.
+The floating action bar appears when recordings are selected, showing the count and available operations. Press Escape or the bar's Exit button to exit multi-select mode.
 
 ### Tagging System
 
@@ -125,17 +134,19 @@ Every label is also a link. Clicking a tag filters the list to it and puts `/lab
 
 ### Retention Policies and Auto-Deletion
 
-Implement intelligent data lifecycle management with flexible retention policies. Set a global retention period for automatic cleanup of old recordings, with the choice to delete just audio files (preserving valuable transcriptions) or complete recordings. Tags can override global retention with custom retention periods - keep legal records for 7 years, marketing content for 6 months, and general meetings for 90 days, all through tag-level configuration. Protected tags prevent specific recordings from ever being auto-deleted, perfect for compliance requirements and permanent archives. Group tags can enforce group-wide retention policies. The system provides preview functionality to see exactly what will be deleted before any changes occur, and administrators can control whether users can delete their own recordings or if deletion requires admin approval.
+Implement intelligent data lifecycle management with flexible retention policies. Set a global retention period for automatic cleanup of old recordings, with the choice to delete just audio files (preserving valuable transcriptions) or complete recordings. Tags can override global retention with custom retention periods - keep legal records for 7 years, marketing content for 6 months, and general meetings for 90 days, all through tag-level configuration. Protected tags prevent specific recordings from ever being auto-deleted, perfect for compliance requirements and permanent archives. Group tags can enforce group-wide retention policies. The system provides preview functionality to see exactly what will be deleted before any changes occur, and administrators can control whether users can delete their own recordings or only administrators can.
 
-**Integrated Speaker Data Cleanup**: When recordings are deleted through auto-deletion or manual deletion, the system automatically manages associated speaker voice profiles to maintain privacy compliance. Orphaned speaker profiles (those with no remaining recordings) are automatically removed during scheduled cleanup, ensuring biometric voice data is not retained unnecessarily. This automatic cleanup works with both audio-only and full recording deletion modes, providing GDPR-compliant data minimization without requiring manual intervention.
+**Integrated Speaker Data Cleanup**: Speaker profiles and their voice embeddings are preserved by default when recordings are deleted, because the embeddings are aggregated and represent hours of manual identification work. Set `DELETE_ORPHANED_SPEAKERS=true` to enable the cleanup that removes speakers with no remaining recordings; it runs after a recording deletion and during scheduled auto-deletion. This works with both audio-only and full recording deletion modes, so biometric voice data can be discarded without losing the profiles you still use.
 
 ### Speaker Management
 
 Build and maintain a library of speaker profiles that persist across recordings. [Identify speakers](user-guide/transcripts.md#speaker-identification) after each transcription to build your library. Once identified, speakers are remembered and suggested in future recordings. The system tracks usage statistics, showing how often each speaker appears and when they were last identified. Bulk management tools help maintain a clean, organized speaker library.
 
-**Renaming and merging**: Each named speaker in a transcript is linked to the saved speaker. Renaming a speaker in **Account, Speakers Management** shows the new name in every recording that speaker appears in, and merging speakers shows the kept speaker in every recording of the merged ones: transcript, participants and Inquire search. Summaries keep the names they were written with until they are regenerated. Recordings transcribed before v0.10.11-alpha are linked once at upgrade, through voice samples where they exist and otherwise by name.
+**Renaming and merging**: Each named speaker in a transcript is linked to the saved speaker. Renaming a speaker in **Account > Speakers** shows the new name in every recording that speaker appears in, and merging speakers shows the kept speaker in every recording of the merged ones: transcript, participants and Inquire search. Summaries keep the names they were written with until they are regenerated. Recordings transcribed before v0.10.11-alpha are linked once at upgrade, through voice samples where they exist and otherwise by name.
 
-**Voice Profile Recognition**: A person's voice profile is built from samples: each time you name someone in a recording, Speakr keeps that recording's voice embedding for them (up to 20 per person, oldest dropped first). Embeddings of any size work; WhisperX returns 256 dimensions. Samples that closely resemble each other form a voice variant, so the same person on a phone and in a meeting room can have two, and a new recording is compared with every variant, the closest one counting. The variants are always rebuilt from the samples, which makes corrections complete: renaming a speaker moves their sample to the right person, and removing a sample in **Account, Speakers Management, Voice profile** undoes its effect entirely.
+**Voice Profile Recognition**: A person's voice profile is built from samples: each time you name someone in a recording, Speakr keeps that recording's voice embedding for them (up to 20 per person, oldest dropped first). Embeddings of any size work; WhisperX returns 256 dimensions. Samples that closely resemble each other form a voice variant, so the same person on a phone and in a meeting room can have two, and a new recording is compared with every variant, the closest one counting. The variants are always rebuilt from the samples, which makes corrections complete: renaming a speaker moves their sample to the right person, and removing a sample in **Account > Speakers**, in the speaker's voice profile, undoes its effect entirely.
+
+**Local Speaker Embeddings**: For a transcription service that labels speakers and does not return voice embeddings, the embeddings can be computed on the Speakr server with an included speaker model (CAM++, on the CPU). Speakers of a chunked recording are then matched across chunks, and names are suggested from voice profiles. The setting `local_speaker_embeddings` is off by default and applies to all users. Voice profiles of the local model are kept separate from the profiles of a transcription service. See [Optional local speaker embeddings](admin-guide/model-configuration.md#optional-local-speaker-embeddings).
 
 Several safeguards keep profiles clean. A speaker with less than 15 seconds of speech in a recording (`VOICE_PROFILE_MIN_SPEECH_SECONDS`) neither trains a profile nor gets auto-labelled, since such a short stretch gives a noisy embedding. A sample that is unlike everything a well-established profile already holds is kept out and logged as a likely wrong name. Samples from auto-labelling count half as much as names a person confirmed, and confirming the name in the speaker dialog upgrades them. Profiles built before this design are kept and read as one sample, weighted by how many recordings built them.
 
@@ -151,7 +162,7 @@ Speakr detects it by sending a short fixed clip to the backend and comparing the
 
 Set `DISABLE_VOICE_EMBEDDING_CHECK=true` to turn the check off. The clip costs one short transcription each time it runs.
 
-**Auto Speaker Labeling**: Enable automatic speaker identification in your [account settings](user-guide/settings.md#processing-preferences). When enabled, new recordings are automatically analyzed against your speaker profiles, and matching speakers are labeled without manual intervention. Each person is given to at most one speaker in a recording, and a speaker whose two best candidates are nearly tied is left for you. Configure the confidence threshold to balance between more matches (low threshold) and higher accuracy (high threshold). This feature requires WhisperX ASR with speaker embeddings enabled.
+**Auto Speaker Labeling**: Enable automatic speaker identification in your [account settings](user-guide/settings.md#processing-preferences). When enabled, new recordings are automatically analyzed against your speaker profiles, and matching speakers are labeled without manual intervention. Each person is given to at most one speaker in a recording, and a speaker whose two best candidates are nearly tied is left for you. Configure the confidence threshold to balance between more matches (low threshold) and higher accuracy (high threshold). The threshold tunes voice matching, which needs a backend that returns speaker embeddings: WhisperX, or OpenASR from openasr#379 onward with `ASR_RETURN_SPEAKER_EMBEDDINGS=true`. When the backend returns no embeddings, speakers are instead matched from the conversation context, with no threshold.
 
 **Speaker Profile Preservation**: By default, speaker profiles and voice embeddings are preserved even when all associated recordings are deleted. Set `DELETE_ORPHANED_SPEAKERS=true` to automatically clean up speakers with no remaining recordings.
 
@@ -169,7 +180,7 @@ Share recordings directly with other users in your Speakr instance through secur
 
 Recipients with view access can read transcriptions, review summaries and notes, listen to audio, and use the AI chat feature to explore content. Edit permissions add the ability to modify metadata, update notes, and manage tags. Re-share permissions enable recipients to share with additional users and manage those downstream shares.
 
-Each user can maintain completely private personal notes on shared recordings. These notes remain invisible to the recording owner and other recipients, providing a secure space for individual observations and follow-ups. Access revocation is immediate and thorough - when you revoke someone's access, they lose all capabilities and their personal notes are automatically removed.
+Each user can maintain completely private personal notes on shared recordings. These notes remain invisible to the recording owner and other recipients, providing a secure space for individual observations and follow-ups. Access revocation is immediate: they lose all capabilities at once, while their personal notes on the recording are kept for a later share.
 
 The centralized share management interface shows all current shares with each recipient's permission level and share creation date. Modify permissions or revoke access instantly, maintaining complete control over collaborative access throughout the recording's lifecycle. Read more in the [Sharing & Collaboration guide](user-guide/sharing.md).
 
@@ -177,7 +188,7 @@ The centralized share management interface shows all current shares with each re
 
 Organize users into groups for streamlined collaboration on projects, departments, or any grouping that regularly works together. Groups eliminate the tedious process of individually sharing each recording with multiple colleagues by automating access through group tags.
 
-Full instance administrators create groups and can assign group admin roles to group leads or managers. Group admins can manage membership, add or remove users, change roles, and control their group's organizational structure without requiring global administrative access. This distributed administration scales group management while maintaining security boundaries.
+By default only site administrators can create groups: `permission_create_groups` is `admins`. Set it to `selected` to let site admins, users with **Can create groups** and members of groups with **Members can create groups** create them, or to `everyone` to let any signed-in user. A user who is not a site admin becomes the admin of the group they create. Group admins can manage membership, add or remove users, change roles, and control their group's organizational structure without requiring global administrative access. Learn more in [Who Can Create Groups](admin-guide/group-management.md#who-can-create-groups).
 
 Group members see group-specific tags in their interface and automatically receive recordings when any teammate applies group tags. This creates a collaborative space where information flows naturally to everyone who needs it. Groups integrate seamlessly with personal organization - users maintain their private tags alongside group tags, creating systems that serve both individual and group needs. Learn more in the [Group Collaboration guide](user-guide/groups.md).
 
@@ -223,7 +234,7 @@ On the desktop, the recording list, the open recording and the player can be use
 
 Speakr provides [API token authentication](user-guide/api-tokens.md) for programmatic access to your recordings. Create personal access tokens from your Account Settings to authenticate automation tools, scripts, and custom integrations without sharing your password.
 
-Tokens work with multiple authentication methods - the standard Authorization Bearer header, custom X-API-Token or API-Token headers, or query parameters for simple integrations. Each token is tied to your user account and provides the same access as logging in through the web interface.
+Tokens are sent in the standard Authorization Bearer header or in the custom X-API-Token or API-Token headers. Each token is tied to your user account. A token created without scopes provides the same access as logging in through the web interface; a scoped token can call only the operations within its scopes.
 
 ### Integration Support
 
@@ -242,7 +253,7 @@ All tokens are hashed using SHA-256 before storage - the plaintext token is show
 
 Speakr can push outbound, HMAC-signed webhooks to your own endpoints when recordings move through their lifecycle. Subscriptions are managed from the account UI or the `/api/v1/webhooks` API, and delivery is resilient: failed sends are retried with exponential backoff, a subscription is auto-paused after repeated failures, and outbound requests are guarded by SSRF protection.
 
-The events that can be subscribed to are `recording.created`, `recording.transcription.started`, `recording.transcription.completed`, `recording.transcription.failed`, `recording.summary.completed`, `recording.summary.failed`, `recording.events.extracted`, `recording.updated`, and `recording.deleted`. See the [Webhooks admin guide](admin-guide/webhooks.md) for payload formats and setup.
+The events that can be subscribed to are `recording.created`, `recording.transcription.started`, `recording.transcription.completed`, `recording.transcription.failed`, `recording.summary.completed`, `recording.summary.failed`, `recording.events.extracted`, `recording.updated`, `recording.deleted`, `recording.share.created`, `recording.share.revoked`, `meeting_bot.started`, `meeting_bot.recording`, `meeting_bot.ended`, `meeting_bot.failed`, and `webhook.test`. See the [Webhooks admin guide](admin-guide/webhooks.md) for payload formats and setup.
 
 ## Advanced Capabilities
 
@@ -269,7 +280,9 @@ Improve transcription accuracy for domain-specific content with two complementar
 - **Hotwords** - Provide comma-separated terms (brand names, acronyms, technical jargon) that the transcription engine should prioritize. This biases the model toward correctly recognizing words it might otherwise misspell.
 - **Initial Prompt** - Give the transcription engine context about the recording content, helping it make better overall word choices when audio is ambiguous.
 
-Set these at any level - [per-user defaults](user-guide/settings.md#transcription-hints), [per-tag](user-guide/settings.md#transcription-hints-hotwords--initial-prompt), [per-folder](user-guide/folders.md), or per-recording in the Advanced ASR Options of both the upload dialog and the in-app recorder (including a saved-template picker in each). Values cascade with the upload or recording form taking highest priority, then tags, folders, and finally user defaults. See the [FAQ](faq.md#certain-specialized-words-dont-get-transcribed-properly-how-do-i-fix-this) for practical usage tips.
+Set these at any level - [per-user defaults](user-guide/settings.md#transcription-hints), [per-tag](user-guide/settings.md#transcription-hints-hotwords-initial-prompt), [per-folder](user-guide/folders.md), or per-recording in the Advanced ASR Options of both the upload dialog and the in-app recorder (including a saved-template picker in each). Values cascade with the upload or recording form taking highest priority, then tags, folders, and finally user defaults. See the [FAQ](faq.md#certain-specialized-words-dont-get-transcribed-properly-how-do-i-fix-this) for practical usage tips.
+
+**Automatic transcript corrections**: A hotword is a hint to the transcription service and does not guarantee a spelling. A name or term that is transcribed with the same wrong spelling in many recordings can be replaced by a personal rule, for example `Kora Lin` to `Cora Lin`. The rules are applied to each new transcript before the summary is written. See [Automatic transcript corrections](user-guide/settings.md#automatic-transcript-corrections).
 
 ### Custom ASR Configuration
 
@@ -279,7 +292,7 @@ Fine-tune transcription for specific scenarios with custom ASR settings. See [AS
 
 ### Progressive Web App
 
-Install Speakr as a progressive web app for a native-like experience on any device. The application files are kept in the browser for faster loading, and a "You are offline" page is shown when the server cannot be reached; recordings are always loaded from the server. Mobile-optimized interfaces ensure smooth operation on phones and tablets.
+Install Speakr as a progressive web app for a native-like experience on any device. The application files are kept in the browser for faster loading. When the server cannot be reached, a page to record on is shown, and its recordings are uploaded once the server is back; recordings of the library are always loaded from the server. Mobile-optimized interfaces ensure smooth operation on phones and tablets.
 
 ### Dark Mode
 
@@ -310,7 +323,7 @@ Process transcriptions without saving anything to the database. When incognito m
 
 ### Responsive Design
 
-Access Speakr from any device with interfaces that adapt to screen size. Desktop users get a full three-panel layout with simultaneous access to recordings, transcripts, and chat. On a phone, the recording list and a recording are separate screens: one top bar, four tabs, a slim player strip and labeled sheets for actions and details. See [Phone Layout](user-guide/pwa.md#phone-layout).
+Access Speakr from any device with interfaces that adapt to screen size. Desktop users get a multi-panel layout with simultaneous access to the recording list, transcript, summary and notes; chat opens in a floating panel. On a phone, the recording list and a recording are separate screens: one top bar, four tabs, a slim player strip and labeled sheets for actions and details. See [Phone Layout](user-guide/pwa.md#phone-layout).
 
 ## Administrative Control
 
@@ -350,7 +363,7 @@ Monitor and control speech-to-text API consumption separately from LLM tokens. T
 
 ### Flexible Configuration
 
-Configure every aspect of Speakr through [environment variables](getting-started.md#step-3-configure-your-transcription-service) and [admin settings](admin-guide/index.md). Check [system settings](admin-guide/system-settings.md) for global configuration options. Set API endpoints, adjust processing limits, enable or disable features, and customize the user experience. The system adapts to your infrastructure and requirements.
+Configure every aspect of Speakr through [environment variables](getting-started.md#step-3-configure-your-api-keys) and [admin settings](admin-guide/index.md). Check [system settings](admin-guide/system-settings.md) for global configuration options. Set API endpoints, adjust processing limits, enable or disable features, and customize the user experience. The system adapts to your infrastructure and requirements.
 
 ---
 

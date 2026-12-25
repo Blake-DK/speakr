@@ -15,13 +15,9 @@ the name match links every named speaker.
 """
 
 import json
-import re
 
 from src.database import db
 from src.utils.speaker_labels import is_generic_speaker_label
-
-# Kept for importers; the rule itself is src/utils/speaker_labels.py.
-LABEL = re.compile(r'^SPEAKER_\d+$', re.IGNORECASE)
 
 
 def owner_speakers(user_id):
@@ -112,14 +108,7 @@ def link_segments(recording, speakers=None):
         return None
     if not isinstance(segments, list):
         return None
-    return json.dumps(segments) if link_list(segments, recording, speakers) else None
-
-
-def link_recording(recording):
-    """link_segments and assign the result (an ORM change; no commit)."""
-    text = link_segments(recording)
-    if text is not None:
-        recording.transcription = text
+    return json.dumps(segments, ensure_ascii=False) if link_list(segments, recording, speakers) else None
 
 
 def backfill_all(engine, logger=None, batch=200):

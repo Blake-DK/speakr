@@ -46,12 +46,12 @@ import os
 import shutil
 import subprocess
 from datetime import datetime
-from pathlib import Path
 from typing import Tuple
 
 from src.database import db
 from src.models import RecordingSession, Recording
 from src.utils.ffmpeg_utils import decode_ffmpeg_output
+from src.utils.media_input import CONCAT_LIST_INPUT, MEDIA_INPUT
 
 
 logger = logging.getLogger(__name__)
@@ -77,6 +77,28 @@ def session_chunk_paths(session_dir: str) -> list:
         if e.startswith('chunk-') and e.endswith('.bin')
     )
     return [os.path.join(session_dir, e) for e in entries]
+
+
+def session_media_name(session, *, recovered=False) -> str:
+    """The file name a session's recording shows, chosen at finalize.
+
+    "Recording 2026-12-03 14-05.webm": the start of the session in the
+    owner's time zone (src/utils/timezones.py: the user's zone, else the
+    deployment default). A session finished by the cleanup after the browser
+    went away is a "Recovered recording". The title rule turns the name into
+    the placeholder title (src/utils/titles.py). The name is not unique: the
+    file on disk has the name of _stored_media_name.
+    """
+    from src.utils.timezones import to_user_local
+    start = to_user_local(session.created_at or datetime.utcnow(), session.user)
+    label = 'Recovered recording' if recovered else 'Recording'
+    return f"{label} {start.strftime('%Y-%m-%d %H-%M')}.{_mime_to_extension(session.mime_type)}"
+
+
+def _stored_media_name(session) -> str:
+    """The name of the stitched file on disk, unique to the session."""
+    timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+    return f'{timestamp}_recording-{session.id}.{_mime_to_extension(session.mime_type)}'
 
 
 def _mime_to_extension(mime_type: str) -> str:
@@ -145,7 +167,7 @@ def _remux_copy(src_path: str, output_path: str) -> None:
     losing the recording — logged loudly so it can be investigated."""
     cmd = [
         'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
-        '-i', src_path, '-c', 'copy',
+        *MEDIA_INPUT, '-i', src_path, '-c', 'copy',
         # MP4 outputs (Safari MediaRecorder emits audio/mp4) must be
         # pipe-streamable for the ASR webservice: moov first (#372).
         *(['-movflags', '+faststart'] if output_path.lower().endswith(('.m4a', '.mp4', '.mov')) else []),
@@ -179,7 +201,7 @@ def _concat_demux(segment_files: list, output_path: str, work_dir: str) -> None:
             f.write(f"file '{safe}'\n")
     cmd = [
         'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
-        '-f', 'concat', '-safe', '0', '-i', manifest_path,
+        *CONCAT_LIST_INPUT, '-f', 'concat', '-safe', '0', '-i', manifest_path,
         '-c', 'copy',
         *(['-movflags', '+faststart'] if output_path.lower().endswith(('.m4a', '.mp4', '.mov')) else []),
         output_path,
@@ -241,46 +263,41 @@ def _apply_finalize_metadata(recording, metadata):
     chain as a drag-drop upload. Mutates and returns ``metadata`` so the
     transcribe kickoff sees the resolved options.
     """
-    from src.models import Tag, RecordingTag
-    from src.models.organization import Folder, GroupMembership
+    from src.models import Tag
+    from src.services.tag_apply import attach_tags, tag_use_error
+    from src.utils.request_body import DB_INT_MAX, DB_INT_MIN
 
     raw_tags = metadata.get('tags') or []
     tag_ids = []
     for entry in raw_tags:
         tid = entry.get('id') if isinstance(entry, dict) else entry
         try:
-            tag_ids.append(int(tid))
-        except (TypeError, ValueError):
+            tid = int(tid)
+        except (TypeError, ValueError, OverflowError):
             continue
+        # An id past the column range names no tag (#664)
+        if DB_INT_MIN <= tid <= DB_INT_MAX:
+            tag_ids.append(tid)
 
     selected_tags = []
-    for order, tid in enumerate(tag_ids, 1):
+    for tid in tag_ids:
         tag = db.session.get(Tag, tid)
         if not tag:
             continue
-        allowed = tag.user_id == recording.user_id or (
-            tag.group_id
-            and GroupMembership.query.filter_by(
-                group_id=tag.group_id, user_id=recording.user_id).first()
-        )
-        if not allowed:
+        if tag_use_error(recording.user_id, tag):
             logger.warning(
                 f"Skipping tag {tid} on recording {recording.id}: "
                 f"user {recording.user_id} has no access")
             continue
-        if RecordingTag.query.filter_by(recording_id=recording.id, tag_id=tag.id).first():
-            selected_tags.append(tag)
-            continue
-        db.session.add(RecordingTag(
-            recording_id=recording.id,
-            tag_id=tag.id,
-            order=order,
-            added_at=datetime.utcnow(),
-        ))
         selected_tags.append(tag)
+    # In order after any tag already there; shares come when processing
+    # completes (src/services/tag_apply.py)
+    attach_tags(recording, selected_tags, by_owner=True)
 
     first_tag = selected_tags[0] if selected_tags else None
-    folder = db.session.get(Folder, recording.folder_id) if recording.folder_id else None
+    # The folder's defaults apply while folders are on
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
 
     def fill(key, attr):
         if metadata.get(key):
@@ -330,12 +347,23 @@ def stitch_recording_session(session_id: str) -> Tuple[int, str, dict]:
     if not chunk_paths:
         raise StitchError(f'session {session_id} has no chunks on disk')
 
-    extension = _mime_to_extension(session.mime_type)
-    timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
-    final_filename = f'{timestamp}_recording-{session_id[:8]}.{extension}'
-    final_path = os.path.join(upload_folder, final_filename)
+    # The file on disk has a name unique to the session; the name the
+    # recording shows was chosen at finalize (session_media_name).
+    named_at_finalize = bool(recording.original_filename)
+    final_path = os.path.join(upload_folder, _stored_media_name(session))
 
-    _assemble_session_audio(chunk_paths, final_path, session.mime_type)
+    try:
+        _assemble_session_audio(chunk_paths, final_path, session.mime_type)
+    except StitchError:
+        # ffmpeg may have written part of the output before it failed or
+        # timed out. The recording row does not point at this file yet, so
+        # without this nothing would ever remove it.
+        try:
+            if os.path.exists(final_path):
+                os.remove(final_path)
+        except OSError:
+            pass
+        raise
 
     file_size = os.path.getsize(final_path)
 
@@ -373,17 +401,19 @@ def stitch_recording_session(session_id: str) -> Tuple[int, str, dict]:
         except json.JSONDecodeError:
             metadata = {}
 
-    # Update the recording row in place. Resolve the title through the SAME
-    # shared helper as drag-drop upload and the PWA share target
-    # (src/utils/titles.py): a real user-supplied title is kept, otherwise we
-    # set a recognised placeholder so generate_title_task gives it an AI
-    # title — instead of a fabricated default being mistaken for a user
-    # choice and AI titling getting skipped (the same class of bug fixed for
-    # the share target in 482614c).
-    from src.utils.titles import resolve_upload_title, upload_title_source
-    user_title = (metadata.get('title') or '').strip()
-    recording.title = resolve_upload_title(user_title, final_filename)
-    recording.title_source = upload_title_source(user_title)
+    # Update the recording row in place. The name and the title were set at
+    # finalize by the upload title rule (src/services/recording_create.py),
+    # so a rename while the session stitches is kept. A recording finalized
+    # before the name was chosen there gets the name and the title of that
+    # rule now: a real user-supplied title is kept, otherwise a recognised
+    # placeholder so generate_title_task gives it an AI title.
+    final_filename = recording.original_filename or session_media_name(
+        session, recovered=bool(metadata.get('recovered')))
+    if not named_at_finalize:
+        from src.utils.titles import resolve_upload_title, upload_title_source
+        user_title = (metadata.get('title') or '').strip()
+        recording.title = resolve_upload_title(user_title, final_filename)
+        recording.title_source = upload_title_source(user_title)
     recording.audio_path = final_path
     recording.original_filename = final_filename
     recording.file_size = file_size
@@ -485,16 +515,17 @@ def _try_kickoff_merge(recording, user_id, metadata) -> bool:
         else:
             notes_source_id = _UNSET
 
-        # Trusted path: the clip's audio was just produced by the stitch, so it
-        # is final even though the recording is not COMPLETED (require_settled
-        # off). Ownership + audio-existence are still enforced.
+        # Trusted path: only the clip's audio was just produced by the stitch,
+        # so only it is exempt from the settled-status check. Pre-existing
+        # sources must be settled (their audio_path can still change while
+        # processing). Ownership + audio-existence are enforced for all.
         create_merge_recording(
             user,
             source_ids,
             title=(intent.get('title') or None),
             delete_originals=bool(intent.get('delete_originals', False)),
             remove_original_audio=bool(intent.get('remove_original_audio', False)),
-            require_settled=False,
+            settled_exempt_ids={recording.id},
             notes_source_id=notes_source_id,
         )
         return True

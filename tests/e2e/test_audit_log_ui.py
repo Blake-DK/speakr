@@ -2,9 +2,10 @@
 
 The server tests (tests/test_audit_log_routes.py) cover the routes; this test
 covers the page: the tab and its table, the row that opens to its details,
-the filters (applied on the server), paging by "Older" and "Newer", the two
-export links, "View activity" on a user row, the notice that is shown until
-it is dismissed, and the tab in each of the six UI themes, light and dark.
+the filters (applied on the server), paging by "Older" and "Newer", the
+"Refresh" button, the two export links, "View activity" on a user row, the notice that is shown until
+it is dismissed, and the tab in each of the six UI themes, light and dark,
+at the width of a desktop and of a phone.
 
 The events it reads are made by the test itself through the app: the admin's
 own sign-in, one refused sign-in, and a series of setting changes. The steps
@@ -23,6 +24,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import pytest
 
@@ -35,17 +37,21 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
 from browser_checks import PageProblems, check_common, en, login, open_page  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 THEMES = ("default", "cards", "classic", "desk", "focus", "workspace")
 TAB = "[data-audit-log]"
 ROWS = f"{TAB} [data-audit-row]"
+REFRESH = f"{TAB} [data-audit-refresh]"
+PAGE_REQUEST = re.compile(r"/admin/audit-log\?")
+PHONE = {"width": 390, "height": 844}
+DESKTOP = {"width": 1400, "height": 900}
 NOTICE_SETTING = "audit_log_notice_dismissed"
 # Enough setting changes for a second page (the page holds 50 rows).
 CHANGES = 55
@@ -55,7 +61,7 @@ class Admin:
     """The seeded admin in one browser context."""
 
     def __init__(self, browser):
-        self.context = browser.new_context(viewport={"width": 1400, "height": 900}, locale="en-US",
+        self.context = browser.new_context(viewport=DESKTOP, locale="en-US",
                                            service_workers="block")
         self.page = self.context.new_page()
         self.problems = PageProblems(self.page, BASE)
@@ -79,16 +85,33 @@ class Admin:
 
     def open_tab(self):
         page = self.page
-        page.locator("[data-audit-tab]").click()
+        with page.expect_response(lambda r: PAGE_REQUEST.search(r.url)) as answered:
+            page.locator("[data-audit-tab]").click()
+        response = answered.value
+        assert response.ok, f"HTTP {response.status} for {response.url}"
         page.locator(f"{TAB} [data-audit-table]").wait_for(state="visible", timeout=10000)
-        self.loaded()
+        self.loaded(response.json())
 
-    def loaded(self):
-        """The request of the last filter change or page turn was answered."""
-        page = self.page
-        page.wait_for_timeout(450)  # the filters wait 300 ms after the last change
-        page.wait_for_function(
-            "() => !document.querySelector('[data-audit-log] .fa-spinner')", timeout=10000)
+    def loaded(self, data):
+        """The rows on the page are the events of the answer just awaited."""
+        self.page.wait_for_function(
+            """({rows, events, emptyText}) => {
+                if (document.querySelector('[data-audit-log] .fa-spin')) return false;
+                const rendered = [...document.querySelectorAll(rows)];
+                if (rendered.length !== events.length) return false;
+                if (!events.length) {
+                    const empty = document.querySelector('[data-audit-log] [data-audit-empty]');
+                    return !!empty && !empty.querySelector('.fa-spinner')
+                        && empty.innerText.trim() === emptyText;
+                }
+                return rendered.every((tr, i) => {
+                    const code = tr.querySelectorAll('td')[2]?.querySelector('code');
+                    return !!code && code.textContent.trim() === events[i];
+                });
+            }""",
+            arg={"rows": ROWS, "events": [row["event"] for row in data["events"]],
+                 "emptyText": en("auditLog.empty")},
+            timeout=10000)
 
     def rows(self):
         """The rows on the page as (user, event, result)."""
@@ -100,12 +123,21 @@ class Admin:
             })""", ROWS)
 
     def filter(self, name, value):
+        """Set a filter and wait for the answer of the server.
+
+        The page reads the filters 300 ms after the last change, so the
+        spinner is not on the page yet when the control changes: waiting for
+        the response is what tells the answer apart from the rows before it.
+        """
         control = self.page.locator(f'{TAB} [data-audit-filter="{name}"]')
-        if control.evaluate("el => el.tagName") == "SELECT":
-            control.select_option(value)
-        else:
-            control.fill(value)
-        self.loaded()
+        with self.page.expect_response(lambda r: PAGE_REQUEST.search(r.url)) as answered:
+            if control.evaluate("el => el.tagName") == "SELECT":
+                control.select_option(value)
+            else:
+                control.fill(value)
+        response = answered.value
+        assert response.ok, f"HTTP {response.status} for {response.url}"
+        self.loaded(response.json())
 
     def check(self, step, utilities=True):
         """No failed request, script error or template text. The probe of the
@@ -120,6 +152,17 @@ class Admin:
         assert not leftovers, f"{path}: template text left in the page: {leftovers}"
         assert not self.problems.failed, f"{path}: failed requests: {self.problems.failed}"
         assert not self.problems.errors, f"{path}: JavaScript errors: {self.problems.errors}"
+
+    def turn(self, control):
+        """Click a control that reads a page; the ids of the rows of the answer."""
+        with self.page.expect_response(lambda r: PAGE_REQUEST.search(r.url)) as answered:
+            control.click()
+        response = answered.value
+        assert response.ok, f"HTTP {response.status} for {response.url}"
+        data = response.json()
+        ids = [row["id"] for row in data["events"]]
+        self.loaded(data)
+        return response.url, ids
 
     def no_sideways_scroll(self, step):
         wide = self.page.evaluate(
@@ -145,6 +188,10 @@ def browser():
 def admin(browser):
     session = Admin(browser)
     session.open_admin()
+    # The account's theme and mode as this file found them (a page loaded
+    # fresh shows the account's own), put back when it ends
+    session.saved_look = session.page.evaluate(
+        "() => [document.documentElement.dataset.uiTheme || 'default', document.documentElement.classList.contains('dark')]")
     session.setting(NOTICE_SETTING, "false", "boolean")
     # A refused sign-in from another browser, for the Result filter.
     other = browser.new_context(locale="en-US", service_workers="block")
@@ -160,11 +207,23 @@ def admin(browser):
     # Setting changes, one audit row each: the label is cleared every time.
     for _ in range(CHANGES):
         session.setting("help_center_label", "")
-    # Rows of the queue are written within a second.
-    session.page.wait_for_timeout(2500)
+    # Each read writes the queued events first, for up to 0.25 s. Ask until
+    # the log holds the changes of the fixture: the notice setting and the
+    # label changes, CHANGES + 1 rows. No other admin.setting.changed event
+    # exists on a fresh instance.
+    deadline = time.monotonic() + 10
+    while True:
+        response = session.api("GET", "/admin/audit-log?event=admin.setting.changed&limit=500")
+        assert response.ok, f"could not read the audit log: HTTP {response.status}"
+        events = response.json()["events"]
+        if len(events) >= CHANGES + 1:
+            break
+        assert time.monotonic() < deadline, f"the audit log holds {len(events)} of {CHANGES + 1} setting changes"
+        session.page.wait_for_timeout(100)
     session.open_admin()
     yield session
     session.setting(NOTICE_SETTING, "false", "boolean")
+    session.api("POST", "/api/user/preferences", {"ui_theme": session.saved_look[0], "dark_mode": session.saved_look[1]})
     session.context.close()
 
 
@@ -177,9 +236,9 @@ def test_the_tab_lists_events_newest_first(admin):
     assert heads == [en(f"auditLog.{key}").lower() for key in ("time", "user", "event", "recording", "address", "result")]
     rows = admin.rows()
     assert len(rows) == 50, f"{len(rows)} rows on the first page"
-    # The setting changes of the fixture fill most of the page. A sign-in or
-    # a read of the log can lie between them: such an event is written by
-    # the background writer up to a second after it happened.
+    # The setting changes of the fixture fill most of the page; the fixture
+    # waits until they are written. A read of the log is itself an event and
+    # can be the newest row.
     changes = [row for row in rows if row["event"] == "admin.setting.changed"]
     assert len(changes) >= 40, [row["event"] for row in rows]
     assert all(row["result"] == en("auditLog.outcomes.success") for row in changes)
@@ -205,8 +264,8 @@ def test_the_notice_names_what_is_recorded(admin):
 
 def test_a_row_opens_to_its_details(admin):
     page = admin.page
-    # A setting change of the fixture; a sign-in written a moment later by
-    # the background writer can be the newest row.
+    # A setting change of the fixture; the audit.viewed row of an earlier
+    # read of the log can be the newest row.
     first = page.locator(ROWS, has_text="admin.setting.changed").first
     assert first.get_attribute("aria-expanded") == "false"
     first.click()
@@ -243,8 +302,7 @@ def test_filters_are_applied_on_the_server(admin):
 
     clear = page.locator(f"{TAB} [data-audit-clear]")
     assert clear.is_visible()
-    clear.click()
-    admin.loaded()
+    admin.turn(clear)
     assert len(admin.rows()) == 50 and clear.count() == 0
     # A day in the future has no events; today has.
     admin.filter("from", "2099-01-01")
@@ -253,8 +311,7 @@ def test_filters_are_applied_on_the_server(admin):
     admin.filter("actor_kind", "anonymous")
     rows = admin.rows()
     assert rows and all(row["user"] == en("auditLog.actors.anonymous") for row in rows)
-    page.locator(f"{TAB} [data-audit-clear]").click()
-    admin.loaded()
+    admin.turn(page.locator(f"{TAB} [data-audit-clear]"))
     admin.check("filters")
 
 
@@ -266,17 +323,67 @@ def test_older_and_newer_page_through_the_log(admin):
     older = page.locator(f"{TAB} [data-audit-older]")
     newer = page.locator(f"{TAB} [data-audit-newer]")
     assert older.is_enabled() and newer.is_disabled()
-    older.click()
-    admin.loaded()
+    admin.turn(older)
     second = admin.rows()
     assert 1 <= len(second) <= 50 and newer.is_enabled()
     assert len(first) + len(second) >= CHANGES
-    newer.click()
-    admin.loaded()
+    admin.turn(newer)
     assert admin.rows() == first and newer.is_disabled()
-    page.locator(f"{TAB} [data-audit-clear]").click()
-    admin.loaded()
+    admin.turn(page.locator(f"{TAB} [data-audit-clear]"))
     admin.check("paging")
+
+
+def test_refresh_reads_the_page_on_screen_again(admin):
+    page = admin.page
+    refresh = page.locator(REFRESH)
+    older = page.locator(f"{TAB} [data-audit-older]")
+    newer = page.locator(f"{TAB} [data-audit-newer]")
+    assert refresh.inner_text().strip() == en("buttons.refresh")
+    assert refresh.locator("i.fa-sync-alt").count() == 1
+    admin.filter("group", "admin")
+
+    # The newest page: an event written since the last read is listed first.
+    url, first = admin.turn(refresh)
+    assert "group=admin" in url and "before_id" not in url and "after_id" not in url
+    admin.setting("help_center_label", "")
+    url, again = admin.turn(refresh)
+    assert len(again) == 50 and again[0] > first[0] and again[1:] == first[:-1]
+    assert newer.is_disabled()
+
+    # An older page stays the same page, whatever was written since.
+    _, second = admin.turn(older)
+    admin.setting("help_center_label", "")
+    url, same = admin.turn(refresh)
+    assert same == second and "group=admin" in url and f"before_id={second[0] + 1}" in url
+    assert newer.is_enabled() and len(admin.rows()) == len(second)
+
+    # While the answer is awaited the button is disabled, keeps its size,
+    # and the rows stay in the table.
+    table = page.locator(f"{TAB} [data-audit-table]")
+
+    def state():
+        return {"disabled": refresh.is_disabled(), "spins": refresh.locator("i.fa-spin").count(),
+                "button": refresh.bounding_box(), "table": table.bounding_box(), "rows": len(admin.rows())}
+
+    before, waiting = state(), []
+
+    def measure(route):
+        # The request is held here, so the page is in its loading state.
+        waiting.append(state())
+        route.continue_()
+
+    page.route(PAGE_REQUEST, measure)
+    try:
+        admin.turn(refresh)
+    finally:
+        page.unroute(PAGE_REQUEST)
+    assert before["disabled"] is False and before["spins"] == 0 and before["rows"] == len(second)
+    assert waiting == [dict(before, disabled=True, spins=1)]
+    assert state() == before
+
+    admin.turn(newer)
+    admin.turn(page.locator(f"{TAB} [data-audit-clear]"))
+    admin.check("refresh")
 
 
 def test_export_links_carry_the_filters(admin):
@@ -302,8 +409,7 @@ def test_export_links_carry_the_filters(admin):
             rows = [json.loads(line) for line in lines]
             assert len(rows) >= CHANGES and all(row["event_group"] == "admin" for row in rows)
             assert all(row["outcome"] == "success" for row in rows)
-    page.locator(f"{TAB} [data-audit-clear]").click()
-    admin.loaded()
+    admin.turn(page.locator(f"{TAB} [data-audit-clear]"))
     admin.check("export")
 
 
@@ -316,9 +422,12 @@ def test_view_activity_opens_the_tab_for_one_user(admin):
     username = row.locator("td").nth(1).inner_text().strip()
     action = row.locator("[data-audit-view-activity]")
     assert action.get_attribute("title") == en("auditLog.viewActivity")
-    action.click()
+    with page.expect_response(lambda r: PAGE_REQUEST.search(r.url)) as answered:
+        action.click()
+    response = answered.value
+    assert response.ok, f"HTTP {response.status} for {response.url}"
     page.locator(f"{TAB} [data-audit-table]").wait_for(state="visible", timeout=10000)
-    admin.loaded()
+    admin.loaded(response.json())
     assert page.locator(f'{TAB} [data-audit-filter="user"]').input_value() == user_id
     rows = admin.rows()
     # The account as actor, or as the target of an event without an account
@@ -328,15 +437,16 @@ def test_view_activity_opens_the_tab_for_one_user(admin):
     admin.filter("outcome", "failed")
     assert {row["event"] for row in admin.rows()} == {"auth.login.failed"}
     admin.shot("audit-log-04-user-activity")
-    page.locator(f"{TAB} [data-audit-clear]").click()
-    admin.loaded()
+    admin.turn(page.locator(f"{TAB} [data-audit-clear]"))
     admin.check("view activity")
 
 
 @pytest.mark.parametrize("theme", THEMES)
 def test_the_tab_in_every_theme_light_and_dark(admin, theme):
     page = admin.page
-    saved = page.locator("html").get_attribute("data-ui-theme") or "default"
+    # The look of the account before this file, not the theme the page still
+    # shows: that is the previous test's, until the page is loaded again
+    saved_theme, saved_dark = admin.saved_look
     response = admin.api("POST", "/api/user/preferences", {"ui_theme": theme})
     assert response.ok, f"could not save the theme {theme}: HTTP {response.status}"
     try:
@@ -384,8 +494,25 @@ def test_the_tab_in_every_theme_light_and_dark(admin, theme):
             admin.check(f"{theme} {mode}", utilities=False)
             admin.no_sideways_scroll(f"{theme} {mode}")
             admin.shot(f"audit-log-theme-{theme}-{mode}")
+            # At the width of a phone the buttons of the tab stay inside the page.
+            page.set_viewport_size(PHONE)
+            try:
+                admin.open_admin()
+                admin.open_tab()
+                edges = page.evaluate(
+                    """(selector) => [...document.querySelectorAll(selector)].map(el => {
+                        const box = el.getBoundingClientRect();
+                        return [Math.floor(box.left), Math.ceil(box.right)];
+                    })""", f"{REFRESH}, {TAB} [data-audit-export]")
+                assert len(edges) == 3, f"{theme} {mode}: {edges}"
+                assert all(left >= 0 and right <= PHONE["width"] for left, right in edges), f"{theme} {mode}: {edges}"
+                admin.no_sideways_scroll(f"{theme} {mode} phone")
+                admin.check(f"{theme} {mode} phone", utilities=False)
+                admin.shot(f"audit-log-theme-{theme}-{mode}-phone")
+            finally:
+                page.set_viewport_size(DESKTOP)
     finally:
-        admin.api("POST", "/api/user/preferences", {"ui_theme": saved})
+        admin.api("POST", "/api/user/preferences", {"ui_theme": saved_theme, "dark_mode": saved_dark})
         page.evaluate("() => localStorage.removeItem('darkMode')")
 
 

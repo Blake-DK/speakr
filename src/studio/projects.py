@@ -225,7 +225,7 @@ def detail(project, role, user):
 
 def split_recordings(project, user):
     """(the recordings in the project's folder that Speakr lets the user open, the others), newest first."""
-    from src.app import has_recording_access
+    from src.services import recording_access
     from src.models import Recording
     folder = access.project_folder(project)
     if folder is None:
@@ -234,7 +234,7 @@ def split_recordings(project, user):
         Recording.created_at.desc(), Recording.id.desc()).all()
     visible, hidden = [], []
     for row in rows:
-        (visible if has_recording_access(row, user) else hidden).append(row)
+        (visible if recording_access.can(user, row, recording_access.VIEW) else hidden).append(row)
     return visible, hidden
 
 
@@ -252,7 +252,7 @@ def hidden_summary(hidden):
 
 
 def recording_list(project, user, rows=None):
-    from src.app import has_recording_access
+    from src.services import recording_access
     from src.models import User
     rows = visible_recordings(project, user) if rows is None else rows
     owners = {u.id: u.username for u in User.query.filter(User.id.in_({r.user_id for r in rows if r.user_id})).all()}
@@ -264,9 +264,9 @@ def recording_list(project, user, rows=None):
         'meeting_date': r.meeting_date.isoformat() if r.meeting_date else None,
         'duration_seconds': r.audio_duration_seconds,
         'owner_name': owners.get(r.user_id),
-        'is_mine': r.user_id == user.id,
+        'is_mine': recording_access.is_owner(r, user),
         'is_archived': bool(r.is_archived),
-        'can_edit': has_recording_access(r, user, require_edit=True),  # may replace the transcript (a Teams import)
+        'can_edit': recording_access.can(user, r, recording_access.EDIT),  # may replace the transcript (a Teams import)
         'url': f'/recordings/{r.id}',
     } for r in rows]
 
@@ -283,10 +283,10 @@ def recording_for_voice(project, user, recording_id):
 
 def recording_titles(ids, user):
     """{id: title} of the recordings among ids that the user may open."""
-    from src.app import has_recording_access
+    from src.services import recording_access
     from src.models import Recording
     ids = [i for i in ids if i]
     if not ids:
         return {}
     return {r.id: (r.title or r.original_filename or '') for r in Recording.query.filter(Recording.id.in_(ids)).all()
-            if has_recording_access(r, user)}
+            if recording_access.can(user, r, recording_access.VIEW)}

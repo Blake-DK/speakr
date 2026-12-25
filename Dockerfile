@@ -3,7 +3,7 @@
 ###############################################################################
 # The base image is pinned by digest, so a changed image under the same tag is
 # never used unnoticed; Dependabot proposes the update when the tag moves.
-FROM python:3.11-slim@sha256:e88e9763f943ec1834f992a4b51e0f24500486803e8bc534e5767af9ea65f6ce AS builder
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS builder
 
 ARG PRODUCTION=0
 ARG LIGHTWEIGHT=0
@@ -20,7 +20,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc \
 # unnoticed. Regenerate them with scripts/lock-requirements.sh.
 COPY requirements.lock requirements-embeddings.lock ./
 RUN if [ "$LIGHTWEIGHT" = "0" ]; then LOCK=requirements-embeddings.lock; else LOCK=requirements.lock; fi && \
-    pip install --no-cache-dir --prefix=/install --require-hashes --no-deps -r "$LOCK"
+    pip install --no-cache-dir --no-compile --prefix=/install --require-hashes --no-deps -r "$LOCK"
+
+# The speaker model package (sherpa-onnx, CPU only) for the local speaker
+# embeddings, in both image variants. The feature is off until an
+# administrator turns on local_speaker_embeddings in System settings.
+COPY requirements-voice.lock ./
+RUN pip install --no-cache-dir --no-compile --prefix=/install --require-hashes --no-deps -r requirements-voice.lock
 
 # Download vendor assets (JS/CSS/fonts)
 RUN mkdir -p /app/static/vendor
@@ -28,6 +34,9 @@ COPY scripts/download_offline_deps.py scripts/
 RUN PRODUCTION=${PRODUCTION} python scripts/download_offline_deps.py && \
     echo "✓ Vendor dependencies downloaded successfully"
 
+# The installs above run with --no-compile, so pip never writes bytecode
+# caches under /install (~67 MB measured on the lite lock); imports
+# recompile the bytecode on first use at runtime.
 ###############################################################################
 # Stage 2: FFmpeg — download static binaries (much smaller than apt ffmpeg)
 #
@@ -44,8 +53,15 @@ RUN PRODUCTION=${PRODUCTION} python scripts/download_offline_deps.py && \
 # removed. To refresh, bump BTBN_TAG, FFMPEG_VER and BOTH checksums together
 # (read the new values from the release's checksums.sha256). BtbN binaries nest
 # under bin/, hence the adjusted move paths.
+#
+# License: the "gpl" variant is under the GNU GPL version 3 or later. The
+# license text (licenses/ffmpeg.LICENSE) and the notice with the links to the
+# corresponding source (licenses/ffmpeg.NOTICE) are in the image as
+# /app/licenses/. The notice names the release, the version and the FFmpeg
+# commit, so it is updated together with BTBN_TAG and FFMPEG_VER
+# (tests/test_third_party_notices_contract.py compares them).
 ###############################################################################
-FROM python:3.11-slim@sha256:e88e9763f943ec1834f992a4b51e0f24500486803e8bc534e5767af9ea65f6ce AS ffmpeg-stage
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS ffmpeg-stage
 
 ARG BTBN_TAG=autobuild-2026-10-31-12-59
 ARG FFMPEG_VER=n8.1.3-27-g8dca1586f4
@@ -76,7 +92,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget xz-utils \
 # binary's SHA-256 is verified; scripts/build_css.sh holds the same pin for
 # local builds, and both are updated together.
 ###############################################################################
-FROM python:3.11-slim@sha256:e88e9763f943ec1834f992a4b51e0f24500486803e8bc534e5767af9ea65f6ce AS css-stage
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS css-stage
 
 ARG TAILWIND_VERSION=v3.4.19
 ARG TAILWIND_SHA256_amd64=4af3198c015616ea7d6617974ec3d70d987ecc00c1ca8463b0a30fd65cc7c06e
@@ -102,9 +118,86 @@ COPY src src
 RUN tailwindcss -c tailwind.config.js -i static/css/tailwind.input.css -o static/css/tailwind.css --minify
 
 ###############################################################################
-# Stage 4: Runtime — lean final image with only what's needed
+# Stage 4: JS and CSS - minify the stylesheets, and bundle the module entries of the pages into static/dist with
+# the standalone esbuild binary (no Node.js): ES modules with code splitting,
+# content-hashed names, source maps and the manifest the templates read
+# (src/utils/js_bundle.py). The binary comes from the npm registry package
+# @esbuild/linux-<arch>; the release is pinned and each arch package's
+# SHA-256 is verified. scripts/build_js.sh holds the same pin for local
+# builds, and both are updated together. The build itself is the one of
+# scripts/build_js.sh, so the entries and options are kept in one place.
 ###############################################################################
-FROM python:3.11-slim@sha256:e88e9763f943ec1834f992a4b51e0f24500486803e8bc534e5767af9ea65f6ce
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS js-stage
+
+ARG ESBUILD_VERSION=0.28.2
+ARG ESBUILD_SHA256_amd64=9573bb2233aab0f9ea7647d5cca9726113cc1768de61d66b17267f4db84488f6
+ARG ESBUILD_SHA256_arm64=a96dbfa41d3ef5dbd1ef22b1c10d5187be9267e86093a870f06402a7ec931596
+
+RUN apt-get update && apt-get install -y --no-install-recommends wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "$(dpkg --print-architecture)" in \
+         amd64) PKG=linux-x64;   SHA256="${ESBUILD_SHA256_amd64}" ;; \
+         arm64) PKG=linux-arm64; SHA256="${ESBUILD_SHA256_arm64}" ;; \
+         *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+       esac \
+    && wget -q "https://registry.npmjs.org/@esbuild/${PKG}/-/${PKG}-${ESBUILD_VERSION}.tgz" -O /tmp/esbuild.tgz \
+    && echo "${SHA256}  /tmp/esbuild.tgz" | sha256sum -c - \
+    && tar -xzf /tmp/esbuild.tgz -C /tmp package/bin/esbuild \
+    && mv /tmp/package/bin/esbuild /usr/local/bin/esbuild \
+    && chmod +x /usr/local/bin/esbuild \
+    && rm -rf /tmp/esbuild.tgz /tmp/package
+
+WORKDIR /build
+COPY scripts/build_js.sh scripts/
+COPY static/js static/js
+RUN ESBUILD_BIN=/usr/local/bin/esbuild scripts/build_js.sh
+
+# The stylesheets, minified. Their font URLs get the ?v= of the release, with
+# which the browser keeps a file (src/utils/static_cache.py).
+COPY VERSION ./
+COPY static/css static/css
+COPY --from=builder /app/static/vendor/css/fontawesome.min.css static/vendor/css/
+RUN rm static/css/tailwind.input.css && \
+    esbuild static/css/*.css static/css/themes/*.css --minify --charset=utf8 --log-level=warning \
+        --outdir=static/css --outbase=static/css --allow-overwrite && \
+    sed -i "s/\.woff2/&?v=$(cat VERSION)/g" static/css/themes/*.css static/vendor/css/fontawesome.min.css
+
+###############################################################################
+# Stage 5: Speaker model - the CAM++ model of the local speaker embeddings
+# (src/services/local_voice_embeddings.py). One ONNX file for every
+# architecture, from the model release of sherpa-onnx; the file is an export
+# of the 3D-Speaker model speech_campplus_sv_zh_en_16k-common_advanced
+# (Apache License 2.0, https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced).
+# The release tag is fixed and the SHA-256 is verified. MODEL_SHA256 and
+# BUNDLED_MODEL_PATH of local_voice_embeddings.py hold the same digest and
+# path, and all are updated together. The notice and the license text are
+# placed beside the file.
+###############################################################################
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS speaker-model-stage
+
+ARG SPEAKER_MODEL_TAG=speaker-recongition-models
+ARG SPEAKER_MODEL_FILE=3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+ARG SPEAKER_MODEL_SHA256=53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b
+
+COPY licenses/speaker-model.NOTICE /tmp/speaker-model.NOTICE
+RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/speakr/models \
+    && wget -q "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SPEAKER_MODEL_TAG}/${SPEAKER_MODEL_FILE}" -O "/opt/speakr/models/${SPEAKER_MODEL_FILE}" \
+    && echo "${SPEAKER_MODEL_SHA256}  /opt/speakr/models/${SPEAKER_MODEL_FILE}" | sha256sum -c - \
+    && cp /tmp/speaker-model.NOTICE /opt/speakr/models/NOTICE \
+    && cp /usr/share/common-licenses/Apache-2.0 /opt/speakr/models/LICENSE \
+    && chmod -R a+rX /opt/speakr/models
+
+###############################################################################
+# Stage 6: Runtime — lean final image with only what's needed
+#
+# Same pinned python base as the other stages. bash, the apt front-end
+# and pip are removed below (dash stays as /bin/sh for the entrypoint;
+# dpkg stays for package inventory), so nothing can be installed from
+# inside the running container.
+###############################################################################
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 WORKDIR /app
 
@@ -122,17 +215,42 @@ RUN pip uninstall -y -q setuptools
 # Copy installed Python packages from builder
 COPY --from=builder /install /usr/local
 
+# The model of the local speaker embeddings, with its notice and license
+COPY --from=speaker-model-stage /opt/speakr/models /opt/speakr/models
+
 # Copy downloaded vendor assets from builder
 COPY --from=builder /app/static/vendor /app/static/vendor
 
-# Copy application code
+# Copy application code. LICENSE, THIRD-PARTY-NOTICES.md and licenses/ are
+# part of it: the license of Speakr, the list of the third-party components
+# and the license texts and notices that are not installed with a component.
 COPY . .
+
+# Minified stylesheets (see the js-stage above)
+COPY --from=js-stage /build/static/css /app/static/css
+COPY --from=js-stage /build/static/vendor/css /app/static/vendor/css
 
 # Compiled Tailwind stylesheet (not in git; see the css-stage above)
 COPY --from=css-stage /build/static/css/tailwind.css /app/static/css/tailwind.css
 
-# Create necessary directories
-RUN mkdir -p /data/uploads /data/instance && chmod 755 /data/uploads /data/instance
+# JavaScript bundle (not in git; see the js-stage above)
+COPY --from=js-stage /build/static/dist /app/static/dist
+
+# Create necessary directories, and take bash, the apt front-end and pip
+# out of the runtime filesystem (dash stays as /bin/sh for the
+# entrypoint; the setuptools removal above ran before /install was
+# copied in, so the full image keeps only the setuptools its lock pins).
+# The find removes the bytecode caches the base image ships under
+# /usr/local and any the build context carried into /app despite
+# .dockerignore, so the shipped tree is source-only.
+RUN rm -f /usr/bin/bash /usr/bin/apt /usr/bin/apt-get /usr/bin/apt-cache \
+        /usr/bin/apt-config /usr/bin/apt-mark /usr/bin/apt-key \
+        /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.11 \
+    && rm -rf /usr/lib/apt /var/lib/apt /etc/apt \
+        /usr/local/lib/python3.11/site-packages/pip* \
+        /usr/local/lib/python3.11/ensurepip \
+    && find /usr/local /app -name __pycache__ -type d -prune -exec rm -rf {} + \
+    && mkdir -p /data/uploads /data/instance && chmod 755 /data/uploads /data/instance
 
 # Set environment variables
 ENV FLASK_APP=src/app.py

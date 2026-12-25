@@ -15,9 +15,9 @@ The statement tests count every SQL statement of one request and require
 the same count for 25 and for 100 rows, under STATEMENT_BOUND; the v1 list
 and shared-with-me are held to the same rule.
 
-GET /recordings (the full to_dict of every owned recording), the tag and
-folder lists and the Shared Transcripts overview are compared with frozen
-copies of their per-row code in the same way, and held to the same rule.
+The tag and folder lists, the Shared Transcripts overview and a single
+recording's detail page are compared with frozen copies of their per-row
+code in the same way, and held to the same rule.
 
 SHARED-DB: everything is created under fresh users and removed afterwards;
 assertions are scoped to this module's viewers.
@@ -33,11 +33,10 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import src.api.folders as folders_module
 import src.api.recordings as rec_module
 import src.api.shares as shares_module
 from src.app import app, db
@@ -45,6 +44,7 @@ from src.models import (
     APIToken, Event, ExportTemplate, Folder, Group, GroupMembership, InternalShare, NamingTemplate, Recording,
     RecordingTag, Share, SharedRecordingState, SystemSetting, Tag, User,
 )
+from src.utils import system_settings
 from src.utils.token_auth import hash_token
 
 app.config["WTF_CSRF_ENABLED"] = False
@@ -56,9 +56,11 @@ _PREFIX = "lstb"
 # viewer's shares, the two share counts, per-user states, owners,
 # duplicates, group memberships, tag counts, folder counts and the
 # group-admin check. The richest page measured 17 (25 or 100 shared rows
-# with group tags, group folders and duplicates); 20 leaves room for a
-# lookup or two, while one per-row query would add at least 25.
-STATEMENT_BOUND = 20
+# with group tags, group folders and duplicates); the enable_folders
+# setting, read once per page since a recording's folder is hidden while
+# folders are off, adds one (21 on the richest page). 22 leaves room for
+# a lookup, while one per-row query would add at least 25.
+STATEMENT_BOUND = 22
 
 
 # --------------------------------------------------------------------------- #
@@ -95,6 +97,20 @@ def sharing_on():
          patch.object(rec_module, "ENABLE_INTERNAL_SHARING", True), \
          patch.object(shares_module, "ENABLE_INTERNAL_SHARING", True):
         yield
+
+
+@contextmanager
+def attachments_on():
+    """Attachments are off on a new install: turned on as an administrator does."""
+    with app.app_context():
+        row = SystemSetting.query.filter_by(key='enable_attachments').first()
+        before = row.value if row else None
+        system_settings.save('enable_attachments', 'true')
+    try:
+        yield
+    finally:
+        with app.app_context():
+            system_settings.save('enable_attachments', before)
 
 
 @contextmanager
@@ -196,8 +212,10 @@ def _legacy_rows(viewer_id, ids):
     It calls to_list_dict without page lookups, so it also runs the per-row
     fallback that single-row callers keep using.
     """
-    from src.app import get_user_recording_status, has_recording_access
+    from src.app import get_user_recording_status
+    from src.services import recording_access
     from src.services.recording_state import get_user_archived
+    from src.services.recording_deletion import may_delete_recordings
 
     with app.app_context():
         current_user = db.session.get(User, viewer_id)
@@ -218,8 +236,8 @@ def _legacy_rows(viewer_id, ids):
             rec_dict['is_inbox'] = user_inbox
             rec_dict['is_highlighted'] = user_highlighted
             rec_dict['is_archived'] = get_user_archived(recording, current_user)
-            rec_dict['can_edit'] = has_recording_access(recording, current_user, require_edit=True)
-            rec_dict['can_delete'] = is_owner and (rec_module.USERS_CAN_DELETE or current_user.is_admin)
+            rec_dict['can_edit'] = recording_access.can(current_user, recording, recording_access.EDIT)
+            rec_dict['can_delete'] = is_owner and may_delete_recordings(current_user)
             if not is_owner:
                 owner = db.session.get(User, recording.user_id)
                 rec_dict['owner_username'] = _legacy_owner_username(owner)
@@ -288,6 +306,54 @@ def _legacy_shared_with_me(viewer_id, ids):
             }
             result.append(rec_data)
         return json.loads(json.dumps(result))
+
+
+def _legacy_detail(viewer_id, recording_id):
+    """GET /api/recordings/<id> payload before PERF-5, per row."""
+    from src.app import get_user_recording_status
+    from src.services import recording_access
+    from src.services.recording_state import get_user_archived
+
+    with app.app_context():
+        current_user = db.session.get(User, viewer_id)
+        recording = db.session.get(Recording, recording_id)
+        rec_dict = recording.to_dict(viewer_user=current_user)
+        user_inbox, user_highlighted = get_user_recording_status(recording, current_user)
+        rec_dict['is_inbox'] = user_inbox
+        rec_dict['is_highlighted'] = user_highlighted
+        rec_dict['is_archived'] = get_user_archived(recording, current_user)
+        rec_dict['is_owner'] = recording_access.is_owner(recording, current_user)
+        if system_settings.get('enable_attachments'):
+            rec_dict['attachments'] = [item.to_dict() for item in recording.attachments]
+        owns = rec_dict['is_owner']
+        rec_dict['can_edit'] = recording_access.can(current_user, recording, recording_access.EDIT)
+        rec_dict['can_delete'] = recording_access.can(current_user, recording, recording_access.DELETE)
+        if not owns:
+            owner = db.session.get(User, recording.user_id)
+            rec_dict['owner_username'] = _legacy_owner_username(owner)
+            rec_dict['is_shared'] = True
+            rec_dict['shared_with_count'] = 0
+            rec_dict['public_share_count'] = 0
+            share = recording_access.share_of(recording, current_user)
+            if share:
+                rec_dict['share_info'] = {
+                    'share_id': share.id,
+                    'owner_username': _legacy_owner_username(owner),
+                    'can_edit': share.can_edit,
+                    'can_reshare': share.can_reshare,
+                    'shared_at': share.created_at.isoformat()
+                }
+            else:
+                rec_dict['share_info'] = {
+                    'can_edit': False,
+                    'can_reshare': False
+                }
+        else:
+            rec_dict['is_shared'] = False
+        visible_tags = recording.get_display_tags(current_user)
+        has_group_tags = any(tag.is_group_tag for tag in visible_tags) if visible_tags else False
+        rec_dict['has_group_tags'] = has_group_tags
+        return json.loads(json.dumps(rec_dict))
 
 
 # --------------------------------------------------------------------------- #
@@ -375,7 +441,7 @@ def world():
         s2 = _rec(o1, "S2", marker, created_at=next(when))
         _tag(s2, t_admin, 0)
         _tag(s2, t_o1_private, 1)
-        _share(s2, viewer, can_edit=False, source_type="group_tag", source_tag_id=t_admin.id)
+        _share(s2, viewer, can_edit=True, source_type="group_tag", source_tag_id=t_admin.id)
 
         s3 = _rec(o1, "S3", marker, created_at=next(when))
         _tag(s3, t_member, 0)
@@ -426,7 +492,8 @@ VIEWS = [
 @pytest.mark.parametrize("params", VIEWS)
 def test_payload_matches_the_per_row_path(world, params, show_usernames):
     params = {k: (world["marker"] if v == "MARKER" else v) for k, v in params.items()}
-    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", show_usernames):
+    # Folders on, so the recordings' folders are part of the payload
+    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", show_usernames), folders_on():
         body = _page(world["viewer"], **params)
         rows = body["recordings"]
         assert rows, "every view of the fixture lists something"
@@ -441,15 +508,20 @@ def test_payload_matches_the_per_row_path(world, params, show_usernames):
 def test_fixture_covers_every_kind_of_row(world):
     """Guards the parity test against a fixture that stopped exercising a case."""
     w = world
-    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", True):
+    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", True), folders_on():
         rows = {r["id"]: r for r in _page(w["viewer"], q=w["marker"])["recordings"]}
     assert set(rows) == {w[k] for k in ("a", "b", "c", "d", "e", "v1", "v2", "s1", "s2", "s3", "s4", "s5", "s6")}
     default_ids = {r["id"] for r in _page(w["viewer"])["recordings"]}
     assert default_ids == set(rows) - {w["b"], w["s5"]}           # archived by owner / by recipient
 
     a, b, s1, s2, s3, s4, s5, s6 = (rows[w[k]] for k in ("a", "b", "s1", "s2", "s3", "s4", "s5", "s6"))
-    # owned: tags in order, hidden group tag dropped, counts over all recordings
-    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag"]
+    # owned: tags in order, counts over all recordings; the group tag of a
+    # group the owner is not in is shown last, marked, with name, colour and
+    # group only
+    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag", "Outsiders"]
+    outsiders = a["tags"][2]
+    assert outsiders["is_foreign"] is True and outsiders["group_name"]
+    assert "custom_prompt" not in outsiders and "recording_count" not in outsiders
     assert a["tags"][0]["recording_count"] == 4 and a["tags"][0]["naming_template_name"] == "Naming T"
     assert a["tags"][1]["group_name"].startswith(f"{_PREFIX}_member_") and a["tags"][1]["recording_count"] == 3
     assert a["folder"]["recording_count"] == 4 and a["folder"]["export_template_name"] == "Export T"
@@ -458,14 +530,14 @@ def test_fixture_covers_every_kind_of_row(world):
     assert (a["is_inbox"], a["is_highlighted"], a["has_group_tags"]) == (False, True, True)
     assert [c["id"] for c in a["duplicate_info"]["copies"]] == [w["a"], w["b"]]
     assert b["duplicate_info"]["copies"][1]["title"] == f"#{w['b']}" and b["is_archived"] is True
-    # shared: owner-scoped duplicates, recipient state, edit rights
-    assert [c["id"] for c in s1["duplicate_info"]["copies"]] == [w["s1"], w["s1_copy"]]
+    # shared: no duplicates (the owner's other copies), recipient state, edit rights
+    assert s1["duplicate_info"] is None
     assert [c["id"] for c in rows[w["v1"]]["duplicate_info"]["copies"]] == [w["v1"], w["v2"]]
     assert (s1["is_inbox"], s1["is_highlighted"], s1["can_edit"]) == (False, True, True)
     assert s1["tags"] == [] and s1["folder"] is None
     assert (s1["shared_with_count"], s1["public_share_count"]) == (0, 0)
     assert s1["share_info"]["can_reshare"] is True and s1["owner_username"].startswith(f"{_PREFIX}o1")
-    assert (s2["can_edit"], s2["share_info"]["can_edit"]) == (True, False)   # group admin
+    assert (s2["can_edit"], s2["share_info"]["can_edit"]) == (True, True)   # group admin
     assert [t["name"] for t in s2["tags"]] == ["AdminTag"] and s2["tags"][0]["is_foreign"] is True
     assert (s3["can_edit"], s3["tags"], s3["has_group_tags"]) == (False, [], True)  # member only
     assert s4["can_edit"] is False                                                  # lead flags off
@@ -502,6 +574,56 @@ def test_v1_list_tags_of_shared_rows(world):
     assert [t["name"] for t in rows[w["s3"]]["tags"]] == ["TeamTag"]
     assert [t["name"] for t in rows[w["s4"]]["tags"]] == ["LeadOff"]
     assert rows[w["s6"]]["tags"] == []                                     # viewer not in that group
+
+
+# --------------------------------------------------------------------------- #
+# Recording detail: payload and statements
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("show_usernames", [True, False])
+def test_detail_payload_matches_the_per_row_path(world, show_usernames):
+    w = world
+    keys = ("a", "s1", "s2", "s3", "s4", "s5", "s6")
+    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", show_usernames), folders_on():
+        bodies = {}
+        for key in keys:
+            body = bodies[key] = _get(w["viewer"], f"/api/recordings/{w[key]}")
+            assert body == _legacy_detail(w["viewer"], w[key]), key
+            assert body["is_owner"] is (key == "a"), key
+            assert body["can_edit"] is (key in ("a", "s1", "s2")), key
+        s1 = bodies["s1"]
+        assert s1["is_shared"] is True and s1["is_inbox"] is False and s1["is_highlighted"] is True
+        if show_usernames:
+            assert s1["owner_username"].startswith(f"{_PREFIX}o1")
+        else:
+            assert s1["owner_username"] is None
+        assert s1["share_info"]["owner_username"] == s1["owner_username"]
+
+
+def test_detail_not_found_for_missing_and_unshared(world):
+    w = world
+    for client, rid in ((_client(w["viewer"]), 999999999), (_client(w["x"]), w["a"])):
+        resp = client.get(f"/api/recordings/{rid}")
+        assert resp.status_code == 404
+        assert resp.get_json()["code"] == "recording_not_found"
+
+
+DETAIL_STATEMENT_BOUND = 24
+
+
+def test_detail_statements_are_bounded(world):
+    """One detail read does not repeat the share and user-state lookups."""
+    w = world
+    with folders_on():
+        for key in ("a", "s1", "s2", "s3", "s5"):
+            client = _client(w["viewer"])
+            client.get(f"/api/recordings/{w[key]}")             # warm-up
+            with count_statements() as statements:
+                resp = client.get(f"/api/recordings/{w[key]}")
+            assert resp.status_code == 200, key
+            assert len(statements) <= DETAIL_STATEMENT_BOUND, (key, len(statements))
+            share_lookups = sum(1 for sql in statements if "internal_share" in sql.lower())
+            assert share_lookups <= 1, (key, share_lookups)
 
 
 # --------------------------------------------------------------------------- #
@@ -604,21 +726,8 @@ def test_v1_and_shared_with_me_statements_do_not_grow_with_rows(kind):
 
 
 # --------------------------------------------------------------------------- #
-# GET /recordings, tag and folder lists, Shared Transcripts overview
+# Tag and folder lists, Shared Transcripts overview
 # --------------------------------------------------------------------------- #
-
-def _legacy_get_recordings(viewer_id):
-    """GET /recordings before the batching, verbatim."""
-    with app.app_context():
-        current_user = db.session.get(User, viewer_id)
-        stmt = select(Recording).where(Recording.user_id == current_user.id).order_by(Recording.created_at.desc())
-        recordings = db.session.execute(stmt).scalars().all()
-        dup_map = Recording.get_duplicate_info_map(current_user.id)
-        return json.loads(json.dumps([
-            recording.to_dict(viewer_user=current_user, duplicate_info_map=dup_map)
-            for recording in recordings
-        ]))
-
 
 def _legacy_tags(viewer_id):
     """GET /api/tags before the batching, verbatim."""
@@ -679,10 +788,13 @@ def _legacy_folders(viewer_id):
         return json.loads(json.dumps(result))
 
 
-def _legacy_overview(viewer_id):
+def _legacy_overview(viewer_id, show_usernames):
     """GET /api/shares/overview before the batching, verbatim apart from the
-    id tie-breakers both versions now use for shares created in the same instant."""
-    from src.api.shares import ENABLE_PUBLIC_SHARING, SHOW_USERNAMES_IN_UI
+    id tie-breakers both versions now use for shares created in the same instant.
+    show_usernames is the expected setting, whatever the implementation
+    reads: when it is False, the recipients are named only on a recording the
+    viewer owns, and no owner is named."""
+    from src.api.shares import ENABLE_PUBLIC_SHARING
     ENABLE_INTERNAL_SHARING = shares_module.ENABLE_INTERNAL_SHARING
     with app.app_context():
         current_user = db.session.get(User, viewer_id)
@@ -711,7 +823,9 @@ def _legacy_overview(viewer_id):
                         'can_reshare': bool(held.can_reshare)}
 
             by_recording = {}
-            for share in (InternalShare.query.filter_by(owner_id=current_user.id)
+            for share in (InternalShare.query.join(Recording, InternalShare.recording_id == Recording.id)
+                          .filter(db.or_(InternalShare.owner_id == current_user.id,
+                                         Recording.user_id == current_user.id))
                           .order_by(InternalShare.created_at.desc(), InternalShare.id.desc()).all()):
                 recording = share.recording
                 if recording is None:
@@ -723,15 +837,19 @@ def _legacy_overview(viewer_id):
                     'recipients': [],
                 })
                 source = _source(share)
+                by_hand = source['type'] == 'manual' and share.owner_id == current_user.id
                 entry['recipients'].append({
                     'share_id': share.id,
                     'user_id': share.shared_with_user_id,
-                    'username': share.shared_with.username if share.shared_with else None,
+                    'username': (share.shared_with.username
+                                 if (show_usernames or recording.user_id == current_user.id) and share.shared_with
+                                 else None),
                     'can_edit': bool(share.can_edit),
                     'can_reshare': bool(share.can_reshare),
                     'source': source,
-                    'revocable': source['type'] == 'manual',
-                    'permissions_editable': (share.source_type or 'manual') == 'manual',
+                    'revocable': True,
+                    'permissions_editable': by_hand or bool(share.can_edit or share.can_reshare),
+                    'permissions_lower_only': not by_hand,
                     'created_at': share.created_at.isoformat() if share.created_at else None,
                 })
             shared_by_me = list(by_recording.values())
@@ -745,7 +863,7 @@ def _legacy_overview(viewer_id):
                     'share_id': share.id,
                     'recording_id': recording.id,
                     'recording_title': recording.title or recording.original_filename or f'#{recording.id}',
-                    'owner_username': share.owner.username if SHOW_USERNAMES_IN_UI and share.owner else None,
+                    'owner_username': share.owner.username if show_usernames and share.owner else None,
                     'can_edit': bool(share.can_edit),
                     'can_reshare': bool(share.can_reshare),
                     'source': _source(share),
@@ -755,23 +873,17 @@ def _legacy_overview(viewer_id):
 
         return json.loads(json.dumps({
             'public_sharing_enabled': ENABLE_PUBLIC_SHARING,
+            # Added with #685: the per-user answer the share dialogs use
+            'can_share_publicly': bool(ENABLE_PUBLIC_SHARING and current_user.can_share_publicly),
+            # Files on public links need both attachment switches; attachments are off by default.
+            'can_share_attachments': bool(ENABLE_PUBLIC_SHARING and current_user.can_share_publicly
+                                          and system_settings.get('enable_attachments')
+                                          and system_settings.get('allow_public_attachments')),
             'internal_sharing_enabled': ENABLE_INTERNAL_SHARING,
             'public_links': public_links,
             'shared_by_me': shared_by_me,
             'shared_with_me': shared_with_me,
         }))
-
-
-def test_get_recordings_matches_the_per_row_path(world):
-    w = world
-    rows = _get(w["viewer"], "/recordings")
-    assert [r["id"] for r in rows] == [w[k] for k in ("v2", "v1", "e", "d", "c", "b", "a")]
-    assert rows == _legacy_get_recordings(w["viewer"])
-    a = rows[-1]
-    assert a["events"][0]["title"] == "Kickoff" and a["notes"] == "owner notes" and a["transcription"] == "hello"
-    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag"] and a["tags"][0]["recording_count"] == 4
-    assert (a["shared_with_count"], a["public_share_count"]) == (2, 1)
-    assert a["duplicate_info"]["total_copies"] == 2 and a["folder"]["recording_count"] == 4
 
 
 def test_tag_and_folder_lists_match_the_per_row_path(world):
@@ -804,7 +916,16 @@ def test_shares_overview_matches_the_per_row_path(world):
     for show in (False, True):
         with patch.object(shares_module, "SHOW_USERNAMES_IN_UI", show):
             body = _get(w["viewer"], "/api/shares/overview")
-            assert body == _legacy_overview(w["viewer"])
+            assert body == _legacy_overview(w["viewer"], show)
+            assert body["can_share_attachments"] is False
+            if not show:
+                # The viewer owns the one recording in shared_by_me.
+                assert all(r["username"] for e in body["shared_by_me"] for r in e["recipients"])
+                assert all(s["owner_username"] is None for s in body["shared_with_me"])
+            with attachments_on():
+                with_files = _get(w["viewer"], "/api/shares/overview")
+                assert with_files == _legacy_overview(w["viewer"], show)
+                assert with_files["can_share_attachments"] is True
     assert [e["recording_id"] for e in body["shared_by_me"]] == [w["a"]]
     assert len(body["shared_by_me"][0]["recipients"]) == 2 and len(body["public_links"]) == 1
     sources = {s["recording_id"]: s["source"] for s in body["shared_with_me"]}
@@ -818,8 +939,6 @@ def test_full_list_tag_folder_and_overview_statements_do_not_grow_with_rows(kind
     small_viewer, small_users, small_groups = _build_scenario(kind, 25)
     large_viewer, large_users, large_groups = _build_scenario(kind, 100)
     paths = ["/api/tags", "/api/folders", "/api/shares/overview"]
-    if kind.startswith("owned"):
-        paths.append("/recordings")
     try:
         counts = {}
         with sharing_on(), folders_on():
@@ -837,3 +956,73 @@ def test_full_list_tag_folder_and_overview_statements_do_not_grow_with_rows(kind
             assert count <= STATEMENT_BOUND
     finally:
         _cleanup(small_users + large_users, small_groups + large_groups)
+
+
+# --------------------------------------------------------------------------- #
+# Kept span of each copy (#761)
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def span_copies():
+    """Recordings of one owner and one file hash, one per (start, end, duration)."""
+    owners = []
+
+    def make(*spans):
+        with app.app_context():
+            owner = _user("span")
+            owners.append(owner.id)
+            file_hash = uuid.uuid4().hex
+            base = datetime(2026, 1, 1, 9, 0)
+            ids = []
+            for i, (start, end, duration) in enumerate(spans):
+                rec = _rec(owner, f"Copy {i}", "spans", file_hash=file_hash, upload_trim_start=start,
+                           upload_trim_end=end, audio_duration_seconds=duration,
+                           created_at=base + timedelta(minutes=i))
+                ids.append(rec.id)
+            db.session.commit()
+            return owner.id, ids
+
+    yield make
+    _cleanup(owners, [])
+
+
+def _copies_by_path(owner_id, row_id):
+    """duplicate_info of one row from the page (batch) and the per-row path."""
+    page = next(r for r in _page(owner_id)["recordings"] if r["id"] == row_id)
+    per_row = _legacy_plain_rows(owner_id, [row_id])[0]
+    return {"page": page["duplicate_info"], "per_row": per_row["duplicate_info"]}
+
+
+def test_duplicate_entries_carry_the_kept_span_and_length(span_copies):
+    owner, (a, b, c) = span_copies((1, 4, 3.0), (1, 4, 3.0), (3, 5, 2.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert info["total_copies"] == 3, path
+        assert [e["id"] for e in info["copies"]] == [a, b, c], path
+        spans = {e["id"]: (e["upload_trim_start"], e["upload_trim_end"], e["kept_seconds"]) for e in info["copies"]}
+        assert spans == {a: (1, 4, 3), b: (1, 4, 3), c: (3, 5, 2)}, path
+
+
+def test_duplicate_entries_mark_only_the_same_span(span_copies):
+    owner, (a, b, c) = span_copies((1, 4, 3.0), (1, 4, 3.0), (3, 5, 2.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: True, b: True, c: False}, path
+        assert {e["id"]: e["is_self"] for e in info["copies"]} == {a: True, b: False, c: False}, path
+    for path, info in _copies_by_path(owner, c).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: False, b: False, c: True}, path
+
+
+def test_untrimmed_copies_mark_each_other(span_copies):
+    # The stored duration is the kept audio: an upload of a 60 s file that
+    # keeps from 0:05 stores 55 s.
+    owner, (a, b, c) = span_copies((None, None, 60.0), (None, None, 60.0), (5, None, 55.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: True, b: True, c: False}, path
+        assert {e["id"]: e["kept_seconds"] for e in info["copies"]} == {a: 60, b: 60, c: 55}, path
+    for path, info in _copies_by_path(owner, c).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: False, b: False, c: True}, path
+
+
+def test_a_blank_start_is_the_start_of_the_file(span_copies):
+    owner, (a, b) = span_copies((None, 4, 4.0), (0, 4, 4.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert all(e["is_same_span"] for e in info["copies"]), path

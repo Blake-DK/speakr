@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import httpx
-from typing import Dict, Any, Set, List, Optional
+from typing import Dict, Any, Set, List
 
 from ..base import (
     BaseTranscriptionConnector,
@@ -19,11 +19,16 @@ from ..base import (
     TranscriptionResponse,
     TranscriptionSegment,
     ConnectorSpecifications,
+    PROBE_TIMEOUT_SECONDS,
+    ProbeResult,
+    probe_failure,
+    probe_result_from_response,
+    upload_timeout,
 )
 from ..exceptions import TranscriptionError, ConfigurationError, ProviderError
 from src.utils.error_body import summarize_error_body
 
-from src.utils.error_text import describe_body, log_failure
+from src.utils.error_text import log_failure
 logger = logging.getLogger(__name__)
 
 
@@ -34,11 +39,15 @@ class MistralTranscriptionConnector(BaseTranscriptionConnector):
         TranscriptionCapability.DIARIZATION,
         TranscriptionCapability.TIMESTAMPS,
         TranscriptionCapability.LANGUAGE_DETECTION,
+        TranscriptionCapability.LANGUAGE_SELECTION,
         # Hotwords are sent as Voxtral's `context_bias` array. Initial prompt
         # is not accepted -- the connector logs a warning and ignores it.
         TranscriptionCapability.HOTWORDS,
     }
     PROVIDER_NAME = "mistral"
+    DISPLAY_NAME = "Mistral Voxtral"
+    DESCRIPTION = "Mistral's Voxtral transcription API, with diarization and context bias."
+    MODEL_FILTERS = ('voxtral',)
 
     # Default class-level spec assumes no chunking — Voxtral handles up to 3
     # hours natively. Instances can override this in __init__ when
@@ -72,7 +81,8 @@ class MistralTranscriptionConnector(BaseTranscriptionConnector):
                 'Authorization': f'Bearer {self.api_key}',
                 'User-Agent': 'Speakr/1.0 (https://github.com/murtaza-nasir/speakr)',
             },
-            timeout=httpx.Timeout(60.0, read=1800.0, write=300.0),
+            # The whole recording goes out in one request body (#795).
+            timeout=upload_timeout(read=1800.0),
             verify=True,
         )
 
@@ -179,7 +189,7 @@ class MistralTranscriptionConnector(BaseTranscriptionConnector):
                 logger.debug(f"Mistral response without segments (truncated): {str(result)[:500]}")
 
             # Parse segments if available
-            segments = self._parse_segments(result.get('segments', []))
+            segments = self._parse_segments(result.get('segments') or [])
 
             # Determine detected language
             detected_language = result.get('language', request.language)
@@ -261,6 +271,18 @@ class MistralTranscriptionConnector(BaseTranscriptionConnector):
         """Check if the connector is properly configured."""
         return bool(self.config.get('api_key'))
 
+    def probe(self) -> ProbeResult:
+        headers = {'Authorization': f'Bearer {self.config.get("api_key", "")}'}
+        try:
+            response = httpx.get(
+                f'{self.base_url}/v1/models',
+                headers=headers,
+                timeout=PROBE_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as error:
+            return probe_failure(error)
+        return probe_result_from_response(response)
+
     @classmethod
     def get_config_schema(cls) -> Dict[str, Any]:
         """Return JSON schema for configuration."""
@@ -270,6 +292,7 @@ class MistralTranscriptionConnector(BaseTranscriptionConnector):
             "properties": {
                 "api_key": {
                     "type": "string",
+                    "writeOnly": True,
                     "description": "Mistral API key"
                 },
                 "base_url": {

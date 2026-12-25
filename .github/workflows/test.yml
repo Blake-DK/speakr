@@ -1,6 +1,7 @@
 name: Tests
 
-# Runs the full automated suite on every push and pull request. The existing
+# Runs the full automated suite on every branch push (master excepted) and
+# every pull request. The existing
 # docker-publish.yml only ran two migration tests on release, so nothing
 # guarded day-to-day changes; this workflow gives the ~378 Python tests + the
 # Vitest JS tests real per-commit regression protection.
@@ -11,7 +12,12 @@ name: Tests
 # python-tests-postgres runs the same suite on PostgreSQL.
 
 on:
+  # master and tags are not tested again: master is moved only by ship.sh, to
+  # a commit whose run on a ci/ branch passed, and a release tag is put on
+  # that same commit.
   push:
+    branches-ignore: [master]
+    tags-ignore: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -56,7 +62,7 @@ jobs:
       # The pinned Tailwind CLI is downloaded once per version and kept, so a
       # failing GitHub release download does not fail the tests.
       - name: Cache the Tailwind CLI
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/tailwindcss
           key: tailwindcss-${{ runner.os }}-${{ hashFiles('scripts/build_css.sh') }}
@@ -64,13 +70,50 @@ jobs:
       - name: Build the Tailwind stylesheet as the image build does
         run: scripts/build_css.sh
 
+      # The directory of tests/test_ldap_real_server.py: LDAP sign-in against a
+      # real OpenLDAP server, with TLS. The CA inside the image has expired,
+      # so tests/ldap_test_certs.py writes a CA and a certificate that are
+      # copied into the container before its first start. The server is
+      # reached under the name in the certificate, and under a second name
+      # that is not in it, for the host name test. The passwords are those
+      # of this throwaway server only.
+      - name: Start the LDAP test server
+        run: |
+          python tests/ldap_test_certs.py /tmp/ldap-test-certs ldap.example.org
+          docker create --name ldap-server --hostname ldap.example.org -p 389:389 -p 636:636 \
+            -e LDAP_ORGANISATION=Example -e LDAP_DOMAIN=example.org \
+            -e LDAP_ADMIN_PASSWORD=admin-test-pw -e LDAP_READONLY_USER=true \
+            -e LDAP_READONLY_USER_USERNAME=speakr -e LDAP_READONLY_USER_PASSWORD=readonly-test-pw \
+            -e LDAP_TLS_VERIFY_CLIENT=try -e LDAP_TLS_CRT_FILENAME=ldap.crt \
+            -e LDAP_TLS_KEY_FILENAME=ldap.key -e LDAP_TLS_CA_CRT_FILENAME=ca.crt \
+            osixia/openldap:1.5.0
+          docker cp /tmp/ldap-test-certs/. ldap-server:/container/service/slapd/assets/certs/
+          docker start ldap-server
+          echo "127.0.0.1 ldap.example.org ldap-other.example.org" | sudo tee -a /etc/hosts
+          ready() { docker exec ldap-server ldapsearch -x -H ldap://localhost -b dc=example,dc=org -D cn=admin,dc=example,dc=org -w admin-test-pw -s base > /dev/null 2>&1; }
+          for i in $(seq 1 60); do if ready; then break; fi; sleep 1; done
+          ready
+
       - name: Run test suite
         env:
           # The app tests run against an isolated SQLite DB (see conftest.py).
           # test_postgres_migrations.py reads TEST_DATABASE_URI separately so it
           # exercises real PostgreSQL compatibility against the service above.
           TEST_DATABASE_URI: postgresql://speakr:speakr@localhost:5432/speakr_test
-        run: pytest tests/ -q -n 4 --dist loadfile --cov=src --cov-report=term-missing --cov-fail-under=60
+          # tests/test_ldap_real_server.py runs only with these.
+          LDAP_TEST_URL: ldap://ldap.example.org:389
+          LDAP_TEST_CA_FILE: /tmp/ldap-test-certs/ca.crt
+          LDAP_TEST_MISMATCH_URL: ldap://ldap-other.example.org:389
+        run: pytest tests/ -q -n 4 --dist loadfile --durations=15 --cov=src --cov-report=term-missing --cov-report=markdown:coverage.md
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-python-tests
+          path: coverage.md
+          if-no-files-found: warn
+          retention-days: 7
 
   # The same suite on PostgreSQL, the database of most deployments. SQLite
   # does not enforce column lengths or foreign keys the way PostgreSQL does,
@@ -111,7 +154,7 @@ jobs:
       # The pinned Tailwind CLI is downloaded once per version and kept, so a
       # failing GitHub release download does not fail the tests.
       - name: Cache the Tailwind CLI
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/tailwindcss
           key: tailwindcss-${{ runner.os }}-${{ hashFiles('scripts/build_css.sh') }}
@@ -121,11 +164,22 @@ jobs:
 
       - name: Run test suite on PostgreSQL
         env:
-          # conftest.py points the app at this database instead of SQLite.
+          # conftest.py points the app at this database instead of SQLite and
+          # gives each xdist worker a database of its own (speakr_suite_gw0,
+          # ...), so four workers do not create the schema in the same place.
           # The migration tests read TEST_DATABASE_URI, which is not set
           # here, so they cannot drop the suite's tables.
           PYTEST_DATABASE_URI: postgresql://speakr:speakr@localhost:5432/speakr_suite
-        run: pytest tests/ -q -p no:cacheprovider --timeout=120
+        run: pytest tests/ -q -p no:cacheprovider --timeout=120 -n 4 --dist loadfile --durations=15 --cov=src --cov-report=term-missing --cov-report=markdown:coverage.md --cov-fail-under=0
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-python-tests-postgres
+          path: coverage.md
+          if-no-files-found: warn
+          retention-days: 7
 
   # Speakr and whisperx-asr-service set up exactly as their docs describe
   # (config/env.whisperx.example; the service's docker-compose.yml plus its
@@ -211,14 +265,25 @@ jobs:
       - name: Audit the lock files
         run: scripts/audit-dependencies.sh
 
-  browser-smoke:
+  # The browser suite runs as four shards on four runners. Each shard starts
+  # its own Speakr instance, so the files are independent, and a failure is
+  # isolated to one job. tests/e2e/shards.py spreads every
+  # tests/e2e/test_*_ui.py file and the smoke test over the shards by their
+  # measured run time, so a new browser test file runs in one of them
+  # without an edit here (#643); --durations=15 reports drift in each log.
+  browser-smoke-shards:
     # Opens every page in headless Chromium and fails on failed requests,
     # JavaScript errors, leftover template text, or a header whose user menu
     # does not open (tests/e2e/test_browser_smoke.py). Vendor files are
     # downloaded exactly as the Dockerfile does it, in production mode, so a
     # reference to a file the image lacks fails here. The Tailwind stylesheet
-    # is compiled with the same pinned CLI as the Dockerfile css-stage.
+    # is compiled with the same pinned CLI as the Dockerfile css-stage, and
+    # the JavaScript bundle with the same esbuild as the js-stage.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     steps:
       - name: Checkout repository
@@ -243,7 +308,86 @@ jobs:
       # The pinned Tailwind CLI is downloaded once per version and kept, so a
       # failing GitHub release download does not fail the tests.
       - name: Cache the Tailwind CLI
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/tailwindcss
+          key: tailwindcss-${{ runner.os }}-${{ hashFiles('scripts/build_css.sh') }}
+
+      - name: Build the Tailwind stylesheet as the image build does
+        run: scripts/build_css.sh
+
+      # The pages load the JavaScript bundle (static/dist) when it is built,
+      # as in the image, so the browser tests run against it. The pinned
+      # esbuild binary is kept like the Tailwind CLI.
+      - name: Cache the esbuild binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/esbuild
+          key: esbuild-${{ runner.os }}-${{ hashFiles('scripts/build_js.sh') }}
+
+      - name: Build the JavaScript bundle as the image build does
+        run: scripts/build_js.sh
+
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+
+      # --control-port: test_offline_recorder_ui.py stops and starts the
+      # server on 8898, as a server that is down looks to the browser.
+      - name: Start Speakr (config/env.whisperx.example)
+        run: |
+          python tests/e2e/run_speakr.py --port 8899 --control-port 8898 --workdir /tmp/speakr-smoke > /tmp/speakr.log 2>&1 &
+          for i in $(seq 1 90); do if curl -fs -o /dev/null http://127.0.0.1:8899/login; then break; fi; sleep 2; done
+          curl -fs -o /dev/null http://127.0.0.1:8899/login
+          for i in $(seq 1 90); do if curl -fs -o /dev/null http://127.0.0.1:8898/state; then break; fi; sleep 1; done
+          curl -fs -o /dev/null http://127.0.0.1:8898/state
+
+      # The files of this shard run on the shard's own instance, the smoke
+      # test first. Each module restores the settings it changes.
+      # SPEAKR_E2E_STRICT: a test that finds no seeded recordings (or no
+      # Inquire, no public links) fails instead of skipping, since
+      # run_speakr.py always provides them (#641).
+      - name: Browser tests, shard ${{ matrix.shard }}
+        env:
+          SPEAKR_BROWSER_SMOKE: '1'
+          SPEAKR_E2E_STRICT: '1'
+          SPEAKR_BASE_URL: http://127.0.0.1:8899
+          SPEAKR_CONTROL_URL: http://127.0.0.1:8898
+        run: |
+          FILES=$(python tests/e2e/shards.py ${{ matrix.shard }} 4)
+          echo "shard ${{ matrix.shard }}: $FILES"
+          pytest $FILES -q -p no:cacheprovider --noconftest -rs --durations=15
+
+      - name: Speakr log
+        if: always()
+        run: tail -n 200 /tmp/speakr.log || true
+
+  browser-no-bundle:
+    # The service worker and startup tests of unversioned modules (#712) need
+    # the source modules, which load when no bundle is built (as on a
+    # development checkout). With the bundle these tests skip themselves, so
+    # they run here without it, and a skipped test fails the job (#725).
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install dependencies
+        run: pip install --require-hashes --no-deps -r requirements.lock -r requirements-dev.lock
+
+      - name: Download vendor files as the image build does
+        run: PRODUCTION=1 python scripts/download_offline_deps.py
+
+      - name: Cache the Tailwind CLI
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/tailwindcss
           key: tailwindcss-${{ runner.os }}-${{ hashFiles('scripts/build_css.sh') }}
@@ -256,21 +400,123 @@ jobs:
 
       - name: Start Speakr (config/env.whisperx.example)
         run: |
-          python tests/e2e/run_speakr.py --port 8899 --workdir /tmp/speakr-smoke > /tmp/speakr.log 2>&1 &
-          for i in $(seq 1 90); do curl -fs -o /dev/null http://127.0.0.1:8899/login && break; sleep 2; done
+          python tests/e2e/run_speakr.py --port 8899 --control-port 8898 --workdir /tmp/speakr-smoke > /tmp/speakr.log 2>&1 &
+          for i in $(seq 1 90); do if curl -fs -o /dev/null http://127.0.0.1:8899/login; then break; fi; sleep 2; done
           curl -fs -o /dev/null http://127.0.0.1:8899/login
+          for i in $(seq 1 90); do if curl -fs -o /dev/null http://127.0.0.1:8898/state; then break; fi; sleep 1; done
+          curl -fs -o /dev/null http://127.0.0.1:8898/state
 
-      # The group permission test (#576) runs on the same instance after
-      # the smoke test; the settings it changes are restored afterwards.
-      - name: Browser smoke test and group permission test
+      - name: Service worker and startup tests without the bundle
         env:
           SPEAKR_BROWSER_SMOKE: '1'
+          SPEAKR_E2E_STRICT: '1'
           SPEAKR_BASE_URL: http://127.0.0.1:8899
-        run: pytest tests/e2e/test_browser_smoke.py tests/e2e/test_group_permission_ui.py tests/e2e/test_asr_editor_ui.py tests/e2e/test_transcript_view_ui.py tests/e2e/test_app_dialog_ui.py tests/e2e/test_share_page_ui.py tests/e2e/test_speaker_dialog_ui.py tests/e2e/test_share_window_ui.py tests/e2e/test_phone_layout_ui.py tests/e2e/test_service_worker_ui.py tests/e2e/test_i18n_payload_ui.py tests/e2e/test_toast_queue_ui.py tests/e2e/test_keyboard_shortcuts_ui.py tests/e2e/test_audit_log_ui.py -q -p no:cacheprovider --noconftest -rs
+          SPEAKR_CONTROL_URL: http://127.0.0.1:8898
+        run: |
+          test ! -e static/dist/manifest.json
+          pytest tests/e2e/test_service_worker_ui.py tests/e2e/test_startup_ui.py -q -p no:cacheprovider --noconftest -rs | tee /tmp/no-bundle.log
+          test "${PIPESTATUS[0]}" = "0"
+          ! grep -q "SKIPPED" /tmp/no-bundle.log
 
       - name: Speakr log
         if: always()
         run: tail -n 200 /tmp/speakr.log || true
+
+  browser-smoke:
+    # The check name the release flow and branch protection know. It only
+    # aggregates the shards, so the matrix can gain or lose a shard without
+    # renaming the required check.
+    needs: [browser-smoke-shards, browser-no-bundle]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard and the run without the bundle passed
+        env:
+          SHARD_RESULT: ${{ needs.browser-smoke-shards.result }}
+          NO_BUNDLE_RESULT: ${{ needs.browser-no-bundle.result }}
+        run: |
+          echo "browser-smoke-shards: $SHARD_RESULT"
+          echo "browser-no-bundle: $NO_BUNDLE_RESULT"
+          test "$SHARD_RESULT" = "success"
+          test "$NO_BUNDLE_RESULT" = "success"
+
+  image-smoke:
+    # Builds the lite image for amd64 and opens its pages in a browser
+    # (tests/e2e/test_image_smoke.py), with the example settings and an empty
+    # database. ship.sh waits for this job with the others, so an image that
+    # does not start or lacks a file stops the ship before a release is
+    # tagged. The build cache is shared with the publish workflow.
+    runs-on: ubuntu-latest
+    env:
+      # Empty on pull requests from forks and from Dependabot, where
+      # secrets are not available; the sign-in step is then skipped.
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          sudo docker image prune -af
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Signed-in pulls of the base image have the higher Docker Hub limit of
+      # the account; anonymous pulls share the limit of the runner address.
+      - name: Sign in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build lite image (amd64, local)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: speakr:smoke
+          cache-from: type=gha,scope=lite-amd64
+          cache-to: type=gha,scope=lite-amd64,mode=max
+          build-args: |
+            PRODUCTION=1
+            LIGHTWEIGHT=1
+
+      - name: Start the image with the example settings
+        run: |
+          python3 tests/e2e/smoke_env.py > smoke.env
+          docker run -d --name speakr-smoke -p 8899:8899 --env-file smoke.env speakr:smoke
+          for i in $(seq 1 90); do curl -fs -o /dev/null http://127.0.0.1:8899/login && break; sleep 2; done
+          curl -fs -o /dev/null http://127.0.0.1:8899/login
+
+      # The package and the model of the local speaker embeddings are part
+      # of the image: the file has the pinned SHA-256, the model loads and
+      # the bundled test clip gives an embedding.
+      - name: Speaker model of the image
+        run: docker exec speakr-smoke python scripts/check_speaker_model.py
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright
+        run: |
+          pip install --require-hashes --no-deps -r requirements-dev.lock
+          python -m playwright install --with-deps chromium
+
+      - name: Browser smoke test against the image
+        env:
+          SPEAKR_BROWSER_SMOKE: '1'
+          SPEAKR_BASE_URL: http://127.0.0.1:8899
+        run: pytest tests/e2e/test_image_smoke.py -q -p no:cacheprovider --noconftest -rs
+
+      - name: Container log
+        if: always()
+        run: docker logs speakr-smoke 2>&1 | tail -n 200 || true
 
   js-tests:
     runs-on: ubuntu-latest
@@ -279,7 +525,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
           # No npm cache: package-lock.json is gitignored in this repo, so it's

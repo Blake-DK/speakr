@@ -6,25 +6,37 @@ This blueprint was auto-generated from app.py route extraction.
 
 import os
 import json
-import time
 from datetime import datetime, timedelta
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, Response, current_app
+
+import httpx
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, Response, current_app
 from flask_login import login_required, current_user, login_user
-from werkzeug.utils import secure_filename
+from wtforms.validators import ValidationError
 
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import (Group, GroupMembership, InternalShare, PermissionGrant,
+                        ProcessingJob, Recording, SystemSetting, TranscriptChunk,
+                        User)
+from src.models.recording_status import RUNNING_STATUSES, WAITING_STATUSES
+from src.utils.route_errors import internal_error
 from src.utils.localization import translate, api_error
-from src.utils.search import contains_pattern, LIKE_ESCAPE
+from src.utils.security import password_check
+from src.utils.request_body import (DB_INT_MAX, bool_field, flag_fields, id_args_error, int_args_error, is_int,
+                                    json_object_body)
+from src.utils.search import text_contains, text_equals
 from src.services.retention import (is_recording_exempt_from_deletion, get_retention_days_for_recording,
                                     process_auto_deletion)
 from src.services.embeddings import EMBEDDINGS_AVAILABLE, process_recording_chunks
 from src.services.token_tracking import token_tracker
 from src.services.transcription_tracking import transcription_tracker
-from src.services.storage_quota import default_quota_mb
-from src.services import audit, login_lock
+from src.services import budget as budget_owner
+from src.services.storage_quota import default_quota_mb, storage_total, storage_used as user_storage_used
+from src.services import audit, llm_config, login_lock
+from src.services.account_access import revoke_api_tokens
+from src.services.user_lookup import username_imitates_email
+from src.utils.token_auth import browser_session_refusal
 from src.auth.permissions import CREATE_GROUPS, set_user_grant, user_has_grant
+from src.config import settings_spec
 from src.config.startup import get_file_monitor_functions
 from src.utils.error_text import describe_error
 
@@ -32,19 +44,16 @@ from src.utils.error_text import describe_error
 admin_bp = Blueprint('admin', __name__)
 
 # Configuration from environment
-ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
-USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
+ENABLE_INQUIRE_MODE = settings_spec.ENABLE_INQUIRE_MODE.read()
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_admin_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -114,28 +123,94 @@ def group_management():
 
 
 
-def _user_list_order():
-    """ORDER BY of the user list, from ?sort= and ?order=.
+def _text_order(column):
+    """Order by a text column without regard to case, the same on SQLite and PostgreSQL."""
+    def build(descending, _scope):
+        lowered = db.func.lower(column)
+        return (lowered.desc() if descending else lowered.asc(),), None
+    return build
 
-    sort=username orders by name without regard to case. sort=last_active
-    orders by the time of the last use and is honoured for site admins only,
-    who are the only ones given that time; accounts that were never used come
-    first in ascending order (least recently used first) and last in
-    descending order. Anything else is the order by id. The id closes every
-    order, so the pages are stable.
+
+def _flag_order(column):
+    """Order by a boolean column; a NULL counts as off, as it is displayed."""
+    def build(descending, _scope):
+        flag = db.case((column.is_(True), 1), else_=0)
+        return (flag.desc() if descending else flag.asc(),), None
+    return build
+
+
+def _id_order(_descending, _scope):
+    # The id closes every order, in the requested direction; nothing precedes it here.
+    return (), None
+
+
+def _last_active_order(descending, _scope):
+    # A CASE, not NULLS FIRST/LAST: the same order on SQLite and PostgreSQL.
+    # Accounts that were never used come first in ascending order (least
+    # recently used first) and last in descending order.
+    never = db.case((User.last_seen_at.is_(None), 0), else_=1)
+    if descending:
+        return (never.desc(), User.last_seen_at.desc()), None
+    return (never.asc(), User.last_seen_at.asc()), None
+
+
+def _recording_total_order(aggregate):
+    """Order by a total over the recordings of each user.
+
+    The totals are read from one grouped subquery, joined to the user list
+    with a LEFT JOIN so that a user without recordings has the total 0. The
+    expressions are those of the displayed numbers, so the order and the
+    display agree. For a group admin the subquery is limited to the users in
+    scope.
+    """
+    def build(descending, scope):
+        totals = db.session.query(
+            Recording.user_id.label('user_id'), aggregate.label('total'))
+        if scope is not None:
+            totals = totals.filter(Recording.user_id.in_(scope))
+        totals = totals.group_by(Recording.user_id).subquery('user_recording_totals')
+        total = db.func.coalesce(totals.c.total, 0)
+        return (total.desc() if descending else total.asc(),), totals
+    return build
+
+
+# The sort keys of GET /admin/users. Each value builds the leading ORDER BY
+# expressions and, for the totals, the subquery to join.
+USER_LIST_SORTS = {
+    'id': _id_order,
+    'username': _text_order(User.username),
+    'email': _text_order(User.email),
+    'is_admin': _flag_order(User.is_admin),
+    'can_share_publicly': _flag_order(User.can_share_publicly),
+    'recordings_count': _recording_total_order(db.func.count(Recording.id)),
+    'storage_used': _recording_total_order(storage_total()),
+    'last_active': _last_active_order,
+}
+# Keys honoured for site admins only, who are the only ones given the value.
+USER_LIST_SITE_ADMIN_SORTS = frozenset({'last_active'})
+
+
+def _user_list_sort(scope=None):
+    """The sort of the user list, from ?sort= and ?order=.
+
+    Returns (key, order, order_by, joined): the applied key and direction,
+    the ORDER BY expressions and the subquery to LEFT JOIN on its user_id, or
+    None. An unknown key, and a key reserved for site admins when requested by
+    a group admin, give the order by id. Ties are broken by ascending id, so
+    that pages are stable. ``scope`` holds the user ids visible to a group
+    admin, None for a site admin.
     """
     descending = (request.args.get('order') or '').lower() == 'desc'
-    sort = (request.args.get('sort') or '').lower()
-    if sort == 'username':
-        column = db.func.lower(User.username)
-        return (column.desc() if descending else column.asc(), User.id.asc())
-    if sort == 'last_active' and current_user.is_admin:
-        # A CASE, not NULLS FIRST/LAST: the same order on SQLite and PostgreSQL.
-        never = db.case((User.last_seen_at.is_(None), 0), else_=1)
-        if descending:
-            return (never.desc(), User.last_seen_at.desc(), User.id.asc())
-        return (never.asc(), User.last_seen_at.asc(), User.id.asc())
-    return (User.id.desc() if descending else User.id.asc(),)
+    key = (request.args.get('sort') or '').lower()
+    if key not in USER_LIST_SORTS or (
+            key in USER_LIST_SITE_ADMIN_SORTS and not current_user.is_admin):
+        key = 'id'
+    leading, joined = USER_LIST_SORTS[key](descending, scope)
+    if key == 'id':
+        closing = User.id.desc() if descending else User.id.asc()
+    else:
+        closing = User.id.asc()
+    return key, 'desc' if descending else 'asc', leading + (closing,), joined
 
 
 @admin_bp.route('/admin/users', methods=['GET'])
@@ -150,6 +225,7 @@ def admin_get_users():
     if not current_user.is_admin and not is_team_admin:
         return jsonify(api_error('unauthorized')), 403
 
+    member_ids = None
     if current_user.is_admin:
         base_query = User.query
     else:
@@ -176,6 +252,9 @@ def admin_get_users():
         page = 1
     if page < 1:
         page = 1
+    # Clamped like per_page: a page past the column range is an empty page,
+    # not an offset that overflows the query (#664)
+    page = min(page, DB_INT_MAX)
 
     # Cap kept high enough for admin tooling/exports while still bounding
     # response size and query cost. Out-of-range values are clamped to the
@@ -194,10 +273,9 @@ def admin_get_users():
     search = (request.args.get('search') or '').strip()
 
     if search:
-        pattern = contains_pattern(search)
         base_query = base_query.filter(db.or_(
-            User.username.ilike(pattern, escape=LIKE_ESCAPE),
-            User.email.ilike(pattern, escape=LIKE_ESCAPE),
+            text_contains(User.username, search),
+            text_contains(User.email, search),
         ))
 
     total = base_query.count()
@@ -210,7 +288,13 @@ def admin_get_users():
     if page < 1:
         page = 1
 
-    users = (base_query.order_by(*_user_list_order())
+    # The totals are joined for the order only, and only when a total is the
+    # sort key; the count above and the other orders read the user table alone.
+    sort_key, sort_order, order_by, joined = _user_list_sort(member_ids)
+    page_query = base_query
+    if joined is not None:
+        page_query = page_query.outerjoin(joined, joined.c.user_id == User.id)
+    users = (page_query.order_by(*order_by)
              .offset((page - 1) * per_page).limit(per_page).all())
 
     user_data = []
@@ -228,9 +312,8 @@ def admin_get_users():
             .all()
         )
         sizes_by_uid = dict(
-            db.session.query(Recording.user_id, db.func.sum(Recording.file_size))
+            db.session.query(Recording.user_id, storage_total())
             .filter(Recording.user_id.in_(page_ids))
-            .filter(Recording.audio_deleted_at.is_(None))
             .group_by(Recording.user_id)
             .all()
         )
@@ -247,17 +330,11 @@ def admin_get_users():
                 PermissionGrant.user_id.in_(page_ids)).all()
         }
 
+    # The month's usage of the page's users, in two queries
+    summaries = budget_owner.usage_summaries(users)
     for user in users:
         recordings_count = counts_by_uid.get(user.id, 0)
         storage_used = sizes_by_uid.get(user.id) or 0
-
-        # Get current month token usage
-        current_usage = token_tracker.get_monthly_usage(user.id)
-        usage_percentage = (current_usage / user.monthly_token_budget * 100) if user.monthly_token_budget else 0
-
-        # Get current month transcription usage
-        current_transcription_usage = transcription_tracker.get_monthly_usage(user.id)
-        transcription_usage_percentage = (current_transcription_usage / user.monthly_transcription_budget * 100) if user.monthly_transcription_budget else 0
 
         user_data.append({
             'id': user.id,
@@ -265,17 +342,13 @@ def admin_get_users():
             'email': user.email,
             'is_admin': user.is_admin,
             'can_share_publicly': user.can_share_publicly,
+            'can_use_meeting_bot': bool(user.can_use_meeting_bot),
+            'can_use_voice_identify': bool(user.can_use_voice_identify),
             'recordings_count': recordings_count,
             'storage_used': storage_used,
             'storage_quota_mb': user.storage_quota_mb,
-            'monthly_token_budget': user.monthly_token_budget,
-            'current_token_usage': current_usage,
-            'token_usage_percentage': round(usage_percentage, 1),
-            'monthly_transcription_budget': user.monthly_transcription_budget,
-            'monthly_transcription_budget_minutes': (user.monthly_transcription_budget // 60) if user.monthly_transcription_budget else None,
-            'current_transcription_usage': current_transcription_usage,
-            'current_transcription_usage_minutes': current_transcription_usage // 60,
-            'transcription_usage_percentage': round(transcription_usage_percentage, 1),
+            'storage_level': _storage_level(storage_used, user.storage_quota_mb),
+            **_budget_usage_fields(summaries[user.id]),
             'login_locked': user.id in locked_ids,
             'create_groups_granted': user.id in create_groups_ids,
         })
@@ -299,7 +372,11 @@ def admin_get_users():
             'total_pages': total_pages,
             'has_next': has_next,
             'has_prev': has_prev
-        }
+        },
+        # The sort that was applied, which differs from the requested one for
+        # an unknown key and for a key reserved for site admins.
+        'sort': sort_key,
+        'order': sort_order,
     })
 
 
@@ -311,7 +388,9 @@ def admin_add_user():
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
     
-    data = request.json
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     if not data:
         return jsonify(api_error('no_data_provided')), 400
     
@@ -320,7 +399,18 @@ def admin_add_user():
     for field in required_fields:
         if field not in data:
             return jsonify(api_error('missing_required_field', field=field)), 400
+    account_error = _account_fields_error(data)
+    if account_error:
+        return account_error
+    flags, flag_error = flag_fields(data, ('is_admin',))
+    if flag_error:
+        return flag_error
     
+    if flags.get('is_admin'):
+        refusal = browser_session_refusal()
+        if refusal:
+            return refusal
+
     # The username column holds 20 characters; PostgreSQL refuses a longer
     # value, which gave a 500 instead of this message
     if not 2 <= len(str(data['username']).strip()) <= 20:
@@ -333,11 +423,21 @@ def admin_add_user():
     email = User.normalize_email(data['email'])
     if User.find_by_email(email):
         return jsonify(api_error('email_exists')), 400
+    if username_imitates_email(data['username'], email):
+        return jsonify(api_error('username_not_email')), 400
 
     try:
         storage_quota = _quota_mb(data['storage_quota_mb']) if 'storage_quota_mb' in data else default_quota_mb()
     except (TypeError, ValueError):
         return jsonify(api_error('invalid_storage_quota')), 400
+    budgets, bad_budget = _budget_fields(data)
+    if bad_budget:
+        return bad_budget
+    # The same policy as registration, reset and change, before anything
+    # is stored: an empty or null password has no current one to keep.
+    password_error = _password_policy_error(data['password'])
+    if password_error:
+        return password_error
 
     # Create new user
     hashed_password = bcrypt.generate_password_hash(data['password']).decode('utf-8')
@@ -345,12 +445,12 @@ def admin_add_user():
         username=data['username'],
         email=email,
         password=hashed_password,
-        is_admin=data.get('is_admin', False),
-        monthly_token_budget=data.get('monthly_token_budget'),
-        monthly_transcription_budget=data.get('monthly_transcription_budget'),
+        is_admin=flags.get('is_admin', False),
+        monthly_token_budget=budgets.get('monthly_token_budget'),
+        monthly_transcription_budget=budgets.get('monthly_transcription_budget'),
         storage_quota_mb=storage_quota,
     )
-    from src.config.ui_themes import apply_new_user_defaults
+    from src.services.user_defaults import apply_new_user_defaults
     apply_new_user_defaults(new_user)
 
     db.session.add(new_user)
@@ -369,14 +469,8 @@ def admin_add_user():
         'recordings_count': 0,
         'storage_used': 0,
         'storage_quota_mb': new_user.storage_quota_mb,
-        'monthly_token_budget': new_user.monthly_token_budget,
-        'current_token_usage': 0,
-        'token_usage_percentage': 0,
-        'monthly_transcription_budget': new_user.monthly_transcription_budget,
-        'monthly_transcription_budget_minutes': (new_user.monthly_transcription_budget // 60) if new_user.monthly_transcription_budget else None,
-        'current_transcription_usage': 0,
-        'current_transcription_usage_minutes': 0,
-        'transcription_usage_percentage': 0
+        'storage_level': _storage_level(0, new_user.storage_quota_mb),
+        **_budget_usage_fields(budget_owner.usage_summary(new_user)),
     }), 201
 
 
@@ -392,11 +486,51 @@ def admin_update_user(user_id):
     if not user:
         return jsonify(api_error('user_not_found')), 404
     
-    data = request.json
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     if not data:
         return jsonify(api_error('no_data_provided')), 400
+    # Every field is checked before the first change (#687)
+    account_error = _account_fields_error(data)
+    if account_error:
+        return account_error
+    flags, flag_error = flag_fields(data, ('is_admin', 'can_share_publicly', 'create_groups_granted',
+                                           'can_use_meeting_bot', 'can_use_voice_identify'))
+    if flag_error:
+        return flag_error
+    budgets, bad_budget = _budget_fields(data)
+    if bad_budget:
+        return bad_budget
+    if 'storage_quota_mb' in data:
+        try:
+            _quota_mb(data['storage_quota_mb'])
+        except (TypeError, ValueError):
+            return jsonify(api_error('invalid_storage_quota')), 400
+    # A token can expire or be revoked; a password, an email address (which
+    # receives the reset link) and the administrator right remain.
+    if (data.get('password')
+            or (flags.get('is_admin') and not user.is_admin)
+            or ('email' in data and User.normalize_email(data['email']) != user.email)):
+        refusal = browser_session_refusal()
+        if refusal:
+            return refusal
+    # An account of the LDAP directory is given no local password: it would
+    # be a way in that bypasses the directory.
+    if data.get('password'):
+        from src.auth.ldap_signin import is_ldap_managed
+        if is_ldap_managed(user):
+            return jsonify(api_error('password_managed_by_directory')), 400
+    # A supplied replacement password meets the same policy as a
+    # self-service change, checked before any field changes; an absent
+    # or empty one keeps the current password.
+    if data.get('password'):
+        password_error = _password_policy_error(data['password'])
+        if password_error:
+            return password_error
 
-    audited_fields = ('username', 'email', 'can_share_publicly', 'monthly_token_budget',
+    audited_fields = ('username', 'email', 'can_share_publicly', 'can_use_meeting_bot', 'can_use_voice_identify',
+                      'monthly_token_budget',
                       'monthly_transcription_budget', 'storage_quota_mb')
     before = {name: getattr(user, name) for name in audited_fields}
     before['create_groups_granted'] = user_has_grant(CREATE_GROUPS, user.id)
@@ -409,6 +543,9 @@ def admin_update_user(user_id):
         # Check if username already exists
         if User.query.filter_by(username=data['username']).first():
             return jsonify(api_error('username_exists')), 400
+        own_email = User.normalize_email(data['email']) if 'email' in data else user.email
+        if username_imitates_email(data['username'], own_email):
+            return jsonify(api_error('username_not_email')), 400
         user.username = data['username']
     
     if 'email' in data:
@@ -419,11 +556,20 @@ def admin_update_user(user_id):
             if existing and existing.id != user.id:
                 return jsonify(api_error('email_exists')), 400
             user.email = new_email
+            # A reset link went to the old address
+            user.password_reset_token = None
+            user.password_reset_sent_at = None
     
     if 'password' in data and data['password']:
         user.password = bcrypt.generate_password_hash(data['password']).decode('utf-8')
         # Sign the account out of every browser (#437)
         user.end_all_sessions()
+        # For another account this is a reset, as with the emailed link
+        if user.id != current_user.id:
+            revoke_api_tokens(user)
+        # A reset link sent before no longer works
+        user.password_reset_token = None
+        user.password_reset_sent_at = None
         # A new password ends any login lock on the account (#529)
         login_lock.clear_failures(user.id)
 
@@ -431,7 +577,7 @@ def admin_update_user(user_id):
         login_lock.clear_failures(user.id)
 
     if 'is_admin' in data:
-        new_is_admin = bool(data['is_admin'])
+        new_is_admin = flags['is_admin']
         # Guard against demoting the last remaining admin, which would lock
         # everyone out of the admin panel with no in-app recovery.
         if user.is_admin and not new_is_admin:
@@ -441,26 +587,24 @@ def admin_update_user(user_id):
         user.is_admin = new_is_admin
 
     if 'can_share_publicly' in data:
-        user.can_share_publicly = data['can_share_publicly']
+        user.can_share_publicly = flags['can_share_publicly']
+
+    if 'can_use_meeting_bot' in data:
+        user.can_use_meeting_bot = flags['can_use_meeting_bot']
+
+    if 'can_use_voice_identify' in data:
+        user.can_use_voice_identify = flags['can_use_voice_identify']
 
     if 'create_groups_granted' in data:
-        set_user_grant(CREATE_GROUPS, user.id, bool(data['create_groups_granted']))
+        set_user_grant(CREATE_GROUPS, user.id, flags['create_groups_granted'])
 
-    if 'monthly_token_budget' in data:
-        # Allow setting to None (unlimited) or a positive integer
-        budget = data['monthly_token_budget']
-        if budget is None or budget == '' or budget == 0:
-            user.monthly_token_budget = None
-        else:
-            user.monthly_token_budget = int(budget)
-
-    if 'monthly_transcription_budget' in data:
-        # Allow setting to None (unlimited) or a positive integer (in seconds)
-        budget = data['monthly_transcription_budget']
-        if budget is None or budget == '' or budget == 0:
-            user.monthly_transcription_budget = None
-        else:
-            user.monthly_transcription_budget = int(budget)
+    # None, '' or 0 is no limit; the transcription budget is in seconds
+    budgets, bad_budget = _budget_fields(data)
+    if bad_budget:
+        db.session.rollback()
+        return bad_budget
+    for field, value in budgets.items():
+        setattr(user, field, value)
 
     if 'storage_quota_mb' in data:
         try:
@@ -470,7 +614,7 @@ def admin_update_user(user_id):
 
     # The names of the fields that changed, never their values.
     changed = [name for name in audited_fields if getattr(user, name) != before[name]]
-    if 'create_groups_granted' in data and bool(data['create_groups_granted']) != before['create_groups_granted']:
+    if 'create_groups_granted' in data and flags['create_groups_granted'] != before['create_groups_granted']:
         changed.append('create_groups_granted')
     if changed:
         audit.record_in_tx('admin.user.changed', target_user_id=user.id, details={'fields': sorted(changed)})
@@ -479,6 +623,9 @@ def admin_update_user(user_id):
                            details={'self': user.id == current_user.id})
     if data.get('unlock_login') is True:
         audit.record_in_tx('admin.user.unlocked', target_user_id=user.id)
+    if 'can_use_meeting_bot' in data:
+        from src.services.meeting_calendar import service as meeting_calendar
+        meeting_calendar.follow_permission(user)
     if bool(user.is_admin) != was_admin:
         audit.record_in_tx('admin.user.role_changed', target_user_id=user.id,
                            details={'old': was_admin, 'new': bool(user.is_admin)})
@@ -490,15 +637,7 @@ def admin_update_user(user_id):
 
     # Get recordings count and storage used
     recordings_count = len(user.recordings)
-    storage_used = sum(r.file_size for r in user.recordings if r.file_size and not r.audio_deleted_at) or 0
-
-    # Get current month token usage
-    current_usage = token_tracker.get_monthly_usage(user.id)
-    usage_percentage = (current_usage / user.monthly_token_budget * 100) if user.monthly_token_budget else 0
-
-    # Get current month transcription usage
-    current_transcription_usage = transcription_tracker.get_monthly_usage(user.id)
-    transcription_usage_percentage = (current_transcription_usage / user.monthly_transcription_budget * 100) if user.monthly_transcription_budget else 0
+    storage_used = user_storage_used(user.id)
 
     return jsonify({
         'id': user.id,
@@ -506,18 +645,14 @@ def admin_update_user(user_id):
         'email': user.email,
         'is_admin': user.is_admin,
         'can_share_publicly': user.can_share_publicly,
+        'can_use_meeting_bot': bool(user.can_use_meeting_bot),
+        'can_use_voice_identify': bool(user.can_use_voice_identify),
         'create_groups_granted': user_has_grant(CREATE_GROUPS, user.id),
         'recordings_count': recordings_count,
         'storage_used': storage_used,
         'storage_quota_mb': user.storage_quota_mb,
-        'monthly_token_budget': user.monthly_token_budget,
-        'current_token_usage': current_usage,
-        'token_usage_percentage': round(usage_percentage, 1),
-        'monthly_transcription_budget': user.monthly_transcription_budget,
-        'monthly_transcription_budget_minutes': (user.monthly_transcription_budget // 60) if user.monthly_transcription_budget else None,
-        'current_transcription_usage': current_transcription_usage,
-        'current_transcription_usage_minutes': current_transcription_usage // 60,
-        'transcription_usage_percentage': round(transcription_usage_percentage, 1),
+        'storage_level': _storage_level(storage_used, user.storage_quota_mb),
+        **_budget_usage_fields(budget_owner.usage_summary(user)),
         'login_locked': bool(login_lock.locked_user_ids([user.id]))
     })
 
@@ -557,11 +692,23 @@ def admin_delete_user(user_id):
     if recordings:
         current_app.logger.info(f"Deleted {len(recordings)} recordings of user {user_id}")
 
+    from src.services.upload_join import forget_parts_of
+    forget_parts_of(user_id, storage)
+
+    from src.services.meeting_bots.service import forget_user as forget_meeting_bots_of
+    forget_meeting_bots_of(user_id)
+
     # Explicitly delete related records that might not cascade properly
     ProcessingJob.query.filter_by(user_id=user_id).delete()
-    InternalShare.query.filter(
+    # The shares this user received and made on other users' recordings end as
+    # by a normal revoke: with every share further down the chain
+    from src.api.shares import revoke_share
+    concerned = InternalShare.query.filter(
         (InternalShare.owner_id == user_id) | (InternalShare.shared_with_user_id == user_id)
-    ).delete()
+    ).order_by(InternalShare.id)
+    while (share := concerned.first()) is not None:
+        revoke_share(share)
+        db.session.flush()
 
     # Rows of the former share_audit_log table that name the account as the
     # target of a share. Their foreign key has no ON DELETE, so on PostgreSQL
@@ -570,13 +717,31 @@ def admin_delete_user(user_id):
     from src.models import ShareAuditLog
     ShareAuditLog.query.filter_by(target_user_id=user_id).delete(synchronize_session=False)
 
+    # Summaries this user generated on other users' recordings: the stored
+    # prompt was theirs alone, and their id may be given to a new account.
+    for other_recording in Recording.query.filter_by(summary_prompt_user_id=user_id).all():
+        other_recording.clear_summary_prompt_used()
+
     # Groups the user created keep existing without a creator (#576)
     Group.query.filter_by(created_by=user_id).update({'created_by': None}, synchronize_session=False)
+
+    # The group tags and folders the user made go with the account. The
+    # recordings of other members keep their protection, and the shares these
+    # tags and folders gave end.
+    from src.models import Folder, Tag
+    from src.services.auto_shares import drop_stale_auto_shares
+    from src.services.retention import keep_as_before, keeping_state, source_recordings
+    states = {recording: keeping_state(recording) for recording in source_recordings(
+        Tag.query.filter(Tag.user_id == user_id, Tag.group_id.isnot(None)),
+        Folder.query.filter(Folder.user_id == user_id, Folder.group_id.isnot(None)))}
 
     audit.record_in_tx('admin.user.deleted', target_user_id=user_id,
                        details={'username': user.username, 'recordings_deleted': len(recordings)})
     # Delete user (cascade will handle remaining related data including chunks/embeddings)
     db.session.delete(user)
+    keep_as_before(states)
+    if states:
+        drop_stale_auto_shares(recording_ids=[recording.id for recording in states])
     db.session.commit()
     if recordings:
         cleanup_orphaned_speakers_quietly()
@@ -603,6 +768,12 @@ def admin_toggle_admin(user_id):
     if not user:
         return jsonify(api_error('user_not_found')), 404
 
+    # An API token gives nobody the administrator right, as on the edit route
+    if not user.is_admin:
+        refusal = browser_session_refusal()
+        if refusal:
+            return refusal
+
     # Guard against demoting the last remaining admin (defence in depth; the
     # self-status check above already prevents the acting admin demoting itself).
     if user.is_admin:
@@ -620,14 +791,101 @@ def admin_toggle_admin(user_id):
 
 
 
+def _limit_value(value):
+    """A limit from the admin form or API: a whole number of 0 or more, or None
+    for no limit (None, '', 0 and '0'). Raises ValueError for anything else,
+    such as 'abc', '1.5', -1, True or a list (#651)."""
+    if value is None or isinstance(value, bool):
+        if value is None:
+            return None
+        raise ValueError('a limit is a whole number')
+    if isinstance(value, str):
+        value = value.strip()
+        if value == '':
+            return None
+        if not value.isdigit():
+            raise ValueError('a limit is a whole number')
+        value = int(value)
+    elif isinstance(value, float) and value.is_integer():
+        value = int(value)
+    elif not isinstance(value, int):
+        raise ValueError('a limit is a whole number')
+    if value < 0:
+        raise ValueError('a limit is not negative')
+    # The budget and quota columns are Integer (#664)
+    if value > DB_INT_MAX:
+        raise ValueError('a limit fits an Integer column')
+    return value or None
+
+
 def _quota_mb(value):
     """A storage quota from the admin form: a positive number of MB, or no limit."""
-    if value in (None, '', 0, '0'):
-        return None
-    value = int(value)
-    if value < 0:
-        raise ValueError('storage_quota_mb must be positive')
-    return value
+    return _limit_value(value)
+
+
+def _password_policy_error(password):
+    """The 400 for a password the shared policy validator refuses, else None.
+
+    Registration runs password_check as a WTForms validator and the reset
+    and change views call it with a stand-in field; the admin user form is
+    JSON, so do the same here and answer with the validator's message."""
+    try:
+        password_check(None, type('obj', (object,),
+                                  {'data': password if isinstance(password, str) else ''}))
+    except ValidationError as error:
+        return jsonify({'error': str(error)}), 400
+    return None
+
+
+def _account_fields_error(data):
+    """The 400 for a username, email or password of the admin user form
+    that is not a string, or an email longer than its column, else None
+    (#687). A value of another type reached the database or bcrypt."""
+    for field in ('username', 'email', 'password'):
+        if field in data and not isinstance(data[field], str):
+            if field == 'password' and data[field] is None:
+                continue  # no new password
+            return jsonify(api_error('field_must_be_string', field=field)), 400
+    if len((data.get('email') or '').strip()) > 120:
+        return jsonify(api_error('field_too_long', field='email', max=120)), 400
+    return None
+
+
+def _budget_fields(data):
+    """The budget fields present in a request, checked: ({field: value}, None),
+    or (None, the 400 response) for the first invalid one."""
+    values = {}
+    for field in ('monthly_token_budget', 'monthly_transcription_budget'):
+        if field in data:
+            try:
+                values[field] = _limit_value(data[field])
+            except ValueError:
+                code = 'invalid_token_budget' if field == 'monthly_token_budget' else 'invalid_transcription_budget'
+                return None, (jsonify(api_error(code)), 400)
+    return values, None
+
+
+def _budget_usage_fields(summary):
+    """The budget and usage fields of a user in the admin user list and
+    dialog, from budget.usage_summary. A percentage is null without a budget."""
+    tokens, transcription = summary['tokens'], summary['transcription']
+    return {
+        'monthly_token_budget': tokens['limit'],
+        'current_token_usage': tokens['used'],
+        'token_usage_percentage': tokens['percentage'],
+        'token_level': tokens['level'],
+        'monthly_transcription_budget': transcription['limit'],
+        'monthly_transcription_budget_minutes': transcription['limit_minutes'],
+        'current_transcription_usage': transcription['used'],
+        'current_transcription_usage_minutes': transcription['used_minutes'],
+        'transcription_usage_percentage': transcription['percentage'],
+        'transcription_level': transcription['level'],
+    }
+
+
+def _storage_level(used_bytes, quota_mb):
+    """The colour level of a user's storage against the quota."""
+    return budget_owner.meter_level(used_bytes, quota_mb * 1024 * 1024 if quota_mb else None)
 
 
 # --- Audit log ---------------------------------------------------------------
@@ -637,6 +895,9 @@ def _quota_mb(value):
 # Nothing here updates or deletes a row of audit_event.
 
 AUDIT_LOG_NOTICE_SETTING = 'audit_log_notice_dismissed'
+# The longest wait for the writer of this process before a read of the table.
+AUDIT_PAGE_FLUSH_SECONDS = 0.25
+AUDIT_EXPORT_FLUSH_SECONDS = 1.0
 
 
 def _audit_datetime(value):
@@ -668,7 +929,7 @@ def _audit_filters():
         if user.isdigit():
             filters['user_id'] = int(user)
         else:
-            row = User.query.filter(db.func.lower(User.username) == user.lower()).first()
+            row = User.query.filter(text_equals(User.username, user)).first()
             # An unknown name matches nothing.
             filters['user_id'] = row.id if row is not None else -1
         used.append('user')
@@ -719,9 +980,14 @@ def admin_audit_log():
     Query: from, to (a date or an ISO 8601 date-time, UTC), user (id or
     username; actor or target), group, event, recording_id, outcome,
     actor_kind, before_id or after_id, limit (1 to 500, default 50).
+
+    Events queued in this process are written before the table is read.
     """
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
+    arg_error = id_args_error(('user', 'recording_id', 'before_id', 'after_id'), code='invalid_audit_filter')
+    if arg_error:
+        return arg_error
     try:
         filters, used = _audit_filters()
         before_id = request.args.get('before_id', type=int)
@@ -733,6 +999,9 @@ def admin_audit_log():
     if not 1 <= limit <= 500:
         return jsonify(api_error('invalid_limit')), 400
 
+    # The wait ends with the timeout when the writer is busy; the page then
+    # holds the rows written so far.
+    audit.flush(timeout=AUDIT_PAGE_FLUSH_SECONDS)
     rows, has_older, has_newer = audit.page(filters, before_id=before_id, after_id=after_id, limit=limit)
     # Reading the log is an event of the log: once per half hour and admin.
     audit.record('audit.viewed', details={'filters': used}, dedup=audit.DEDUP_VIEW)
@@ -754,6 +1023,8 @@ def admin_audit_log_export():
     """The filtered result as a file, oldest first: format=csv or format=jsonl.
 
     The rows are the rows of the table, unchanged. The response is streamed.
+    The file is a snapshot: events queued in this process are written first,
+    and rows above the highest matching id of that moment are left out.
     """
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
@@ -765,6 +1036,11 @@ def admin_audit_log_export():
     except ValueError as error:
         return jsonify(api_error(str(error))), 400
 
+    # Before the response exists and in this order: an event written after
+    # the bound was taken would lie above it.
+    audit.flush(timeout=AUDIT_EXPORT_FLUSH_SECONDS)
+    until_id = audit.highest_id(filters) or 0
+
     import csv
     import io
     from flask import stream_with_context
@@ -775,7 +1051,7 @@ def admin_audit_log_export():
             buffer = io.StringIO()
             writer = csv.writer(buffer)
             writer.writerow(audit.COLUMNS)
-            for row in audit.stream(filters):
+            for row in audit.stream(filters, max_id=until_id):
                 writer.writerow([
                     '' if row[name] is None else
                     json.dumps(row[name], sort_keys=True) if name == 'details' else _csv_cell(row[name])
@@ -787,7 +1063,7 @@ def admin_audit_log_export():
                     buffer.truncate(0)
             yield buffer.getvalue()
         else:
-            for row in audit.stream(filters):
+            for row in audit.stream(filters, max_id=until_id):
                 count += 1
                 yield json.dumps(row, sort_keys=True) + '\n'
         audit.record('audit.exported', details={'filters': used, 'count': count, 'format': export_format})
@@ -815,10 +1091,10 @@ def admin_get_stats():
     
     # Get recordings by status
     completed_recordings = Recording.query.filter_by(status='COMPLETED').count()
-    processing_recordings = Recording.query.filter(Recording.status.in_(['PROCESSING', 'SUMMARIZING'])).count()
+    processing_recordings = Recording.query.filter(Recording.status.in_(RUNNING_STATUSES)).count()
     transcribing_recordings = Recording.query.filter_by(status='PROCESSING').count()
     summarizing_recordings = Recording.query.filter_by(status='SUMMARIZING').count()
-    pending_recordings = Recording.query.filter_by(status='PENDING').count()
+    pending_recordings = Recording.query.filter(Recording.status.in_(WAITING_STATUSES)).count()
     failed_recordings = Recording.query.filter_by(status='FAILED').count()
     audio_removed_recordings = Recording.query.filter(Recording.audio_deleted_at.isnot(None)).count()
     archived_recordings = Recording.query.filter(Recording.is_archived.is_(True)).count()
@@ -833,34 +1109,22 @@ def admin_get_stats():
         db.func.coalesce(ProcessingJob.completed_at, ProcessingJob.created_at) >= _dt.utcnow() - _td(days=7),
     ).count()
     
-    # Get total storage used (exclude retention-removed audio — file gone but
-    # file_size still recorded; see the user-list query above).
-    total_storage = db.session.query(db.func.sum(Recording.file_size)) \
-        .filter(Recording.audio_deleted_at.is_(None)).scalar() or 0
+    total_storage = db.session.query(storage_total()).scalar()
 
-    # Get top users by storage.
-    #
-    # Two things here are deliberate and were both wrong before (#393).
-    #
-    # The audio_deleted_at test belongs in the JOIN condition, not in WHERE.
-    # On the right side of an outer join, WHERE ... IS NULL is also true for
-    # the all-NULL row produced when a user has no recordings at all, so those
-    # users were being selected as if they qualified.
-    #
-    # And the sum is coalesced before ordering. PostgreSQL sorts NULLs FIRST
-    # on DESC, so a user with no recordings (sum NULL) outranked everyone with
-    # data and the whole top five came back as "0 bytes (0 recordings)".
-    # SQLite sorts them last, which is why this only ever showed up on
-    # PostgreSQL deployments.
-    storage_used = db.func.coalesce(db.func.sum(Recording.file_size), 0)
+    # Join only recordings with retained files and order by a NULL-safe
+    # total so empty accounts cannot outrank them on PostgreSQL (#393).
+    # recordings_count keeps its meaning: recordings whose audio is kept. A
+    # recording joined only for its attachments adds to the storage alone.
+    storage_used = storage_total()
     top_users_query = db.session.query(
         User.id,
         User.username,
-        db.func.count(Recording.id).label('recordings_count'),
+        db.func.count(db.case((Recording.audio_deleted_at.is_(None), Recording.id))).label('recordings_count'),
         storage_used.label('storage_used')
     ).join(
         Recording,
-        db.and_(User.id == Recording.user_id, Recording.audio_deleted_at.is_(None)),
+        db.and_(User.id == Recording.user_id,
+                db.or_(Recording.audio_deleted_at.is_(None), Recording.attachments.any())),
         isouter=True,
     ) \
      .group_by(User.id, User.username) \
@@ -879,13 +1143,11 @@ def admin_get_stats():
     # AI requests this month: every model call except embeddings (chat,
     # summaries, titles, events, speakers, Inquire). It replaces a "total
     # queries" figure that was a hard-coded 0.
-    from datetime import date as _date
     from src.models import TokenUsage
-    from src.services.token_tracking import token_tracker
-    month_start = _date.today().replace(day=1)
+    month_start, next_month = budget_owner.month_bounds()
     ai_requests_month = sum(
         int(n or 0) for op, n in db.session.query(TokenUsage.operation_type, db.func.sum(TokenUsage.request_count))
-        .filter(TokenUsage.date >= month_start).group_by(TokenUsage.operation_type)
+        .filter(TokenUsage.date >= month_start, TokenUsage.date < next_month).group_by(TokenUsage.operation_type)
         if not token_tracker.is_embedding_op(op))
     
     return jsonify({
@@ -916,7 +1178,221 @@ def admin_get_stats_overview():
     return jsonify(build_overview(request.args.get('days', 30, type=int)))
 
 
+# --- Jobs tab ---
+#
+# The background jobs of every account, for full administrators. The list,
+# the overview and their rules: src/services/admin_jobs.py. The actions and
+# who may take them: src/services/job_actions.py, shared with the owner's
+# routes in src/api/recordings.py.
+
+def _job_action_answer(outcome):
+    """The answer to an action on one job: the job as a row of the list
+    (None when it is gone), or the api_error of a refusal."""
+    from src.services import admin_jobs
+    if not outcome.ok:
+        return jsonify(api_error(outcome.error)), outcome.status
+    return jsonify({
+        'success': True,
+        'result': outcome.result,
+        'recording_deleted': outcome.recording_deleted,
+        'message': outcome.message,
+        'job': admin_jobs.job_row(outcome.job_id),
+    }), outcome.status
+
+
+def _bulk_answer(result):
+    from src.utils.localization import skipped_entry
+    return jsonify({
+        'success': True,
+        'action': result.action,
+        'done': result.done,
+        'skipped': [skipped_entry(job_id, code) for job_id, code in result.skipped],
+    })
+
+
+@admin_bp.route('/admin/jobs', methods=['GET'])
+@login_required
+def admin_jobs_list():
+    """One page of the jobs of every account, filtered, counted and ordered
+    in SQL. Query: status, queue, job_type, user_id, q, since, page,
+    per_page (at most 100). Unknown values are ignored."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs
+    filters = admin_jobs.parse_filters(request.args)
+    return jsonify(admin_jobs.list_page(filters, request.args.get('page', 1),
+                                        request.args.get('per_page', admin_jobs.DEFAULT_PER_PAGE)))
+
+
+@admin_bp.route('/admin/jobs/overview', methods=['GET'])
+@login_required
+def admin_jobs_overview():
+    """One card per queue: running, waiting, the oldest wait, the failures
+    of the last 24 hours and the state of the queue."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs
+    answer = admin_jobs.overview()
+    # Bots in meetings now, on the "Meeting bots" line of the Conversion and
+    # trim card: their audio is downloaded by that queue.
+    from src.services.meeting_bots.service import active_bot_count
+    for card in answer['queues']:
+        if card['name'] == 'convert':
+            card['meeting_bots'] = active_bot_count()
+    return jsonify(answer)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>', methods=['GET'])
+@login_required
+def admin_job_details(job_id):
+    """One job with its timeline and the other jobs of its recording."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs
+    found = admin_jobs.details(job_id)
+    if found is None:
+        return jsonify(api_error('job_not_found')), 404
+    return jsonify({'job': found})
+
+
+def _job_action(action, job_id):
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    try:
+        return _job_action_answer(action(job_id, current_user, admin=True))
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Admin job action on job {job_id} failed: {describe_error(e)}", exc_info=True)
+        return jsonify(api_error('unexpected_error')), 500
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>/retry', methods=['POST'])
+@login_required
+@audit.emits('admin.job.retried')
+def admin_job_retry(job_id):
+    """Queue a failed job again, as its owner's Retry does."""
+    from src.services import job_actions
+    return _job_action(job_actions.retry, job_id)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>/retry-now', methods=['POST'])
+@login_required
+@audit.emits('admin.job.retried')
+def admin_job_retry_now(job_id):
+    """Let a job that waits for its next attempt start at the next free worker."""
+    from src.services import job_actions
+    return _job_action(job_actions.retry_now, job_id)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>/cancel', methods=['POST'])
+@login_required
+@audit.emits('recording.job.canceled', 'admin.job.canceled')
+def admin_job_cancel(job_id):
+    """Cancel a waiting or running job."""
+    from src.services import job_actions
+    return _job_action(job_actions.cancel, job_id)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>', methods=['DELETE'])
+@login_required
+@audit.emits('recording.job.canceled', 'admin.job.canceled', 'admin.job.deleted')
+def admin_job_delete(job_id):
+    """As DELETE on the owner's route: a waiting or running job is canceled,
+    an ended one removed (a failed new upload with its recording)."""
+    from src.services import job_actions
+    return _job_action(job_actions.cancel_or_delete, job_id)
+
+
+@admin_bp.route('/admin/jobs/bulk', methods=['POST'])
+@login_required
+@audit.emits('recording.job.canceled', 'admin.job.retried', 'admin.job.canceled', 'admin.job.deleted')
+def admin_jobs_bulk():
+    """One action on up to 100 jobs: {"action": retry | retry_now | cancel |
+    delete, "ids": [...]}. Each job by the rules of one job; the answer lists
+    the jobs done and the jobs skipped with the reason."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import job_actions
+    from src.utils.request_body import is_int_list
+    data, error = json_object_body()
+    if error:
+        return error
+    action = data.get('action')
+    if action not in job_actions.BULK_ACTIONS:
+        return jsonify(api_error('job_bulk_action_invalid')), 400
+    ids = data.get('ids')
+    if not is_int_list(ids) or not ids or len(ids) > job_actions.BULK_LIMIT:
+        return jsonify(api_error('job_bulk_ids_invalid', limit=job_actions.BULK_LIMIT)), 400
+    try:
+        return _bulk_answer(job_actions.bulk(action, ids, current_user, admin=True))
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Admin bulk job action failed: {describe_error(e)}", exc_info=True)
+        return jsonify(api_error('unexpected_error')), 500
+
+
+@admin_bp.route('/admin/jobs/clear', methods=['POST'])
+@login_required
+@audit.emits('admin.jobs.cleared', 'admin.job.retried')
+def admin_jobs_clear():
+    """The completed or failed jobs of the filtered list, all at once:
+    {"status": completed | failed, "filters": {queue, job_type, user_id, q,
+    since}}. With "action": "retry" (status failed) each one is retried
+    instead, and "temporary_only": true limits that to the failures after a
+    temporary error."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs, job_actions
+    from dataclasses import replace
+    data, error = json_object_body()
+    if error:
+        return error
+    status = data.get('status')
+    action = data.get('action', 'clear')
+    if status not in job_actions.CLEARABLE or action not in ('clear', 'retry') \
+            or (action == 'retry' and status != 'failed'):
+        return jsonify(api_error('job_clear_status_invalid')), 400
+    temporary_only, flag_error = bool_field(data, 'temporary_only', False, 'invalid_boolean_flag')
+    if flag_error:
+        return flag_error
+    raw = data.get('filters')
+    filters = admin_jobs.parse_filters(raw if isinstance(raw, dict) else {})
+    filters = replace(filters, status=status)
+    condition = admin_jobs.condition(filters)
+    if temporary_only and action == 'retry':
+        condition = db.and_(condition, ProcessingJob.retry_count >= admin_jobs.max_attempts())
+    used = [name for name in filters.used() if name != 'status']
+    try:
+        if action == 'retry':
+            return _bulk_answer(job_actions.retry_matching(current_user, condition, admin=True, filters=used,
+                                                           temporary_only=temporary_only))
+        count = job_actions.clear(current_user, status, condition, admin=True, filters=used)
+        return jsonify({'success': True, 'count': count})
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Admin clear of {status} jobs failed: {describe_error(e)}", exc_info=True)
+        return jsonify(api_error('unexpected_error')), 500
+
+
 # --- Token Usage Stats ---
+
+def _month_rows(kind):
+    """(user, usage of the kind this month) for every user, by id."""
+    users = User.query.order_by(User.id).all()
+    summaries = budget_owner.usage_summaries(users)
+    return [(u, summaries[u.id][kind]) for u in users]
+
+
+def _budget_counts(kind):
+    """How many users used some of the kind this month, are at the warning
+    level or past it, and have used their budget up."""
+    rows = [t for _u, t in _month_rows(kind)]
+    return {
+        'user_count_with_usage': sum(1 for t in rows if t['used'] > 0),
+        'users_over_80_percent': sum(1 for t in rows if t['level'] is not None),
+        'users_at_100_percent': sum(1 for t in rows if t['level'] == budget_owner.LEVEL_EXCEEDED),
+    }
+
 
 @admin_bp.route('/admin/token-stats', methods=['GET'])
 @login_required
@@ -927,8 +1403,7 @@ def admin_get_token_stats():
 
     try:
         from src.models import TokenUsage
-        from sqlalchemy import func, extract
-        from datetime import date
+        from sqlalchemy import func
 
         # Get today's usage (already split into llm_/embedding_ buckets)
         today_usage = token_tracker.get_today_usage()
@@ -941,12 +1416,9 @@ def admin_get_token_stats():
             'embedding_tokens': 0, 'embedding_cost': 0,
         }
 
-        # Get per-user stats for current month
-        user_stats = token_tracker.get_user_stats()
-
         # Per-operation breakdown for the current month so the UI can show
         # how the total splits across summarization, chat, embedding, etc.
-        today = date.today()
+        month_start, next_month = budget_owner.month_bounds()
         op_rows = db.session.query(
             TokenUsage.operation_type,
             func.sum(TokenUsage.total_tokens).label('tokens'),
@@ -955,8 +1427,7 @@ def admin_get_token_stats():
             func.sum(TokenUsage.cached_tokens).label('cached_tokens'),
             func.sum(TokenUsage.cache_write_tokens).label('cache_write_tokens'),
         ).filter(
-            extract('year', TokenUsage.date) == today.year,
-            extract('month', TokenUsage.date) == today.month,
+            TokenUsage.date >= month_start, TokenUsage.date < next_month,
         ).group_by(TokenUsage.operation_type).all()
         by_operation = [
             {
@@ -986,28 +1457,27 @@ def admin_get_token_stats():
                 'cache_write_tokens': current_month.get('cache_write_tokens', 0),
                 'by_operation': by_operation,
             },
-            'user_count_with_usage': len([u for u in user_stats if u['current_usage'] > 0]),
-            'users_over_80_percent': len([u for u in user_stats if u['percentage'] >= 80]),
-            'users_at_100_percent': len([u for u in user_stats if u['percentage'] >= 100])
+            **_budget_counts(budget_owner.TOKENS),
         })
 
     except Exception as e:
         current_app.logger.error(f"Error getting token stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
-@admin_bp.route('/admin/token-stats/daily', methods=['GET'])
-@login_required
-def admin_get_daily_token_stats():
-    """Get daily token usage for charts (last 30 days)."""
+def _daily_usage_stats_response(tracker, label):
+    """The common admin answer for daily charts of a usage tracker."""
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
 
     try:
+        arg_error = id_args_error(('user_id',)) or int_args_error({'days': (1, 3650)})
+        if arg_error:
+            return arg_error
         days = request.args.get('days', 30, type=int)
         user_id = request.args.get('user_id', type=int)
 
-        daily_stats = token_tracker.get_daily_stats(days=days, user_id=user_id)
+        daily_stats = tracker.get_daily_stats(days=days, user_id=user_id)
 
         return jsonify({
             'stats': daily_stats,
@@ -1015,21 +1485,22 @@ def admin_get_daily_token_stats():
         })
 
     except Exception as e:
-        current_app.logger.error(f"Error getting daily token stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        current_app.logger.error(f"Error getting daily {label} stats: {e}")
+        return internal_error(e)
 
 
-@admin_bp.route('/admin/token-stats/monthly', methods=['GET'])
-@login_required
-def admin_get_monthly_token_stats():
-    """Get monthly token usage for charts (last 12 months)."""
+def _monthly_usage_stats_response(tracker, label):
+    """The common admin answer for monthly charts of a usage tracker."""
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
 
     try:
+        arg_error = int_args_error({'months': (1, 1200)})
+        if arg_error:
+            return arg_error
         months = request.args.get('months', 12, type=int)
 
-        monthly_stats = token_tracker.get_monthly_stats(months=months)
+        monthly_stats = tracker.get_monthly_stats(months=months)
 
         return jsonify({
             'stats': monthly_stats,
@@ -1037,8 +1508,22 @@ def admin_get_monthly_token_stats():
         })
 
     except Exception as e:
-        current_app.logger.error(f"Error getting monthly token stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        current_app.logger.error(f"Error getting monthly {label} stats: {e}")
+        return internal_error(e)
+
+
+@admin_bp.route('/admin/token-stats/daily', methods=['GET'])
+@login_required
+def admin_get_daily_token_stats():
+    """Get daily token usage for charts (last 30 days)."""
+    return _daily_usage_stats_response(token_tracker, 'token')
+
+
+@admin_bp.route('/admin/token-stats/monthly', methods=['GET'])
+@login_required
+def admin_get_monthly_token_stats():
+    """Get monthly token usage for charts (last 12 months)."""
+    return _monthly_usage_stats_response(token_tracker, 'token')
 
 
 @admin_bp.route('/admin/token-stats/users', methods=['GET'])
@@ -1049,15 +1534,14 @@ def admin_get_user_token_stats():
         return jsonify(api_error('unauthorized')), 403
 
     try:
-        user_stats = token_tracker.get_user_stats()
-
-        return jsonify({
-            'users': user_stats
-        })
+        return jsonify({'users': [
+            {'user_id': u.id, 'username': u.username, 'monthly_budget': t['limit'],
+             'current_usage': t['used'], 'cost': t['cost'], 'percentage': t['percentage']}
+            for u, t in _month_rows(budget_owner.TOKENS)]})
 
     except Exception as e:
         current_app.logger.error(f"Error getting user token stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 # --- Transcription Usage Stats ---
@@ -1078,9 +1562,6 @@ def admin_get_transcription_stats():
         monthly_stats = transcription_tracker.get_monthly_stats(months=1)
         current_month = monthly_stats[-1] if monthly_stats else {'seconds': 0, 'minutes': 0, 'cost': 0}
 
-        # Get per-user stats for current month
-        user_stats = transcription_tracker.get_user_stats()
-
         # Calculate totals
         total_monthly_seconds = current_month.get('seconds', 0)
         total_monthly_cost = current_month.get('cost', 0)
@@ -1092,59 +1573,26 @@ def admin_get_transcription_stats():
                 'minutes': total_monthly_seconds // 60,
                 'cost': total_monthly_cost
             },
-            'user_count_with_usage': len([u for u in user_stats if u['current_usage_seconds'] > 0]),
-            'users_over_80_percent': len([u for u in user_stats if u['percentage'] >= 80]),
-            'users_at_100_percent': len([u for u in user_stats if u['percentage'] >= 100])
+            **_budget_counts(budget_owner.TRANSCRIPTION),
         })
 
     except Exception as e:
         current_app.logger.error(f"Error getting transcription stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 @admin_bp.route('/admin/transcription-stats/daily', methods=['GET'])
 @login_required
 def admin_get_daily_transcription_stats():
     """Get daily transcription usage for charts (last 30 days)."""
-    if not current_user.is_admin:
-        return jsonify(api_error('unauthorized')), 403
-
-    try:
-        days = request.args.get('days', 30, type=int)
-        user_id = request.args.get('user_id', type=int)
-
-        daily_stats = transcription_tracker.get_daily_stats(days=days, user_id=user_id)
-
-        return jsonify({
-            'stats': daily_stats,
-            'days': days
-        })
-
-    except Exception as e:
-        current_app.logger.error(f"Error getting daily transcription stats: {e}")
-        return jsonify({'error': str(e)}), 500
+    return _daily_usage_stats_response(transcription_tracker, 'transcription')
 
 
 @admin_bp.route('/admin/transcription-stats/monthly', methods=['GET'])
 @login_required
 def admin_get_monthly_transcription_stats():
     """Get monthly transcription usage for charts (last 12 months)."""
-    if not current_user.is_admin:
-        return jsonify(api_error('unauthorized')), 403
-
-    try:
-        months = request.args.get('months', 12, type=int)
-
-        monthly_stats = transcription_tracker.get_monthly_stats(months=months)
-
-        return jsonify({
-            'stats': monthly_stats,
-            'months': months
-        })
-
-    except Exception as e:
-        current_app.logger.error(f"Error getting monthly transcription stats: {e}")
-        return jsonify({'error': str(e)}), 500
+    return _monthly_usage_stats_response(transcription_tracker, 'transcription')
 
 
 @admin_bp.route('/admin/transcription-stats/users', methods=['GET'])
@@ -1155,15 +1603,16 @@ def admin_get_user_transcription_stats():
         return jsonify(api_error('unauthorized')), 403
 
     try:
-        user_stats = transcription_tracker.get_user_stats()
-
-        return jsonify({
-            'users': user_stats
-        })
+        return jsonify({'users': [
+            {'user_id': u.id, 'username': u.username,
+             'monthly_budget_seconds': t['limit'], 'monthly_budget_minutes': t['limit_minutes'],
+             'current_usage_seconds': t['used'], 'current_usage_minutes': t['used_minutes'],
+             'cost': t['cost'], 'percentage': t['percentage']}
+            for u, t in _month_rows(budget_owner.TRANSCRIPTION)]})
 
     except Exception as e:
         current_app.logger.error(f"Error getting user transcription stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 # --- Transcript Template Routes ---
@@ -1190,7 +1639,10 @@ def admin_set_llm_temperatures():
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
     from src.services.llm_settings import TEMPERATURES, parse_temperature, setting_key, temperatures_status
-    values = (request.get_json(silent=True) or {}).get('values')
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
+    values = data.get('values')
     if not isinstance(values, dict) or not values:
         return jsonify(api_error('invalid_temperature_values')), 400
     unknown = [k for k in values if k not in TEMPERATURES]
@@ -1226,18 +1678,22 @@ def admin_get_settings():
         return jsonify(api_error('unauthorized')), 403
     
     from sqlalchemy import func
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_backed_display_value
+    from src.utils import system_settings
     settings = SystemSetting.query.order_by(func.lower(SystemSetting.key)).all()
     result = []
     for setting in settings:
+        if not system_settings.admin_listed(setting.key):
+            # Secret, or managed by its own API (LLM and ASR configuration).
+            continue
         data = setting.to_dict()
-        if setting.key in ENV_BACKED_SETTINGS:
+        if system_settings.is_hot(setting.key):
             data['env_backed'] = True
-            if setting.value is None:
+            data['setting_type'] = system_settings.setting(setting.key).type
+            if system_settings.saved_value(setting.key) is None:
                 # No value saved: the value from .env applies.
-                data['value'] = env_backed_display_value(setting.key)
+                data['value'] = system_settings.display_value(setting.key)
                 data['source'] = 'env'
-                if setting.key == 'user_search_scope':
+                if setting.key == 'user_search_scope' and not data['value']:
                     # Unset in .env as well, it follows show_usernames_in_ui.
                     from src.services import user_lookup
                     data['value'] = user_lookup.default_search_scope()
@@ -1253,7 +1709,9 @@ def admin_update_setting():
     if not current_user.is_admin:
         return jsonify(api_error('unauthorized')), 403
     
-    data = request.json
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     if not data:
         return jsonify(api_error('no_data_provided')), 400
     
@@ -1264,22 +1722,67 @@ def admin_update_setting():
     
     if not key:
         return jsonify(api_error('setting_key_required')), 400
-    
-    # An empty value for a setting that falls back to .env clears the saved
-    # value, so the .env value applies again (#567).
-    from src.utils.system_settings import ENV_BACKED_SETTINGS
+    # The key, type and description are strings (#687)
+    for field, field_value in (('key', key), ('setting_type', setting_type), ('description', description)):
+        if field_value is not None and not isinstance(field_value, str):
+            return jsonify(api_error('field_must_be_string', field=field)), 400
+
+    from src.utils import system_settings
+    managed = system_settings.managed_error(key)
+    if managed:
+        return jsonify(api_error(managed)), 400
+    hot = system_settings.is_hot(key)
     # The stored value before the change, for the audit row.
     existing_row = SystemSetting.query.filter_by(key=key).first()
     old_value = existing_row.value if existing_row is not None else None
-    if key in ENV_BACKED_SETTINGS and (value is None or (isinstance(value, str) and not value.strip())):
+    # A default for user settings (#584). With apply_to_existing, the accounts
+    # that still have the previous default get the new one in this request;
+    # without it (the default), only new accounts do.
+    from src.services import user_defaults
+    user_default = user_defaults.get(key)
+    apply_to_existing = user_default is not None and data.get('apply_to_existing') is True
+    old_default = user_default.current() if user_default else None
+
+    def _save_user_default(new_default):
+        """Update the accounts on the previous default when asked, and add the
+        audit row. Returns the number of accounts updated."""
+        updated = (user_defaults.apply_to_existing(user_default, old_default, new_default)
+                   if apply_to_existing else 0)
+        audit.setting_changed(key, old_default, new_default, users_updated=updated)
+        return updated
+
+    # An empty value for a hot setting clears the saved value, so the .env
+    # value applies again (#567).
+    if hot and (value is None or (isinstance(value, str) and not value.strip())):
         try:
-            audit.setting_changed(key, old_value, None)
-            setting = SystemSetting.set_setting(key, None, description, ENV_BACKED_SETTINGS[key][2])
+            if user_default:
+                users_updated = _save_user_default(user_default.fallback())
+            else:
+                audit.setting_changed(key, old_value, None)
+            setting = system_settings.save(key, None, description)
+            if user_default:
+                return jsonify({**setting.to_dict(), 'users_updated': users_updated})
             return jsonify(setting.to_dict())
         except Exception as e:
             db.session.rollback()
             current_app.logger.error(f"Error clearing setting {key}: {e}")
-            return jsonify({'error': str(e)}), 500
+            return internal_error(e)
+
+    if user_default:
+        try:
+            value = user_default.clean(value)
+        except ValueError:
+            return jsonify(api_error(user_default.error_code, **user_default.error_params())), 400
+        setting_type = user_default.setting_type
+    elif hot:
+        # The declared type wins over the one in the request, and the value
+        # is stored as the readers parse it ('true' or 'false' for a switch).
+        try:
+            value = system_settings.clean(key, value)
+        except system_settings.SettingValueError as error:
+            return jsonify(api_error(error.code, **error.params)), 400
+    if hot:
+        setting_type = system_settings.setting(key).type
 
     # Validate setting type
     valid_types = ['string', 'integer', 'boolean', 'float']
@@ -1301,41 +1804,6 @@ def admin_update_setting():
         if value not in ['true', 'false', '1', '0', 'yes', 'no', True, False, 1, 0]:
             return jsonify(api_error('invalid_boolean_value')), 400
     
-    if key == 'default_timezone':
-        from src.utils.timezones import is_valid_timezone
-        if not is_valid_timezone(value):
-            return jsonify(api_error('invalid_timezone_value')), 400
-
-    if key == 'default_ui_theme':
-        from src.config import ui_themes
-        if not ui_themes.is_valid_new_user_theme(str(value).strip().lower()):
-            return jsonify(api_error('invalid_default_ui_theme',
-                                     themes=', '.join(t.id for t in ui_themes.available_themes()))), 400
-        value = str(value).strip().lower()
-    if key == 'default_color_scheme':
-        from src.config import ui_themes
-        if not ui_themes.is_valid_color_scheme(str(value).strip().lower()):
-            return jsonify(api_error('invalid_default_color_scheme',
-                                     schemes=', '.join(ui_themes.COLOR_SCHEMES))), 400
-        value = str(value).strip().lower()
-    if key == 'default_audio_player_position':
-        from src.config import ui_themes
-        if not ui_themes.is_valid_audio_player_position(str(value).strip().lower()):
-            return jsonify(api_error('invalid_default_audio_player_position',
-                                     positions=', '.join(ui_themes.AUDIO_PLAYER_POSITIONS))), 400
-        value = str(value).strip().lower()
-
-    if key == 'deletion_mode':
-        if value not in ('audio_only', 'full_recording'):
-            return jsonify(api_error('invalid_deletion_mode_value')), 400
-
-    if key == 'user_search_scope':
-        from src.services import user_lookup
-        value = str(value).strip().lower()
-        if value not in user_lookup.SCOPES:
-            return jsonify(api_error('invalid_user_search_scope', scopes=', '.join(user_lookup.SCOPES))), 400
-        setting_type = 'string'
-
     from src.auth.permissions import MODES as PERMISSION_MODES, permission_for_setting
     if permission_for_setting(key):
         value = str(value or '').strip().lower()
@@ -1344,7 +1812,10 @@ def admin_update_setting():
         setting_type = 'string'
 
     try:
-        audit.setting_changed(key, old_value, value)
+        if user_default:
+            users_updated = _save_user_default(value)
+        else:
+            audit.setting_changed(key, old_value, value)
         setting = SystemSetting.set_setting(key, value, description, setting_type)
 
         # Recompute the Werkzeug ceiling whenever either upload limit
@@ -1365,11 +1836,342 @@ def admin_update_setting():
             except (ValueError, TypeError):
                 pass
 
+        if user_default:
+            return jsonify({**setting.to_dict(), 'users_updated': users_updated})
         return jsonify(setting.to_dict())
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error updating setting {key}: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
+
+
+# --- LLM models and role assignments ----------------------------------------
+
+
+class _LLMBodyError(Exception):
+    """A request body that is missing, malformed or not an object."""
+
+    def __init__(self, response):
+        super().__init__('unusable request body')
+        self.response = response
+
+
+def _llm_payload(optional=False):
+    """The JSON object body of a request (#661).
+
+    Parsed strictly: a malformed body, a content type other than JSON or a
+    value that is not an object is a 400 or 415 with an error code, never an
+    empty object that would revert a role. With optional=True a request
+    without a body reads as {}.
+    """
+    payload, error = json_object_body(optional=optional)
+    if error:
+        raise _LLMBodyError(error)
+    return payload
+
+
+def _llm_role_or_error(role):
+    """The canonical role name, or a ready 400 response."""
+    try:
+        return llm_config.normalize_role(role), None
+    except llm_config.LLMConfigError as error:
+        return None, _llm_error_response(error)
+
+
+def _llm_error_response(error):
+    """The response for a rejected LLM model or assignment change."""
+    if isinstance(error, _LLMBodyError):
+        return error.response
+    body = api_error(error.code, **error.params)
+    if isinstance(error, llm_config.LLMModelNotFound):
+        return jsonify(body), 404
+    if isinstance(error, llm_config.LLMModelInUse):
+        return jsonify({**body, 'roles': list(error.roles)}), 409
+    return jsonify(body), 400
+
+
+def _llm_roles_response():
+    """The assignments and the effective configuration of every role.
+
+    A stored id that no longer matches a configured model reads as
+    unassigned, exactly as it resolves, so the UI never selects an option
+    that is not in the list.
+    """
+    document = llm_config.load_document()
+    model_ids = {model['id'] for model in document['models']}
+    assignments = {
+        role: (model_id if model_id in model_ids else None)
+        for role, model_id in document['assignments'].items()
+    }
+    return {
+        'assignments': assignments,
+        'roles': {role: llm_config.public_config(role) for role in llm_config.ROLES},
+    }
+
+
+def _ask_provider_for_models(base_url, api_key):
+    """The models the provider lists at {base_url}/models."""
+    headers = {'Accept': 'application/json'}
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    response = httpx.get(f'{base_url}/models', headers=headers, timeout=20.0)
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict):
+        raise TypeError('the answer is not a JSON object')
+    return [
+        {'id': model['id'], 'owned_by': model.get('owned_by')}
+        for model in (body.get('data') or [])
+        if isinstance(model, dict) and model.get('id')
+    ]
+
+
+def _llm_discovery_failure(base_url, error):
+    """A 502 that says why the provider could not be reached."""
+    if isinstance(error, httpx.HTTPStatusError):
+        body = api_error('llm_provider_http_error',
+                         status=error.response.status_code, url=f'{base_url}/models')
+    elif isinstance(error, httpx.TimeoutException):
+        body = api_error('llm_provider_timeout', url=base_url)
+    elif isinstance(error, httpx.ConnectError):
+        body = api_error('llm_provider_unreachable', url=base_url)
+    else:
+        body = api_error('llm_provider_unexpected_answer', detail=error)
+    return jsonify({**body, 'success': False}), 502
+
+
+_PROBE_FIELDS = frozenset({'base_url', 'api_key', 'model_id'})
+
+
+def _probe_target(payload):
+    """The provider URL and key a discovery or test request describes.
+
+    A saved model may be given as the base; a masked or empty key then keeps
+    its stored secret, so a test does not ask for the key again. The stored
+    key goes only to the base URL it was saved with: for another URL, only a
+    key entered now is sent.
+    """
+    unknown = sorted(payload.keys() - _PROBE_FIELDS)
+    if unknown:
+        raise llm_config.LLMConfigError(
+            f"Unknown field(s): {', '.join(unknown)}",
+            'llm_unknown_fields', fields=', '.join(unknown))
+    model_id = payload.get('model_id')
+    if model_id is not None and (not isinstance(model_id, str) or not model_id.strip()):
+        raise llm_config.LLMConfigError('model_id must be the id of a configured model',
+                                        'llm_invalid_model_id')
+    saved_url, saved_key = llm_config.saved_connection(model_id.strip()) if model_id else ('', '')
+    base_url = payload.get('base_url')
+    if base_url is None or (isinstance(base_url, str) and not base_url.strip()):
+        base_url = saved_url
+    base_url = llm_config.normalize_base_url(base_url)
+    if base_url != saved_url:
+        api_key = llm_config.new_key(payload.get('api_key'), saved_key)
+    else:
+        api_key = llm_config.merge_api_key(payload.get('api_key'), saved_key)
+    return base_url, api_key
+
+
+def _probe_response(payload):
+    """Ask the provider for its models and answer with the list or an error."""
+    try:
+        base_url, api_key = _probe_target(payload)
+    except llm_config.LLMConfigError as error:
+        return _llm_error_response(error)
+
+    try:
+        models = _ask_provider_for_models(base_url, api_key)
+    except httpx.HTTPError as error:
+        return _llm_discovery_failure(base_url, error)
+    except (TypeError, ValueError) as error:
+        return jsonify({**api_error('llm_provider_unexpected_answer', detail=error),
+                        'success': False}), 502
+    return jsonify({'success': True, 'models': models})
+
+
+@admin_bp.route('/admin/llm-config', methods=['GET'])
+@login_required
+def admin_get_llm_config():
+    """The configured models, their assignments and each role in effect.
+
+    API keys are write-only: a stored key reads as the mask, in the models
+    and in the roles alike (#661).
+    """
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    return jsonify({
+        'models': llm_config.list_models(),
+        'masked_api_key': llm_config.MASKED_API_KEY,
+        'model_limit': llm_config.MAX_MODELS,
+        **_llm_roles_response(),
+    })
+
+
+@admin_bp.route('/admin/llm-config/models', methods=['POST'])
+@login_required
+def admin_create_llm_model():
+    """Add a configured model."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    try:
+        result = llm_config.create_model(_llm_payload())
+    except (llm_config.LLMConfigError, _LLMBodyError) as error:
+        db.session.rollback()
+        return _llm_error_response(error)
+
+    audit.llm_model_created(result.model['id'], result.changed_fields)
+    db.session.commit()
+    return jsonify({'success': True, 'model': result.model}), 201
+
+
+@admin_bp.route('/admin/llm-config/models/<model_id>', methods=['POST'])
+@login_required
+def admin_update_llm_model(model_id):
+    """Change a configured model. Omitted fields keep their value."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    try:
+        result = llm_config.update_model(model_id, _llm_payload())
+    except (llm_config.LLMConfigError, _LLMBodyError) as error:
+        db.session.rollback()
+        return _llm_error_response(error)
+
+    if result.changed_fields:
+        audit.llm_model_changed(model_id, result.changed_fields)
+    db.session.commit()
+    return jsonify({'success': True, 'model': result.model})
+
+
+@admin_bp.route('/admin/llm-config/models/<model_id>', methods=['DELETE'])
+@login_required
+def admin_delete_llm_model(model_id):
+    """Delete a model that no role uses."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    try:
+        removed = llm_config.delete_model(model_id)
+    except llm_config.LLMConfigError as error:
+        db.session.rollback()
+        return _llm_error_response(error)
+
+    audit.llm_model_deleted(removed['id'])
+    db.session.commit()
+    return jsonify({'success': True})
+
+
+@admin_bp.route('/admin/llm-config/assignments/<role>', methods=['POST'])
+@login_required
+def admin_assign_llm_model(role):
+    """Assign a model to a role, or revert it to the environment with null."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    role, error = _llm_role_or_error(role)
+    if error:
+        return error
+
+    try:
+        payload = _llm_payload()
+        # model_id is required: null returns the role to the environment, so
+        # a body without it must not read as that choice.
+        if 'model_id' not in payload:
+            raise llm_config.LLMConfigError('model_id is required',
+                                            'missing_required_field', field='model_id')
+        change = llm_config.assign_model(role, payload['model_id'])
+    except (llm_config.LLMConfigError, _LLMBodyError) as error:
+        db.session.rollback()
+        return _llm_error_response(error)
+
+    if change.old != change.new:
+        if change.new is None:
+            audit.llm_role_reverted(change.role, change.old)
+        else:
+            audit.llm_role_assigned(change.role, change.new, change.old)
+    db.session.commit()
+    return jsonify({'success': True, **_llm_roles_response()})
+
+
+@admin_bp.route('/admin/llm-config/assignments/<role>', methods=['DELETE'])
+@login_required
+def admin_revert_llm_assignment(role):
+    """Return a role to its environment configuration."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    role, error = _llm_role_or_error(role)
+    if error:
+        return error
+
+    change = llm_config.clear_assignment(role)
+    if change.old is not None:
+        audit.llm_role_reverted(role, change.old)
+    db.session.commit()
+    return jsonify({'success': True, **_llm_roles_response()})
+
+
+@admin_bp.route('/admin/llm-config/test', methods=['POST'])
+@login_required
+def admin_probe_llm_configuration():
+    """Discover or test a provider with the values of a form, nothing saved."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    try:
+        payload = _llm_payload(optional=True)
+    except _LLMBodyError as error:
+        return _llm_error_response(error)
+    return _probe_response(payload)
+
+
+@admin_bp.route('/admin/llm-config/models/<model_id>/test', methods=['POST'])
+@login_required
+def admin_test_llm_model(model_id):
+    """Test a saved model, with optional base_url and api_key overrides."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+
+    try:
+        payload = _llm_payload(optional=True)
+        unsupported_fields = sorted(payload.keys() - {'base_url', 'api_key'})
+        if unsupported_fields:
+            fields = ', '.join(unsupported_fields)
+            raise llm_config.LLMConfigError(
+                f'Unsupported model test override field(s): {fields}',
+                'llm_unknown_fields', fields=fields)
+        llm_config.get_model(model_id)
+    except (llm_config.LLMConfigError, _LLMBodyError) as error:
+        return _llm_error_response(error)
+    payload['model_id'] = model_id
+    return _probe_response(payload)
+
+
+@admin_bp.route('/admin/user-defaults', methods=['GET'])
+@login_required
+def admin_user_defaults():
+    """The defaults for user settings (#584), with the value in effect."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import user_defaults
+    return jsonify({'defaults': user_defaults.describe()})
+
+
+@admin_bp.route('/admin/user-defaults/<key>/accounts', methods=['GET'])
+@login_required
+def admin_user_default_accounts(key):
+    """The number of accounts that still have the default in effect. The
+    admin page asks before a default is changed (#584)."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import user_defaults
+    user_default = user_defaults.get(key)
+    if user_default is None:
+        return jsonify(api_error('unknown_user_default')), 404
+    value = user_default.current()
+    return jsonify({'key': key, 'value': value, 'count': user_defaults.accounts_on(user_default, value)})
 
 # --- Configuration API ---
 
@@ -1392,7 +2194,7 @@ def run_auto_deletion():
         return jsonify(stats)
     except Exception as e:
         current_app.logger.error(f"Error running auto-deletion: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -1457,7 +2259,7 @@ def get_auto_deletion_stats():
         return jsonify(stats)
     except Exception as e:
         current_app.logger.error(f"Error fetching auto-deletion stats: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -1524,7 +2326,7 @@ def migrate_existing_recordings_api():
         
     except Exception as e:
         current_app.logger.error(f"Error in migration API: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 # --- Auto-Processing File Monitor Integration ---
@@ -1538,7 +2340,7 @@ def admin_get_auto_process_status():
         return jsonify(api_error('unauthorized')), 403
     
     try:
-        _, _, get_file_monitor_status = get_file_monitor_functions()
+        _, _, get_file_monitor_status = get_file_monitor_functions(current_app._get_current_object())
         status = get_file_monitor_status()
         
         # Add configuration info
@@ -1557,7 +2359,7 @@ def admin_get_auto_process_status():
         
     except Exception as e:
         current_app.logger.error(f"Error getting auto-process status: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -1569,12 +2371,12 @@ def admin_start_auto_process():
         return jsonify(api_error('unauthorized')), 403
     
     try:
-        start_file_monitor, _, _ = get_file_monitor_functions()
+        start_file_monitor, _, _ = get_file_monitor_functions(current_app._get_current_object())
         start_file_monitor()
         return jsonify({'success': True, 'message': translate('server.apiMessage.autoProcessingStarted')})
     except Exception as e:
         current_app.logger.error(f"Error starting auto-process: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -1586,12 +2388,12 @@ def admin_stop_auto_process():
         return jsonify(api_error('unauthorized')), 403
     
     try:
-        _, stop_file_monitor, _ = get_file_monitor_functions()
+        _, stop_file_monitor, _ = get_file_monitor_functions(current_app._get_current_object())
         stop_file_monitor()
         return jsonify({'success': True, 'message': translate('server.apiMessage.autoProcessingStopped')})
     except Exception as e:
         current_app.logger.error(f"Error stopping auto-process: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -1603,7 +2405,9 @@ def admin_update_auto_process_config():
         return jsonify(api_error('unauthorized')), 403
     
     try:
-        data = request.json
+        data, body_error = json_object_body()
+        if body_error:
+            return body_error
         if not data:
             return jsonify(api_error('no_configuration_data')), 400
         
@@ -1617,7 +2421,7 @@ def admin_update_auto_process_config():
         
     except Exception as e:
         current_app.logger.error(f"Error updating auto-process config: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -1653,157 +2457,8 @@ def admin_trigger_auto_process():
 
     except Exception as e:
         current_app.logger.error(f"Error triggering auto-process scan: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
-
-
-@admin_bp.route('/admin/transcription/discover-models', methods=['GET'])
-@login_required
-def admin_discover_transcription_models():
-    """Probe the active transcription connector's /v1/models endpoint.
-
-    Used by the admin UI to populate a "models available on this provider"
-    list when curating which models users can pick from. Returns a list of
-    {id, label, owned_by} dicts. Empty list if the connector does not
-    implement list_models() or the upstream is unreachable.
-    """
-    if not current_user.is_admin:
-        return jsonify(api_error('unauthorized')), 403
-
-    try:
-        from src.services.transcription import get_registry
-        registry = get_registry()
-        connector = registry.get_active_connector()
-        if not connector:
-            return jsonify(api_error('no_transcription_connector')), 503
-
-        connector_name = registry.get_active_connector_name()
-        try:
-            models = connector.list_models()
-        except NotImplementedError:
-            return jsonify({
-                'connector': connector_name,
-                'supported': False,
-                'models': [],
-                'message': translate('server.apiMessage.modelDiscoveryUnsupported', connector=connector_name),
-            })
-
-        return jsonify({
-            'connector': connector_name,
-            'supported': True,
-            'models': models or [],
-        })
-
-    except Exception as e:
-        current_app.logger.error(f"Error discovering transcription models: {e}")
-        return jsonify({'error': str(e)}), 500
-
-
-@admin_bp.route('/admin/transcription/visible-models', methods=['GET'])
-@login_required
-def admin_get_visible_models():
-    """Return the admin-curated list of models exposed in the user dropdown.
-
-    Falls back to the TRANSCRIPTION_MODELS_AVAILABLE env var when no DB
-    setting has been saved yet. The shape matches what /api/config returns
-    so the admin UI can pre-populate its form.
-    """
-    if not current_user.is_admin:
-        return jsonify(api_error('unauthorized')), 403
-
-    try:
-        from src.models import SystemSetting
-        from src.config.app_config import TRANSCRIPTION_MODEL_OPTIONS
-        import json as _json
-
-        raw = SystemSetting.get_setting('transcription_models_visible_json', None)
-        if raw:
-            try:
-                parsed = _json.loads(raw)
-                if isinstance(parsed, list):
-                    return jsonify({
-                        'source': 'database',
-                        'options': parsed,
-                        'default_model': SystemSetting.get_setting('transcription_default_model', None),
-                    })
-            except (ValueError, TypeError):
-                pass
-
-        return jsonify({
-            'source': 'env' if TRANSCRIPTION_MODEL_OPTIONS else 'unset',
-            'options': TRANSCRIPTION_MODEL_OPTIONS,
-            'default_model': None,
-        })
-
-    except Exception as e:
-        current_app.logger.error(f"Error reading visible transcription models: {e}")
-        return jsonify({'error': str(e)}), 500
-
-
-@admin_bp.route('/admin/transcription/visible-models', methods=['POST'])
-@login_required
-def admin_save_visible_models():
-    """Save the admin-curated list of user-facing transcription models.
-
-    Body: { "options": [{"value": "...", "label": "..."}, ...],
-            "default_model": "..." | null }
-    """
-    if not current_user.is_admin:
-        return jsonify(api_error('unauthorized')), 403
-
-    try:
-        from src.models import SystemSetting
-        import json as _json
-
-        data = request.json or {}
-        options = data.get('options', [])
-        if not isinstance(options, list):
-            return jsonify(api_error('invalid_options_list')), 400
-
-        # Normalise each option into {value, label}.
-        normalised = []
-        for opt in options:
-            if isinstance(opt, str):
-                normalised.append({'value': opt, 'label': opt})
-            elif isinstance(opt, dict) and opt.get('value'):
-                normalised.append({
-                    'value': str(opt['value']).strip(),
-                    'label': str(opt.get('label') or opt['value']).strip(),
-                })
-
-        audit.setting_changed('transcription_models_visible_json', None, None)
-        audit.setting_changed('transcription_default_model', None, None)
-        SystemSetting.set_setting(
-            key='transcription_models_visible_json',
-            value=_json.dumps(normalised),
-            description='Admin-curated list of transcription models exposed in user dropdowns. Overrides TRANSCRIPTION_MODELS_AVAILABLE env var when set.',
-            setting_type='string',
-        )
-
-        default_model = (data.get('default_model') or '').strip()
-        if default_model:
-            SystemSetting.set_setting(
-                key='transcription_default_model',
-                value=default_model,
-                description='Admin-selected default transcription model. Used when no per-upload, tag, or folder override is set.',
-                setting_type='string',
-            )
-        else:
-            existing = SystemSetting.query.filter_by(key='transcription_default_model').first()
-            if existing:
-                db.session.delete(existing)
-                db.session.commit()
-
-        return jsonify({
-            'success': True,
-            'options': normalised,
-            'default_model': default_model or None,
-        })
-
-    except Exception as e:
-        current_app.logger.error(f"Error saving visible transcription models: {e}")
-        db.session.rollback()
-        return jsonify({'error': str(e)}), 500
 
 
 @admin_bp.route('/admin/inquire/process-recordings', methods=['POST'])
@@ -1827,10 +2482,23 @@ def admin_process_recordings_for_inquire():
         return jsonify(api_error('unauthorized')), 403
 
     try:
-        data = request.json or {}
-        batch_size = int(data.get('batch_size', 10) or 10)
+        # A body is required, as before ({} for the defaults)
+        data, body_error = json_object_body()
+        if body_error:
+            return body_error
+        # Whole numbers and a flag, checked before any work (#687)
+        batch_size = data.get('batch_size', 10)
+        if batch_size is None:
+            batch_size = 10
+        if not is_int(batch_size) or not 1 <= batch_size <= 1000:
+            return jsonify(api_error('field_out_of_range', field='batch_size', min=1, max=1000)), 400
         max_recordings = data.get('max_recordings', None)
-        force = bool(data.get('force', False))
+        if max_recordings is not None and (not is_int(max_recordings) or not 1 <= max_recordings <= DB_INT_MAX):
+            return jsonify(api_error('field_out_of_range', field='max_recordings', min=1, max=DB_INT_MAX)), 400
+        flags, flag_error = flag_fields(data, ('force',))
+        if flag_error:
+            return flag_error
+        force = flags.get('force', False)
 
         if force:
             # Re-embed every recording that has a usable transcription, plus
@@ -1992,7 +2660,7 @@ def admin_process_recordings_for_inquire():
     except Exception as e:
         current_app.logger.error(f"Error in admin process recordings endpoint: {e}")
         db.session.rollback()
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 
 
@@ -2083,7 +2751,7 @@ def admin_inquire_status():
 
     except Exception as e:
         current_app.logger.error(f"Error getting inquire status: {e}")
-        return jsonify({'error': str(e)}), 500
+        return internal_error(e)
 
 # --- Group Management API (Admin Only) ---
 
@@ -2141,12 +2809,297 @@ def admin_voice_embedding_rebaseline():
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "GLOBAL_RETENTION_DAYS": ('global_retention_days', 'GLOBAL_RETENTION_DAYS', 0),
-    "DELETION_MODE": ('deletion_mode', 'DELETION_MODE', 'full_recording'),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_INTERNAL_SHARING',
+    'ENABLE_AUTO_DELETION',
+    'GLOBAL_RETENTION_DAYS',
+    'DELETION_MODE',
+)
+
+
+# --- ASR (transcription) models ---------------------------------------------
+
+
+class _ASRBodyError(Exception):
+    """A request body that cannot be read, with its ready response."""
+
+    def __init__(self, response):
+        super().__init__('unusable request body')
+        self.response = response
+
+
+def _asr_payload(optional=False):
+    """The JSON object body of a request, parsed strictly.
+
+    A malformed body, a content type other than JSON or a value that is not an
+    object is a 400 or 415 with an error code, never an empty object that would
+    read as a choice. With optional=True a request without a body reads as {}.
+    """
+    payload, error = json_object_body(optional=optional)
+    if error:
+        raise _ASRBodyError(error)
+    return payload
+
+
+def _asr_error_response(error):
+    from src.services import asr_config as _ac
+
+    if isinstance(error, _ASRBodyError):
+        return error.response
+    if isinstance(error, _ac.ASRProfileNotFound):
+        return jsonify(api_error('asr_profile_not_found', profile=error.profile_id)), 404
+    if isinstance(error, _ac.ASRProfileLabelTaken):
+        return jsonify(api_error('asr_profile_label_taken', label=error.label)), 400
+    if isinstance(error, _ac.ASRProfileLimitReached):
+        return jsonify(api_error('asr_profile_limit_reached', limit=error.limit)), 400
+    if isinstance(error, _ac.ASRProfileNotVisible):
+        return jsonify(api_error('asr_profile_not_visible', profile=error.profile_id)), 400
+    body = api_error('invalid_asr_config')
+    body['detail'] = str(error)
+    return jsonify(body), 400
+
+
+def _asr_connectors():
+    from src.services.transcription.registry import get_registry
+
+    return get_registry().list_connectors()
+
+
+def _asr_probe_request():
+    """The ``(profile_id, values)`` pair a test or discovery request names.
+
+    ``values`` is None for a saved profile tested as stored, otherwise the
+    connector and config the modal holds, with the stored config merged by the
+    service so an unchanged secret is not lost.
+    """
+    from src.services import asr_config as _ac
+
+    payload = _asr_payload(optional=True)
+    profile_id = payload.get('profile_id')
+    if profile_id is not None:
+        if not isinstance(profile_id, str) or not profile_id.strip():
+            raise _ac.ASRConfigError('profile_id must be a non-empty string')
+        profile_id = profile_id.strip()
+    values = None
+    if 'connector' in payload or 'config' in payload:
+        config = payload.get('config')
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise _ac.ASRConfigError('config must be a JSON object')
+        values = {'connector': payload.get('connector'), 'config': config}
+    if profile_id is None and values is None:
+        raise _ac.ASRConfigError('profile_id or connector is required')
+    from_environment = payload.get('from_environment', False)
+    if not isinstance(from_environment, bool):
+        raise _ac.ASRConfigError('from_environment must be true or false')
+    return profile_id, values, from_environment
+
+
+def _asr_probe_response(probe):
+    """Render a ProbeResult with the documented status codes."""
+    from src.services.transcription.base import ProbeResult
+
+    assert isinstance(probe, ProbeResult)
+    if not probe.ok:
+        if probe.status is not None:
+            return jsonify({
+                'success': False,
+                'ok': False,
+                'error': 'asr_provider_http_error',
+                'status': probe.status,
+                'detail': probe.message,
+                **({'code': probe.code} if probe.code else {}),
+            }), 502
+        return jsonify({
+            'success': False,
+            'ok': False,
+            'error': 'asr_provider_unreachable',
+            'detail': probe.message or 'The provider did not answer.',
+        }), 502
+    return jsonify({
+        'success': True,
+        'ok': True,
+        'models': probe.models,
+        'message': probe.message or 'Connected.',
+    })
+
+
+def _asr_unsupported_response(error):
+    # No message: the exception text names the connector class, which means
+    # nothing to an admin. The two admin surfaces fall back to their localized
+    # "no connection test" string.
+    return jsonify({
+        'success': True,
+        'ok': False,
+        'unsupported': True,
+    })
+
+
+@admin_bp.route('/admin/asr-config', methods=['GET'])
+@login_required
+def admin_get_asr_config():
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+
+    _ac.ensure_migrated()
+    # The environment profile is not stored: it is the synthetic profile the
+    # connector resolves from the process environment. Its secrets are masked
+    # like a stored profile's; a form started from it sends from_environment
+    # and the server fills them in (#661 convention).
+    return jsonify({
+        'models': _ac.list_models(),
+        'masked_api_key': _ac.MASKED_API_KEY,
+        'model_limit': _ac.MAX_MODELS,
+        'default': _ac.default_profile_id(),
+        'connectors': _asr_connectors(),
+        # None when the environment configures no usable transcription
+        # service: the panel then shows no environment row.
+        'environment': _ac.environment_profile(),
+        # False when a recording without a chosen model has no connector: no
+        # default is marked and the environment configures no service. The
+        # page shows a notice in that state.
+        'configured': _ac.transcription_configured(),
+    })
+
+
+@admin_bp.route('/admin/asr-config/models', methods=['POST'])
+@login_required
+def admin_create_asr_model():
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services import audit
+
+    try:
+        result = _ac.create_profile(_asr_payload())
+    except (_ac.ASRConfigError, _ASRBodyError) as error:
+        db.session.rollback()
+        return _asr_error_response(error)
+    audit.asr_model_created(result.model['id'], result.changed_fields)
+    db.session.commit()
+    return jsonify({'success': True, 'model': result.model}), 201
+
+
+@admin_bp.route('/admin/asr-config/models/<profile_id>', methods=['POST'])
+@login_required
+def admin_update_asr_model(profile_id):
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services import audit
+
+    try:
+        result = _ac.update_profile(profile_id, _asr_payload())
+    except (_ac.ASRConfigError, _ASRBodyError) as error:
+        db.session.rollback()
+        return _asr_error_response(error)
+    if result.changed_fields:
+        audit.asr_model_changed(profile_id, result.changed_fields)
+        db.session.commit()
+    return jsonify({'success': True, 'model': result.model})
+
+
+@admin_bp.route('/admin/asr-config/models/<profile_id>', methods=['DELETE'])
+@login_required
+def admin_delete_asr_model(profile_id):
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services import audit
+
+    try:
+        removed = _ac.delete_profile(profile_id)
+    except _ac.ASRConfigError as error:
+        db.session.rollback()
+        return _asr_error_response(error)
+    audit.asr_model_deleted(removed['id'])
+    db.session.commit()
+    return jsonify({'success': True})
+
+
+@admin_bp.route('/admin/asr-config/default', methods=['POST'])
+@login_required
+def admin_set_asr_default():
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services import audit
+
+    try:
+        payload = _asr_payload()
+        # profile_id is required: null returns to the environment, so a body
+        # without it must not read as that choice.
+        if 'profile_id' not in payload:
+            return jsonify(api_error('missing_required_field', field='profile_id')), 400
+        profile_id = payload['profile_id']
+        if profile_id is not None and not isinstance(profile_id, str):
+            raise _ac.ASRConfigError('profile_id must be a string or null')
+        change = _ac.set_default(profile_id)
+    except (_ac.ASRConfigError, _ASRBodyError) as error:
+        db.session.rollback()
+        return _asr_error_response(error)
+    if change.old != change.new:
+        audit.asr_default_changed(change.old, change.new)
+        db.session.commit()
+    return jsonify({'success': True, 'default': _ac.default_profile_id()})
+
+
+@admin_bp.route('/admin/asr-config/import', methods=['POST'])
+@login_required
+def admin_import_asr_from_environment():
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services import audit
+
+    try:
+        result = _ac.import_from_environment()
+    except _ac.ASRConfigError as error:
+        db.session.rollback()
+        return _asr_error_response(error)
+    if not result.created:
+        # The same profile is already stored: nothing changed, nothing audited.
+        return jsonify({'success': True, 'model': result.model}), 200
+    audit.asr_model_imported(result.model['id'], result.changed_fields)
+    db.session.commit()
+    return jsonify({'success': True, 'model': result.model}), 201
+
+
+@admin_bp.route('/admin/asr-config/test', methods=['POST'])
+@login_required
+def admin_test_asr_config():
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services.transcription.base import ProbeUnsupportedError
+
+    try:
+        profile_id, values, from_environment = _asr_probe_request()
+        probe = _ac.probe_profile(profile_id, values, from_environment)
+    except (_ac.ASRConfigError, _ASRBodyError) as error:
+        return _asr_error_response(error)
+    except ProbeUnsupportedError as error:
+        return _asr_unsupported_response(error)
+    return _asr_probe_response(probe)
+
+
+@admin_bp.route('/admin/asr-config/discover', methods=['POST'])
+@login_required
+def admin_discover_asr_models():
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import asr_config as _ac
+    from src.services.transcription.base import ProbeUnsupportedError
+
+    try:
+        profile_id, values, from_environment = _asr_probe_request()
+        probe = _ac.discover_models(profile_id, values, from_environment)
+    except (_ac.ASRConfigError, _ASRBodyError) as error:
+        return _asr_error_response(error)
+    except ProbeUnsupportedError as error:
+        return _asr_unsupported_response(error)
+    return _asr_probe_response(probe)

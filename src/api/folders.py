@@ -5,7 +5,6 @@ This blueprint handles folder CRUD operations and recording-folder assignments.
 Folders are one-to-many (a recording can only belong to one folder).
 """
 
-import os
 import re
 from datetime import datetime
 from flask import Blueprint, request, jsonify, current_app
@@ -13,11 +12,18 @@ from flask_login import login_required, current_user
 
 from sqlalchemy.exc import IntegrityError
 
+from src.services.recording_access import MOVE, NOT_FOUND, SHARE_GROUP, authorized, find, is_owner, scope_refusal
 from src.database import db
-from src.models import *
-from src.utils.localization import api_error
-from src.services.auto_shares import (apply_folder_shares, drop_stale_auto_shares, regroup_error,
-                                      share_scope_refusal, sharing_state, sync_source_shares)
+from src.models import (ExportTemplate, Folder, Group, GroupMembership,
+                        InternalShare, NamingTemplate, Recording)
+from src.utils.localization import api_error, skipped_entry
+from src.utils.request_body import PROCESSING_FIELDS, clean_fields, id_fields_error, is_db_id, is_int_list, json_object_body
+from src.services.auto_shares import (drop_stale_auto_shares, regroup_error,
+                                      share_settings_scope_refusal, sharing_state,
+                                      sync_source_shares)
+from src.services.retention import keep_as_before, retention_scope_refusal, retention_state, states_of_others
+from src.services.folder_assign import (assign_folder, folder_assign_error, folder_use_error,
+                                        folders_disabled_refusal, folders_enabled)
 
 # Create blueprint
 folders_bp = Blueprint('folders', __name__)
@@ -25,7 +31,6 @@ folders_bp = Blueprint('folders', __name__)
 # Configuration from environment
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
@@ -33,8 +38,7 @@ limiter = None
 
 def init_folders_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -85,7 +89,8 @@ def _parent_for_write(parent_id, user_id, group_id):
     """
     if parent_id in (None, ''):
         return None, None
-    if isinstance(parent_id, bool) or not isinstance(parent_id, int):
+    # An id past the column range names no folder (#664)
+    if not is_db_id(parent_id):
         return None, 'folder_parent_invalid'
     parent = db.session.get(Folder, parent_id)
     if not parent:
@@ -122,9 +127,8 @@ def _name_taken_key(name, group_id, group_key):
 @login_required
 def get_folders():
     """Get all folders for the current user, including group folders they have access to."""
-    # Check if folders feature is enabled - return empty array if not
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
+    # No folders while the feature is off
+    if not folders_enabled():
         return jsonify([])
 
     # Get user's personal folders
@@ -169,14 +173,21 @@ def get_folders():
 @login_required
 def create_folder():
     """Create a new folder (personal or group folder)."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    refusal = folders_disabled_refusal()
+    if refusal is not None:
+        return refusal
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(api_error('folder_name_required')), 400
+    # Every id is a whole number in the column range, or none (#664, #687)
+    ids_error = id_fields_error(data, ('group_id', 'naming_template_id', 'export_template_id'))
+    if ids_error:
+        return ids_error
+    # Prompts and defaults of the right type and length, flags parsed (#687)
+    fields_error = clean_fields(data, PROCESSING_FIELDS)
+    if fields_error:
+        return fields_error
 
     name, error_key = _clean_folder_name(data.get('name'))
     if error_key:
@@ -218,6 +229,10 @@ def create_folder():
     if retention_days == -1:
         # -1 indicates infinite retention (protected from auto-deletion)
         protect_from_deletion = True if _self.ENABLE_AUTO_DELETION else False
+    elif data.get('protect_from_deletion'):
+        # The web forms send the protection alone: a folder's retention
+        # period is stored but not applied yet, and they no longer offer it
+        protect_from_deletion = True
 
     # Validate naming_template_id if provided
     naming_template_id = data.get('naming_template_id')
@@ -272,10 +287,9 @@ def create_folder():
 @login_required
 def update_folder(folder_id):
     """Update a folder."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    refusal = folders_disabled_refusal()
+    if refusal is not None:
+        return refusal
 
     folder = db.session.get(Folder, folder_id)
     if not folder:
@@ -299,7 +313,17 @@ def update_folder(folder_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         data = {}
+    # Every id is a whole number in the column range, or none (#664, #687)
+    ids_error = id_fields_error(data, ('group_id', 'naming_template_id', 'export_template_id'))
+    if ids_error:
+        return ids_error
+    # Prompts and defaults of the right type and length, flags parsed (#687)
+    fields_error = clean_fields(data, PROCESSING_FIELDS)
+    if fields_error:
+        return fields_error
     before = sharing_state(folder)
+    retention_before = retention_state(folder)
+    kept_before = states_of_others(folder, current_user)
 
     if 'name' in data:
         # A stored name from before the length check (#512) can be sent back
@@ -327,8 +351,8 @@ def update_folder(folder_id):
         new_group_id = data['group_id'] if data['group_id'] else None
         # str() lets a group id sent as "3" match 3.
         if str(new_group_id or '') != str(folder.group_id or ''):
-            # Admin of the new group, with edit access to other users' recordings in the folder
-            error_key = regroup_error(folder, new_group_id, current_user, has_recording_access)
+            # Admin of the new group, with edit and re-share permission on other users' recordings in the folder
+            error_key = regroup_error(folder, new_group_id, current_user)
             if error_key:
                 return jsonify(api_error(error_key)), 403
             # Children stay in the old scope, so a folder with children keeps
@@ -390,6 +414,13 @@ def update_folder(folder_id):
             # Regular retention period or null (use global)
             folder.protect_from_deletion = False
             folder.retention_days = retention_days if retention_days else None
+    elif 'protect_from_deletion' in data:
+        # The web forms send the protection alone and leave a stored
+        # retention period as it is; turning protection off also ends the
+        # -1 marker, which means protection
+        folder.protect_from_deletion = bool(data['protect_from_deletion'])
+        if not folder.protect_from_deletion and folder.retention_days == -1:
+            folder.retention_days = None
     if 'auto_share_on_apply' in data:
         # Only applicable to group folders
         if folder.group_id:
@@ -420,12 +451,16 @@ def update_folder(folder_id):
         # A name clash surfaces here; the settings lookup below would hide it
         db.session.flush()
         # A new group or new share settings: the shares follow (#582, #586)
-        _removed, created = sync_source_shares(folder, before, sharing_enabled=_self.ENABLE_INTERNAL_SHARING)
+        _removed, created = sync_source_shares(folder, before, sharing_enabled=_self.ENABLE_INTERNAL_SHARING,
+                                               user=current_user)
         # API v1 delegates here: a token without the share scope may not create shares
-        refusal = share_scope_refusal(created)
+        refusal = (scope_refusal(SHARE_GROUP, created) or share_settings_scope_refusal(folder, before)
+                   or retention_scope_refusal(folder, retention_before))
         if refusal is not None:
             db.session.rollback()
             return refusal
+        # The recordings of others are kept as long as before
+        keep_as_before(kept_before)
         db.session.commit()
     except IntegrityError:
         # A duplicate name is a refused request, not an application error (#511).
@@ -440,10 +475,9 @@ def update_folder(folder_id):
 @login_required
 def delete_folder(folder_id):
     """Delete a folder. Recordings in this folder will have folder_id set to NULL."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    refusal = folders_disabled_refusal()
+    if refusal is not None:
+        return refusal
 
     folder = db.session.get(Folder, folder_id)
     if not folder:
@@ -469,9 +503,12 @@ def delete_folder(folder_id):
     recording_ids = [rid for (rid,) in db.session.query(Recording.id).filter(Recording.folder_id == folder.id)]
     recording_ids += [rid for (rid,) in db.session.query(InternalShare.recording_id).filter(
         InternalShare.source_folder_id == folder.id)]
+    kept_before = states_of_others(folder, current_user)
     db.session.delete(folder)
     # The folder no longer shares what it held (#582)
     drop_stale_auto_shares(recording_ids=recording_ids)
+    # The recordings of others are kept as long as before
+    keep_as_before(kept_before)
     db.session.commit()
     return jsonify({'success': True})
 
@@ -480,10 +517,9 @@ def delete_folder(folder_id):
 @login_required
 def create_group_folder(group_id):
     """Create a group-scoped folder (group admins only)."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    refusal = folders_disabled_refusal()
+    if refusal is not None:
+        return refusal
 
     if not _self.ENABLE_INTERNAL_SHARING:
         return jsonify(api_error('group_folders_require_internal_sharing')), 403
@@ -505,6 +541,14 @@ def create_group_folder(group_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify(api_error('folder_name_required')), 400
+    # Every id is a whole number in the column range, or none (#664, #687)
+    ids_error = id_fields_error(data, ('group_id', 'naming_template_id', 'export_template_id'))
+    if ids_error:
+        return ids_error
+    # Prompts and defaults of the right type and length, flags parsed (#687)
+    fields_error = clean_fields(data, PROCESSING_FIELDS)
+    if fields_error:
+        return fields_error
 
     name, error_key = _clean_folder_name(data.get('name'))
     if error_key:
@@ -580,10 +624,9 @@ def create_group_folder(group_id):
 @login_required
 def get_group_folders(group_id):
     """Get all folders for a team (team members only)."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    refusal = folders_disabled_refusal()
+    if refusal is not None:
+        return refusal
 
     # Verify team exists
     team = db.session.get(Group, group_id)
@@ -610,58 +653,44 @@ def get_group_folders(group_id):
 @login_required
 def assign_recording_folder(recording_id):
     """Assign a recording to a folder (or move to a different folder)."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    recording, error = authorized(recording_id, current_user, MOVE, 'recording_modify_denied')
+    if error:
+        return error
 
-    recording = db.session.get(Recording, recording_id)
-    if not recording:
-        return jsonify(api_error('recording_not_found')), 404
-
-    # Check access to recording (require edit permission). A recording the
-    # caller cannot see answers like a missing id.
-    if has_recording_access:
-        if not has_recording_access(recording, current_user):
-            return jsonify(api_error('recording_not_found')), 404
-        if not has_recording_access(recording, current_user, require_edit=True):
-            return jsonify(api_error('recording_modify_denied')), 403
-    else:
-        # Fallback: only owner can assign folder
-        if recording.user_id != current_user.id:
-            return jsonify(api_error('recording_modify_denied')), 403
-
-    data = request.get_json()
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     folder_id = data.get('folder_id')
+    # An id, or null to leave the folder (#664, #677)
+    if folder_id is not None and not is_db_id(folder_id):
+        return jsonify(api_error('invalid_folder_id')), 400
 
+    folder = None
     if folder_id:
+        # While folders are off, a recording only leaves its folder
+        refusal = folders_disabled_refusal()
+        if refusal is not None:
+            return refusal
         # Verify folder exists and user has access
         folder = db.session.get(Folder, folder_id)
         if not folder:
             return jsonify(api_error('folder_not_found')), 404
 
-        # Check if user can put this recording in this folder
-        error_key = folder_assign_error(recording, folder, current_user, 'folder_access_denied')
-        if error_key:
-            return jsonify(api_error(error_key)), 403
+    # Whether the user can move this recording there, or out of its folder
+    error_key = folder_assign_error(recording, folder, current_user, 'folder_access_denied')
+    if error_key:
+        return jsonify(api_error(error_key)), 403
 
-        # Handle auto-sharing for group folders
-        old_folder_id = recording.folder_id
-        recording.folder_id = folder_id
-
-        # Apply auto-shares if moving to a group folder
-        if folder.group_id and (folder.auto_share_on_apply or folder.share_with_group_lead):
-            _apply_folder_auto_shares(recording, folder)
-
-        # Leaving a group folder ends the shares it made (#582)
-        drop_stale_auto_shares(recording_ids=[recording.id])
-        db.session.commit()
+    # The folder's shares, and the end of the previous folder's (#515, #582)
+    refusal = scope_refusal(
+        SHARE_GROUP, assign_folder(recording, folder, by_owner=is_owner(recording, current_user)))
+    if refusal is not None:
+        db.session.rollback()
+        return refusal
+    db.session.commit()
+    if folder is not None:
         current_app.logger.info(f"Recording {recording_id} moved to folder {folder_id} by user {current_user.id}")
     else:
-        # Remove from folder
-        recording.folder_id = None
-        drop_stale_auto_shares(recording_ids=[recording.id])
-        db.session.commit()
         current_app.logger.info(f"Recording {recording_id} removed from folder by user {current_user.id}")
 
     return jsonify(recording.to_dict(include_html=False, viewer_user=current_user))
@@ -670,31 +699,16 @@ def assign_recording_folder(recording_id):
 @folders_bp.route('/api/recordings/<int:recording_id>/folder', methods=['DELETE'])
 @login_required
 def remove_recording_folder(recording_id):
-    """Remove a recording from its folder."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
+    """Remove a recording from its folder, also while folders are off."""
+    recording, error = authorized(recording_id, current_user, MOVE, 'recording_modify_denied')
+    if error:
+        return error
+    error_key = folder_assign_error(recording, None, current_user, 'folder_access_denied')
+    if error_key:
+        return jsonify(api_error(error_key)), 403
 
-    recording = db.session.get(Recording, recording_id)
-    if not recording:
-        return jsonify(api_error('recording_not_found')), 404
-
-    # Check access to recording (require edit permission). A recording the
-    # caller cannot see answers like a missing id.
-    if has_recording_access:
-        if not has_recording_access(recording, current_user):
-            return jsonify(api_error('recording_not_found')), 404
-        if not has_recording_access(recording, current_user, require_edit=True):
-            return jsonify(api_error('recording_modify_denied')), 403
-    else:
-        # Fallback: only owner can remove folder
-        if recording.user_id != current_user.id:
-            return jsonify(api_error('recording_modify_denied')), 403
-
-    recording.folder_id = None
     # Leaving a group folder ends the shares it made (#582)
-    drop_stale_auto_shares(recording_ids=[recording.id])
+    assign_folder(recording, None)
     db.session.commit()
     current_app.logger.info(f"Recording {recording_id} removed from folder by user {current_user.id}")
 
@@ -704,128 +718,77 @@ def remove_recording_folder(recording_id):
 @folders_bp.route('/api/recordings/bulk/folder', methods=['POST'])
 @login_required
 def bulk_assign_folder():
-    """Assign multiple recordings to a folder."""
-    # Check if folders feature is enabled
-    folders_enabled = SystemSetting.get_setting('enable_folders', False)
-    if not folders_enabled:
-        return jsonify(api_error('folders_disabled')), 403
-
-    data = request.get_json()
+    """Assign multiple recordings to a folder, or take them out of their folders."""
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
     recording_ids = data.get('recording_ids', [])
     folder_id = data.get('folder_id')  # Can be None to remove from folder
 
     if not recording_ids:
         return jsonify(api_error('no_recordings_specified')), 400
+    # A list of ids, every item checked before the first change (#666)
+    if not is_int_list(recording_ids):
+        return jsonify(api_error('invalid_recording_ids_list')), 400
+    if folder_id is not None and not is_db_id(folder_id):
+        return jsonify(api_error('invalid_folder_id')), 400
 
-    # Verify folder if specified
+    # Verify folder if specified. While folders are off, recordings only
+    # leave their folders.
     folder = None
     if folder_id:
+        refusal = folders_disabled_refusal()
+        if refusal is not None:
+            return refusal
         folder = db.session.get(Folder, folder_id)
         if not folder:
             return jsonify(api_error('folder_not_found')), 404
 
         # Check if user can use this folder
-        if folder.group_id:
-            membership = GroupMembership.query.filter_by(
-                group_id=folder.group_id,
-                user_id=current_user.id
-            ).first()
-            if not membership:
-                return jsonify(api_error('folder_access_denied')), 403
-        else:
-            if folder.user_id != current_user.id:
-                return jsonify(api_error('folder_access_denied')), 403
+        error_key = folder_use_error(folder, current_user, 'folder_access_denied')
+        if error_key:
+            return jsonify(api_error(error_key)), 403
 
+    # A recording that is missing, or that the caller may not edit, is
+    # skipped and named in the reply; a missing one and one the caller cannot
+    # see answer alike.
     recordings = []
+    skipped = []
     for rec_id in recording_ids:
-        recording = db.session.get(Recording, rec_id)
-        if not recording:
+        recording, refused = find(rec_id, current_user, MOVE)
+        if refused:
+            skipped.append(skipped_entry(
+                rec_id, 'recording_not_found' if refused == NOT_FOUND else 'permission_denied'))
             continue
 
-        # Check access (require edit permission)
-        if has_recording_access:
-            if not has_recording_access(recording, current_user, require_edit=True):
-                continue
-        else:
-            if recording.user_id != current_user.id:
-                continue
-
-        # Another user's recording: refuse the whole move before changing any
-        if folder is not None:
-            error_key = folder_assign_error(recording, folder, current_user, 'folder_access_denied')
-            if error_key:
-                return jsonify(api_error(error_key)), 403
+        # Another user's recording: refuse the whole move before changing any;
+        # one the caller may not take out of its folder is skipped
+        error_key = folder_assign_error(recording, folder, current_user, 'folder_access_denied')
+        if error_key and folder is not None:
+            return jsonify(api_error(error_key)), 403
+        if error_key:
+            skipped.append(skipped_entry(rec_id, error_key))
+            continue
         recordings.append(recording)
 
     updated_count = 0
+    created = 0
     for recording in recordings:
-        recording.folder_id = folder_id
-
-        # Apply auto-shares if moving to a group folder
-        if folder and folder.group_id and (folder.auto_share_on_apply or folder.share_with_group_lead):
-            _apply_folder_auto_shares(recording, folder)
-
+        # The folder's shares, and the end of the previous folder's (#515, #582)
+        created += assign_folder(recording, folder, by_owner=is_owner(recording, current_user))
         updated_count += 1
 
-    # Leaving a group folder ends the shares it made (#582)
-    drop_stale_auto_shares(recording_ids=[r.id for r in recordings])
+    refusal = scope_refusal(SHARE_GROUP, created)
+    if refusal is not None:
+        db.session.rollback()
+        return refusal
     db.session.commit()
     action = f"moved to folder {folder_id}" if folder_id else "removed from folder"
     current_app.logger.info(f"Bulk folder update: {updated_count} recordings {action} by user {current_user.id}")
 
-    return jsonify({'success': True, 'updated_count': updated_count})
-
-
-def folder_assign_error(recording, folder, user, denied_key):
-    """Why `user` may not put `recording` into `folder`, as an error key, or None.
-
-    The group-tag rule applies (#515): your own recordings go into your own
-    folders and your groups' folders; another user's recording goes only into
-    a group folder, and only from an admin of that group. Without it, an
-    editor of a shared recording could share it with a whole group by moving
-    it. Edit access to the recording is checked by each move path.
-    denied_key is the path's error for a folder the user cannot use at all.
-    """
-    if folder.group_id:
-        membership = GroupMembership.query.filter_by(
-            group_id=folder.group_id, user_id=user.id
-        ).first()
-        if not membership:
-            return denied_key
-        if recording.user_id != user.id and membership.role != 'admin':
-            return 'folder_assign_restricted'
-        return None
-    from src.studio.admin_owner import acts_as_owner as _studio_acts, project_folder_of as _studio_project_of  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
-    if _studio_acts(user, folder.user_id) and recording.user_id == user.id and _studio_project_of(folder) is not None:  # studio add-on: an upload into a project's folder
-        return None
-    if folder.user_id != user.id:
-        return denied_key
-    if recording.user_id != user.id:
-        return 'folder_assign_restricted'
-    return None
-
-
-def apply_group_folder_shares(recording, folder):
-    """Share a recording placed in a group folder, as that folder's settings say.
-
-    Every path that puts a recording in a folder calls this, so the v1 API and
-    uploads share the same way as moving it in the web app (#515).
-    """
-    if folder is not None and folder.group_id and (folder.auto_share_on_apply or folder.share_with_group_lead):
-        _apply_folder_auto_shares(recording, folder)
-
-
-def _apply_folder_auto_shares(recording, folder):
-    """Apply a group folder's auto-shares to a recording assigned to it (see apply_folder_shares)."""
-    created = apply_folder_shares(recording, folder, sharing_enabled=_self.ENABLE_INTERNAL_SHARING)
-    if created > 0:
-        current_app.logger.info(f"Created {created} auto-shares for recording {recording.id} via folder assignment")
+    return jsonify({'success': True, 'updated_count': updated_count, 'skipped': skipped})
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_INTERNAL_SHARING', 'ENABLE_AUTO_DELETION')

@@ -11,13 +11,11 @@ import re
 import secrets
 import sys
 import tempfile
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from flask import g, has_app_context
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,15 +24,9 @@ from src.models import APIToken, Recording, User
 from src.services.calendar import generate_combined_ics, generate_ics_content
 from src.utils.token_auth import hash_token
 
+from tests.support import LoginClient as _Client
+
 app.config["WTF_CSRF_ENABLED"] = False
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        if has_app_context():
-            g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
 
 
 @pytest.fixture
@@ -126,7 +118,10 @@ def test_inquire_filter_dates_are_plain_iso(world):
 
 # --------------------------------------------- B5: date-only meeting_date edit
 
-def test_a_date_only_edit_keeps_the_time_of_day(world):
+def test_a_date_only_edit_is_stored_at_noon_utc(world):
+    """A date alone is noon UTC on every path (src/utils/dates.py,
+    parse_meeting_date). The edit kept the stored time of day before; a time
+    such as 23:30 UTC shows the next day east of UTC."""
     ids, _ = world
     c = _Client(app, app.response_class, use_cookies=True)
     with c.session_transaction() as sess:
@@ -135,7 +130,7 @@ def test_a_date_only_edit_keeps_the_time_of_day(world):
         resp = c.post("/save", json={"id": ids["b"], "meeting_date": "2026-03-10"})
     assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
     with app.app_context():
-        assert db.session.get(Recording, ids["b"]).meeting_date == datetime(2026, 3, 10, 10, 0)
+        assert db.session.get(Recording, ids["b"]).meeting_date == datetime(2026, 3, 10, 12, 0)
 
 
 # ----------------------------------------------------- B6: file times in UTC
@@ -167,15 +162,13 @@ def _event(i, title):
                            attendees=None, reminder_minutes=None)
 
 
-def test_ics_stamp_is_utc_and_both_downloads_share_one_builder():
+def test_ics_stamp_is_utc_and_the_combined_download_escapes_like_the_single_one():
     single = generate_ics_content(_event(1, "Review"))
     assert re.search(r"^DTSTAMP:\d{8}T\d{6}Z\r?$", single, re.M)
     combined = generate_combined_ics([_event(1, "Review"), _event(2, "Launch, v2")])
     assert combined.count("BEGIN:VEVENT") == 2 and combined.startswith("BEGIN:VCALENDAR")
     assert "SUMMARY:Launch\\, v2" in combined             # escaped as in the single download
     assert "DTEND:20260309T100000" in combined            # default one-hour end
-    v1 = open(os.path.join(ROOT, "src", "api", "api_v1.py"), encoding="utf-8").read()
-    assert "generate_combined_ics" in v1 and "ics_lines" not in v1
 
 
 # ------------------------------------------------- B8: API v1 date filters
@@ -192,11 +185,3 @@ def test_v1_date_to_includes_the_whole_day(world):
     assert resp.status_code == 200, resp.get_data(as_text=True)[:300]
     titles = {r["title"] for r in resp.get_json()["recordings"]}
     assert "Morning Tokyo" in titles and "Evening Tokyo" not in titles
-
-
-# ----------------------------------------------- B3: token expiry display
-
-def test_token_expiry_is_read_as_utc():
-    html = open(os.path.join(ROOT, "templates", "account.html"), encoding="utf-8").read()
-    body = html[html.index("function formatTokenDate"):][:600]
-    assert "+ 'Z'" in body

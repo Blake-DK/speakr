@@ -8,6 +8,7 @@ import {
     availableSearchResults,
     canGrantPermission,
     changedPermissions,
+    fetchPublicSharing,
     isSearchableQuery,
     needsFullIdentifierHint,
     searchesWhileTyping,
@@ -15,6 +16,7 @@ import {
     summarizeBatchResults,
     toggleSelection,
 } from '../utils/share-picker.js';
+import { parseServerInstant } from '../utils/server-instant.js';
 
 const { ref } = Vue;
 
@@ -49,7 +51,12 @@ export function useSharing(state, utils) {
     const sharesTab = ref('by_me');
     const sharesByMe = ref([]);
     const sharesWithMe = ref([]);
-    const sharesPublicEnabled = ref(true);
+    // Off until the server says otherwise (#685)
+    const sharesPublicEnabled = ref(false);
+    // Whether the share dialog offers public links: read when it opens (#685)
+    const canSharePublicly = ref(false);
+    const canShareAttachments = ref(false);
+    const isLoadingPublicCapability = ref(false);
     const sharesInternalEnabled = ref(false);
 
     // Helper function to format share dates
@@ -57,16 +64,8 @@ export function useSharing(state, utils) {
         if (!dateString) return t('sharing.unknownDate');
 
         try {
-            // Backend sends naive UTC (isoformat with no zone). new Date() parses
-            // a zoneless datetime as LOCAL, which shows the raw UTC clock value
-            // instead of converting it. Append 'Z' when there's no zone so it's
-            // parsed as UTC; the toLocale* calls below then render it in the
-            // viewer's own timezone.
-            let normalized = dateString;
-            if (typeof normalized === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(normalized) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(normalized)) {
-                normalized = normalized.replace(' ', 'T') + 'Z';
-            }
-            const date = new Date(normalized);
+            // Backend INSTANT timestamps are naive UTC (see server-instant.js).
+            const date = parseServerInstant(dateString);
             const now = new Date();
             const diffMs = now - date;
             const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
@@ -121,6 +120,7 @@ export function useSharing(state, utils) {
         recordingToShare.value = recording;
         shareOptions.share_summary = true;
         shareOptions.share_notes = true;
+        shareOptions.share_attachments = false;
         generatedShareLink.value = '';
         existingShareDetected.value = false;
         recordingPublicShares.value = [];
@@ -343,7 +343,8 @@ export function useSharing(state, utils) {
                 ...r, recipients: r.recipients.map(p => ({ ...p, confirming: false })),
             }));
             sharesWithMe.value = data.shared_with_me || [];
-            sharesPublicEnabled.value = data.public_sharing_enabled !== false;
+            sharesPublicEnabled.value = data.can_share_publicly === true;
+            canShareAttachments.value = data.can_share_attachments === true;
             sharesInternalEnabled.value = !!data.internal_sharing_enabled;
         } catch (error) {
             setGlobalError(t('sharing.loadSharedItemsFailedWithError', { error: error.message }));
@@ -383,21 +384,26 @@ export function useSharing(state, utils) {
         }
     };
 
-    const updateShare = async (share) => {
+    // Send only the changed permission. Toggling notes must never re-enable
+    // file access from a stale copy of the link.
+    const updateShare = async (share, key, input) => {
+        const checked = input.checked;
+        input.disabled = true;
         try {
             const response = await fetch(`/api/share/${share.id}`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    share_summary: share.share_summary,
-                    share_notes: share.share_notes
-                })
+                body: JSON.stringify({ [key]: checked })
             });
             const data = await response.json();
             if (!response.ok) throw new Error(data.error || t('sharing.updateFailed'));
+            share[key] = checked;
             showToast(t('sharing.permissionsUpdated'), 'fa-check-circle');
         } catch (error) {
+            input.checked = share[key];
             setGlobalError(t('sharing.updateFailedWithError', { error: error.message }));
+        } finally {
+            input.disabled = false;
         }
     };
 
@@ -565,6 +571,7 @@ export function useSharing(state, utils) {
             }
             item.can_edit = Boolean(data.share.can_edit);
             item.can_reshare = Boolean(data.share.can_reshare);
+            item.permissions_editable = Boolean(data.share.permissions_editable);
             cancelPermissionEdit(item);
             showToast(t('sharing.permissionsChanged'), 'fa-check-circle');
         } catch (error) {
@@ -583,6 +590,7 @@ export function useSharing(state, utils) {
         recordingPublicShares.value = [];
         shareOptions.share_summary = true;
         shareOptions.share_notes = true;
+        shareOptions.share_attachments = false;
 
         // PERMISSION CEILING: Calculate maximum permissions current user can grant
         // If viewing a shared recording (not owner), constrain to their permissions
@@ -599,7 +607,17 @@ export function useSharing(state, utils) {
             };
         }
 
+        canSharePublicly.value = false;
+        canShareAttachments.value = false;
+        isLoadingPublicCapability.value = true;
         showUnifiedShareModal.value = true;
+        fetchPublicSharing(fetch).then((allowed) => {
+            if (internalShareRecording.value !== recording) return;
+            canSharePublicly.value = allowed.links;
+            canShareAttachments.value = allowed.attachments;
+        }).finally(() => {
+            if (internalShareRecording.value === recording) isLoadingPublicCapability.value = false;
+        });
 
         // Load all public shares for this recording
         isLoadingPublicShares.value = true;
@@ -622,7 +640,10 @@ export function useSharing(state, utils) {
             isLoadingPublicShares.value = false;
         }
 
-        // Load existing internal shares
+        // Load existing internal shares. With internal sharing off the
+        // dialog has no section for them, and the route answers 403.
+        recordingInternalShares.value = [];
+        if (!enableInternalSharing.value) return;
         isLoadingInternalShares.value = true;
         try {
             const response = await fetch(`/api/recordings/${recording.id}/shares-internal`);
@@ -654,12 +675,6 @@ export function useSharing(state, utils) {
         clearTimeout(userSearchTimeout);
         userSearchSeq += 1;
     };
-
-    // Legacy function names for backward compatibility
-    const openInternalShareModal = openUnifiedShareModal;
-    const openManageInternalSharesModal = openUnifiedShareModal;
-    const closeInternalShareModal = closeUnifiedShareModal;
-    const closeManageInternalSharesModal = closeUnifiedShareModal;
 
     const reloadInternalShares = async () => {
         if (!internalShareRecording.value) return;
@@ -808,6 +823,9 @@ export function useSharing(state, utils) {
         sharesWithMe,
         sharesPublicEnabled,
         sharesInternalEnabled,
+        canSharePublicly,
+        isLoadingPublicCapability,
+        canShareAttachments,
         revokeShareFromList,
         updateShare,
         confirmDeleteShare,
@@ -831,10 +849,6 @@ export function useSharing(state, utils) {
         savePermissionEdit,
         openUnifiedShareModal,
         closeUnifiedShareModal,
-        openInternalShareModal,
-        closeInternalShareModal,
-        openManageInternalSharesModal,
-        closeManageInternalSharesModal,
         reloadInternalShares,
         shareWithUsername,
         createInternalShare,

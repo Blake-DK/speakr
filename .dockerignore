@@ -1,5 +1,8 @@
 # Git
 .git
+
+# A local build of the JavaScript bundle; the image builds its own (js-stage)
+static/dist/
 .gitignore
 
 # Docker
@@ -9,7 +12,9 @@ docker-compose*.yml
 
 # Python
 __pycache__/
+**/__pycache__/
 *.py[cod]
+**/*.py[cod]
 *$py.class
 *.so
 .Python
@@ -61,8 +66,16 @@ tests/
 *.log
 *.md
 !requirements*.txt
-LICENSE
 CLAUDE.md
+
+# The license of Speakr (LICENSE), the notices of the third-party components
+# and the folder licenses/ are part of the image (/app)
+!THIRD-PARTY-NOTICES.md
+
+# Tests and tools beside the application files
+static/js/**/*.test.js
+static/js/**/*-test-harness.js
+scripts/screenshots/
 
 # Vendor files are downloaded and checksum-verified during the build; a local
 # copy must never replace them

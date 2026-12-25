@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { OFFLINE_CONTEXT_KEY } from './modules/utils/pending-uploads.js';
 
 // service-worker-client.js is a classic script; it is run here in a fresh
 // context per test with stand-ins for the document, the service worker
@@ -325,9 +326,20 @@ describe('after a sign-out', () => {
         const { api, localStorage, sessionStorage } = load({ cookie: 'speakr_signed_out=1', local });
         await api.ready;
         expect(local).toEqual({ darkMode: 'true', lastSelectedRecordingId: '42' });
-        expect(localStorage.removeItem.mock.calls).toEqual([['speakr.slicedUploads']]);
+        expect(localStorage.removeItem.mock.calls).toEqual([['speakr.slicedUploads'], ['speakr.offlineRecorder']]);
         // The result of an incognito recording, with its file name and size, is in sessionStorage.
         expect(sessionStorage.clear).toHaveBeenCalledTimes(1);
+    });
+
+    it('removes the entry of the offline recorder, so nobody records offline for the account that signed out', async () => {
+        // The key the offline recorder writes (pending-uploads.js).
+        const local = {
+            [OFFLINE_CONTEXT_KEY]: JSON.stringify({ userId: '7', locale: 'de', incognitoDefault: false, savedAt: 1 }),
+            preferredLanguage: 'de',
+        };
+        const { api } = load({ cookie: 'speakr_signed_out=1', local });
+        await api.ready;
+        expect(local).toEqual({ preferredLanguage: 'de' });
     });
 
     it('uses the key and the lifetime of the upload module', () => {

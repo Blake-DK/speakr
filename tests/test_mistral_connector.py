@@ -17,10 +17,9 @@ Run with: docker exec speakr-dev python /app/tests/test_mistral_connector.py
 import os
 import sys
 import io
-import json
 import re
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -28,6 +27,25 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 PASSED = 0
 FAILED = 0
 ERRORS = []
+
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _restore_environment():
+    """The tests here clear transcription settings from os.environ and
+    rebuild the connector registry. Both are put back afterwards, so later
+    tests in the same process keep the settings conftest.py made."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+    from src.services.transcription import registry
+    registry._registry = None
+    registry.ConnectorRegistry._instance = None
+    registry.ConnectorRegistry._initialized = False
+    registry.ConnectorRegistry._active_connector = None
 
 
 def run_test(name, func):
@@ -718,7 +736,3 @@ def main():
             print(f"  - {name}: {error}")
 
     return 0 if FAILED == 0 else 1
-
-
-if __name__ == '__main__':
-    sys.exit(main())

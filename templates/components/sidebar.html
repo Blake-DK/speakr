@@ -46,8 +46,8 @@
                  :class="[
                      'group mb-3 p-3 rounded-lg cursor-pointer transition-all duration-200',
                      selectedRecording?.id === 'incognito'
-                         ? 'bg-[var(--bg-accent)] border-l-4 border-[var(--border-accent)]'
-                         : 'bg-[var(--bg-secondary)] hover:bg-[var(--bg-tertiary)] border-l-4 border-transparent hover:border-[var(--border-secondary)]'
+                         ? 'bg-[var(--bg-accent)]'
+                         : 'bg-[var(--bg-secondary)] hover:bg-[var(--bg-tertiary)]'
                  ]">
                 <div class="flex items-start justify-between gap-2">
                     <div class="flex-1 min-w-0">
@@ -96,14 +96,19 @@
 
             <div v-if="recordings.length > 0" class="space-y-2">
                 <!-- Selection Mode Controls -->
-                <div v-if="selectionMode" class="flex items-center justify-between px-1 py-2 mb-2 border-b border-[var(--border-primary)]">
-                    <div class="flex items-center gap-3">
-                        <button @click="allVisibleSelected ? clearSelection() : selectAll()"
-                                class="text-xs text-[var(--text-accent)] hover:underline">
-                            ${ allVisibleSelected ? t('common.clearAll') : t('common.selectAll') }
-                        </button>
-                        <span class="text-xs text-[var(--text-muted)]" v-text="t('bulkActions.selectedCount', {count: selectedCount})"></span>
-                    </div>
+                <!-- The count on the left; the master checkbox on the
+                     right, in the column of the checkboxes of the rows.
+                     The checkbox is partly filled when some of the loaded
+                     recordings are selected. -->
+                <div v-if="selectionMode" class="select-master" data-select-master>
+                    <span class="select-master__count" v-text="t('bulkActions.selectedCount', {count: selectedCount})"></span>
+                    <label class="select-master__all">
+                        <span v-text="t('common.selectAll')"></span>
+                        <input type="checkbox" class="selection-checkbox" data-select-all
+                               :checked="allSelectionState === 'all'"
+                               :indeterminate="allSelectionState === 'some'"
+                               @click="toggleAllSelection()">
+                    </label>
                 </div>
 
                 <!-- Section group. Section header runs the full sidebar
@@ -115,8 +120,17 @@
                      active background, hover background, and hairline
                      divider all extend edge-to-edge. -->
                 <div v-for="group in groupedRecordings" :key="group.title">
-                    <h3 class="recording-group-header">
+                    <!-- In selection mode the header has a master checkbox
+                         for the recordings of its group. -->
+                    <h3 class="recording-group-header" :class="{ 'is-selecting': selectionMode }">
                         ${group.title}
+                        <input v-if="selectionMode" type="checkbox"
+                               class="selection-checkbox recording-group-header__select" data-group-select
+                               :checked="groupSelectionState(group.items) === 'all'"
+                               :indeterminate="groupSelectionState(group.items) === 'some'"
+                               :aria-label="t('bulkActions.selectAllIn', { group: group.title })"
+                               :title="t('bulkActions.selectAllIn', { group: group.title })"
+                               @click.stop="toggleGroupSelection(group.items)">
                     </h3>
                     <div class="recording-group">
                         {% with ui_slot = 'sidebar-row' %}{% include 'themes/slot.html' %}{% endwith %}
@@ -160,72 +174,57 @@
     {% include 'components/phone/list-sheets.html' %}
 </template>
 
-<!-- Vertical Floating Bulk Action Bar - To the right of sidebar -->
+<!-- Vertical floating bulk action bar, to the right of the sidebar.
+     Groups, top to bottom: the count; where the recordings belong (tags,
+     folder, inbox, star); what is done with them (archive, reprocess,
+     merge); delete; leave selection mode. Theme colors only; Delete is
+     the one action in the danger color. On a phone the same bar lies
+     along the bottom edge (phone.css). -->
 <transition name="slide-right">
     <div v-if="selectionMode && selectedCount > 0 && (isMobile ? phoneListOpen : !isSidebarCollapsed)"
-         data-bulk-bar
-         class="bulk-bar fixed top-1/2 -translate-y-1/2 left-80 z-50 flex flex-col gap-1 p-2 bg-[var(--bg-secondary)] border border-[var(--border-primary)] rounded-r-xl shadow-lg">
-        <!-- Selection count badge -->
-        <div class="text-center text-xs font-medium text-[var(--text-accent)] py-1 border-b border-[var(--border-primary)] mb-1">
-            ${ selectedCount }
-        </div>
-
-        <button @click="openBulkTagModal('add')"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('bulkActions.addOrRemoveTags')">
-            <i class="fas fa-tags text-[var(--text-muted)]"></i>
+         data-bulk-bar class="bulk-bar fixed top-1/2 -translate-y-1/2 z-50" role="toolbar"
+         :aria-label="t('bulkActions.selectedCount', { count: selectedCount })">
+        <div class="bulk-bar__count" :title="t('bulkActions.selectedCount', { count: selectedCount })" v-text="selectedCount"></div>
+        <div class="bulk-bar__sep" aria-hidden="true"></div>
+        <button type="button" @click="openBulkTagModal('add')"
+                class="bulk-act" :title="t('bulkActions.addOrRemoveTags')" :aria-label="t('bulkActions.addOrRemoveTags')">
+            <i class="fas fa-tags" aria-hidden="true"></i>
         </button>
-
-        <button v-if="foldersEnabled"
-                @click="showBulkFolderModal = true"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('folderManagement.moveToFolder')">
-            <i class="fas fa-folder text-emerald-500"></i>
+        <button type="button" @click="showBulkFolderModal = true"
+                v-if="foldersEnabled"
+                class="bulk-act" :title="t('folderManagement.moveToFolder')" :aria-label="t('folderManagement.moveToFolder')">
+            <i class="fas fa-folder" aria-hidden="true"></i>
         </button>
-
-        <button @click="bulkToggleInbox()"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('bulkActions.toggleInbox')">
-            <i class="fas fa-inbox text-blue-500"></i>
+        <button type="button" @click="bulkToggleInbox()"
+                class="bulk-act" :title="t('bulkActions.toggleInbox')" :aria-label="t('bulkActions.toggleInbox')">
+            <i class="fas fa-inbox" aria-hidden="true"></i>
         </button>
-
-        <button @click="bulkToggleHighlight()"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('bulkActions.toggleHighlight')">
-            <i class="fas fa-star text-amber-500"></i>
+        <button type="button" @click="bulkToggleHighlight()"
+                class="bulk-act" :title="t('bulkActions.toggleHighlight')" :aria-label="t('bulkActions.toggleHighlight')">
+            <i class="fas fa-star" aria-hidden="true"></i>
         </button>
-
-        <button @click="bulkToggleArchive()"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('archive.toggleSelected')">
-            <i class="fas fa-box-archive text-[var(--text-muted)]"></i>
+        <div class="bulk-bar__sep" aria-hidden="true"></div>
+        <button type="button" @click="bulkToggleArchive()"
+                class="bulk-act" :title="t('archive.toggleSelected')" :aria-label="t('archive.toggleSelected')">
+            <i class="fas fa-box-archive" aria-hidden="true"></i>
         </button>
-
-        <button @click="openBulkReprocessModal"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('bulkActions.reprocess')">
-            <i class="fas fa-redo text-[var(--text-muted)]"></i>
+        <button type="button" @click="openBulkReprocessModal"
+                class="bulk-act" :title="t('bulkActions.reprocess')" :aria-label="t('bulkActions.reprocess')">
+            <i class="fas fa-redo" aria-hidden="true"></i>
         </button>
-
-        <button v-if="selectedCount >= 2"
-                @click="openBulkMergeModal"
-                class="w-10 h-10 flex items-center justify-center bg-[var(--bg-tertiary)] hover:bg-[var(--bg-input)] rounded-lg transition-colors border border-[var(--border-secondary)]"
-                :title="t('mergeRecordings.title')">
-            <i class="fas fa-object-group text-purple-500"></i>
+        <button type="button" @click="openBulkMergeModal"
+                :disabled="selectedCount < 2"
+                class="bulk-act" :title="t('mergeRecordings.title')" :aria-label="t('mergeRecordings.title')">
+            <i class="fas fa-object-group" aria-hidden="true"></i>
         </button>
-
-        <div class="border-t border-[var(--border-primary)] my-1"></div>
-
-        <button @click="openBulkDeleteModal"
-                class="w-10 h-10 flex items-center justify-center bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors"
-                :title="t('bulkActions.deleteSelected')">
-            <i class="fas fa-trash"></i>
+        <div class="bulk-bar__sep" aria-hidden="true"></div>
+        <button type="button" @click="openBulkDeleteModal"
+                class="bulk-act bulk-act--danger" :title="t('bulkActions.deleteSelected')" :aria-label="t('bulkActions.deleteSelected')">
+            <i class="fas fa-trash" aria-hidden="true"></i>
         </button>
-
-        <button @click="exitSelectionMode"
-                class="w-10 h-10 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] rounded-lg transition-colors"
-                :title="t('bulkActions.exitSelection')">
-            <i class="fas fa-times"></i>
+        <button type="button" @click="exitSelectionMode"
+                class="bulk-act bulk-act--quiet" :title="t('bulkActions.exitSelection')" :aria-label="t('bulkActions.exitSelection')">
+            <i class="fas fa-times" aria-hidden="true"></i>
         </button>
     </div>
 </transition>

@@ -31,11 +31,13 @@ Type at least two characters of a username to search. Up to ten matching people 
 
 Before sharing, consider what level of access makes sense for this collaboration. Speakr offers three permission levels that build on each other, letting you grant exactly the access needed without oversharing control.
 
-**View-Only Access** provides the foundation - recipients can read the transcription, review your summary and notes, listen to the audio if it hasn't been deleted, and use the AI chat feature to ask questions about the content. They cannot modify anything, ensuring your original content remains intact. This works well when you're distributing information but don't need input or edits.
+**View-Only Access** provides the foundation - recipients can read the transcription, review the summary, add their own notes, download attachments, listen to the audio if it hasn't been deleted, and use the AI chat feature to ask questions about the content. They cannot modify anything, ensuring your original content remains intact. This works well when you're distributing information but don't need input or edits.
 
-**Edit Permissions** add the ability to modify the recording's metadata and shared content. Recipients with edit access can change the title, update participant lists, adjust the meeting date and time, modify the shared summary, and add or remove tags. However, they still cannot delete the recording or share it with others. Edit access works well for collaborative documentation where multiple group members contribute context and refinements. Note that all users can maintain their own personal notes regardless of edit permissions.
+**Edit Permissions** add the ability to modify the recording's metadata and shared content. Recipients with edit access can change the title, update participant lists, adjust the meeting date and time, modify the shared summary, and add or remove their own tags. However, they still cannot delete the recording or share it with others. A recording with a group tag or in a group folder is shared with the group, so an editor who administers the group also needs re-share permission to add the tag or move the recording. Edit access works well for collaborative documentation where multiple group members contribute context and refinements. Note that all users can maintain their own personal notes regardless of edit permissions.
 
 **Re-share Permissions** grant the highest level of access short of full ownership. Recipients can do everything editors can do, plus share the recording with additional users and manage those shares by revoking access. This creates a chain of trust where you empower certain colleagues to extend access as needed. However, even with re-share permissions, recipients cannot delete the recording - only the original owner can do that.
+
+Some details stay with the owner at every level: the owner's notes, folder, personal tags and flags, the list of other copies of the file, the number of shares and public links, and the hints and prompt variables used for processing. The personal tags a recipient puts on the recording are visible to that recipient only and do not change the owner's exports. They are removed when the share ends. When access ends, a job that the person had started and that has not begun is dropped, and a failed one cannot be retried.
 
 Click a person in the results to select them. Up to 25 people can be selected at a time, and the selected names appear under the search box; the x beside a name removes it from the selection. Check **Allow editing** or **Allow re-sharing** as needed, then click **Share with selected**. Everyone selected receives the same permissions, and nobody is shared with until that button is clicked. The checkboxes keep their state until the share window is closed, so a second group of people can be added with the same permissions. A person who already has access keeps their current permissions. The share takes effect immediately, and the recipient gains access to the recording in their main interface.
 
@@ -43,11 +45,15 @@ When the search is turned off, type one full username or email address and click
 
 ### Managing Your Shares
 
-The unified share modal shows everyone who has access to a recording, making it easy to track and control sharing. Each entry displays the recipient's name, their permissions level, and when you granted access. The red user-times icon lets you instantly revoke access when collaboration ends or circumstances change.
+The unified share modal shows everyone who has access to a recording, making it easy to track and control sharing. Each entry displays the recipient, their permissions level, and when you granted access. Recipients are shown by name while usernames are visible; with usernames hidden, a person who reshared a recording still sees the names of the people they added, while other recipients appear as User #id. The red user-times icon lets you instantly revoke access when collaboration ends or circumstances change.
 
-To change a person's permissions, click **Change permissions** (the user-gear icon) beside their name, check or clear **Allow editing** and **Allow re-sharing**, and click **Save**. The colored labels (Edit, Reshare, View) show the current permissions and are not buttons. The recording stays in the recipient's list with their personal notes. You can turn on a permission only if you hold it yourself, and only for shares you made. Turning off re-sharing does not remove the shares that person has already made; revoke their access to remove those. Shares made through a group tag or group folder follow the group and cannot be changed here.
+To change a person's permissions, click **Change permissions** (the user-gear icon) beside their name, check or clear **Allow editing** and **Allow re-sharing**, and click **Save**. The colored labels (Edit, Reshare, View) show the current permissions and are not buttons. The recording stays in the recipient's list with their personal notes. You can turn on a permission only if you hold it yourself, and only for shares you made. Turning off re-sharing does not remove the shares that person has already made; revoke their access to remove those.
 
-Revoking access is immediate and thorough. When you revoke someone's access, they lose the ability to view the recording, and any personal notes they created on the shared recording are removed. This ensures complete separation when collaboration ends.
+On your own recordings you can also turn off permissions of a share that someone else made, or that a group tag or group folder gives, and revoke it. You cannot turn a permission on for such a share. When you turn off editing for a group admin, editing stays off as long as the tag or folder stays on the recording. To give group members their usual access again, remove the tag and add the tag again, or move the recording out of the folder and back.
+
+Revoking access is immediate. When you revoke someone's access, they lose the ability to view the recording. Their personal notes on it are kept, so if you share it with them again they find their notes as they left them. The voice samples that person saved from the recording by naming its speakers are removed from their voice profiles; the saved speakers and the samples from other recordings are kept.
+
+When you revoke access that a group tag or group folder gave, the access is not given back while the tag or folder stays on the recording, also when the recording is processed again or the shares of the group are synced. To give the access back, share the recording by hand, remove the tag and add the tag again, or move the recording out of the folder and back. The access is also given back when you add another group tag or group folder of the same group.
 
 ### Personal Notes on Shared Recordings
 
@@ -60,7 +66,7 @@ One of internal sharing's most powerful features is support for personal notes. 
 
 This separation means you can freely annotate shared recordings with your own thoughts and action items without cluttering the shared content or requiring special permissions. The owner maintains control over the official summary while everyone can maintain their own personal notes.
 
-Personal notes persist until access is revoked. If the owner removes your access, your personal notes are automatically deleted since you no longer need notes on content you can't access. This automatic cleanup prevents orphaned data and maintains security.
+Personal notes survive a revocation. If the owner removes your access, you can no longer see the recording, but your personal notes are kept and are there again if the recording is shared with you later.
 
 ### Independent Inbox and Favorite Status
 
@@ -115,6 +121,10 @@ This combination handles both routine collaboration (groups) and exceptional nee
 | Client presentations | Individual share with view-only | Controlled access, clients can't accidentally edit |
 | Research group | Group with custom 7-year retention | Automatic sharing + compliance with retention policies |
 | Daily standups | Group with 14-day retention | Auto-share with group, auto-cleanup of routine recordings |
+| Architecture decisions | Engineering group tag, protected from deletion | Technical discussions are shared with the group and kept permanently |
+| Sales calls | Group tag with 1-year retention | The sales group can learn from each call, and recordings are deleted after the sales cycle |
+| Legal consultations | Group tag with 7-year retention | Recordings are shared with the legal group and deleted after the required period |
+| Tabletop role-playing campaign | Group for the players, tag with a recap prompt | Every player can read who said what and the recap of each session |
 
 ### Combining with Retention Policies
 
@@ -140,27 +150,29 @@ Sometimes you need to share a recording with someone who doesn't have a Speakr a
 
 When you share a recording, Speakr generates a unique, secure link that provides access to that specific recording without requiring the recipient to sign in or have an account. Each share link is cryptographically secure and impossible to guess, ensuring that only people you explicitly share with can access your content.
 
-The sharing system gives you granular control over what recipients can see. You decide whether to include your AI-generated summary, your personal notes, or both. The transcription itself is always included, as it forms the core content of the recording. Recipients get a clean, professional view of your recording without any of the administrative interface or your other recordings.
+The sharing system gives you granular control over what recipients can see. You decide whether to include your AI-generated summary, your personal notes, or both. The transcription itself is always included, as it forms the core content of the recording. Recipients get a clean, professional view of your recording without any of the administrative interface or your other recordings. When the administrator has turned on attachments, the files attached to the recording can be included as well.
 
 ## Requirements for Sharing
 
-Before you can share recordings, your Speakr instance must meet two critical requirements. First, it must be accessible via HTTPS with a valid SSL certificate. Second, it must be reachable from the internet with a proper domain name or public IP address.
+Creating a public link requires public sharing to be turned on by your administrator and your account to have the permission to share publicly. The link must also be an HTTPS link: Speakr checks the scheme of `APP_BASE_URL` when it is set, and otherwise requires the request that creates the link to arrive over HTTPS. A link that would not be an HTTPS link is refused, because it would reach recipients over an unprotected connection.
 
-These requirements exist because share links need to be accessible to recipients who don't have accounts and may be accessing from anywhere. A local network installation or non-HTTPS setup cannot generate shareable links - the share button will either be disabled or display an error message explaining that sharing requires a secure, internet-accessible connection. If you're running Speakr internally without SSL or public access, you'll need to work with your IT group to set up proper HTTPS and internet routing before the sharing feature becomes available.
+Speakr does not check that the instance is reachable from the internet when the link is created. Whether a link opens depends on the deployment: the recipient's browser must be able to reach the address in the link. A link from an instance that only a local network can reach works for people on that network and not for anyone outside it. If the instance is not served over HTTPS, the share option is hidden or displays an error explaining that requirement; the API answers `403` with `https_required`.
 
 ## Creating a Share Link
 
-Once your instance meets the requirements, sharing a recording takes just a few clicks. While viewing any recording, click the share button in the toolbar to open the sharing modal. This presents you with two simple checkboxes that control what information will be visible to recipients.
+Once your instance meets the requirements, sharing a recording takes just a few clicks. While viewing any recording, click the share button in the toolbar to open the sharing modal. Choose what to include on the link.
 
 The "Share summary" option determines whether recipients can see the AI-generated summary of your recording. This is particularly useful when sharing with executives or stakeholders who need a quick overview without reading the entire transcription. The summary provides them with key points, decisions, and action items in a digestible format.
 
 The "Share notes" option controls whether your personal notes are visible. These are the markdown notes you've added to provide context, follow-ups, or additional thoughts about the recording. Consider carefully whether these notes are appropriate for your audience - they might contain internal observations or personal reminders that aren't meant for external viewing.
 
-Once you've selected your options, click "Create Share Link" to generate the secure URL. The link appears immediately in the modal, ready to copy to your clipboard. This link is permanent until you explicitly revoke it, so recipients can bookmark it for future reference.
+**Share files, including files added later** is shown when the administrator has turned on attachments and allows files on public links. With this option, anyone with the link can download every [file attached to the recording](transcripts.md#files), including files attached later. The option starts unchecked, and a link created before attachments existed does not include files.
+
+Once you've selected your options, click "Create Share Link" to generate the secure URL. The link appears immediately in the modal, ready to copy to your clipboard. A link created in the web app is not given an expiration of its own: it stays valid until you explicitly revoke it, so recipients can bookmark it for future reference. Integrations can create a link that expires, and a link the web dialog reuses keeps whatever expiration it already had; see below.
 
 ### Share Links from Other Tools
 
-Integrations can create, list and revoke share links through the API (see [Share Links](api-reference.md#share-links)) with a token that has the `share` scope. A link created there shares the summary only unless notes are asked for, can expire after a number of days, and an existing link keeps its settings unless the request asks to change them.
+Integrations can create, list and revoke share links through the API (see [Share Links](api-reference.md#share-links)) with a token that has the `share` scope. A link created there includes the summary by default and can also include notes and attachments. It can expire after a number of days, but the expiration is applied only when a new link is created: a reused link keeps the expiration it already has, and a request that passes `expires_in_days` without `force_new` changes nothing. An existing link also keeps its settings unless the request asks to change them.
 
 ## What Recipients Experience
 
@@ -170,11 +182,11 @@ When someone clicks your share link, they're taken to a streamlined view of your
 
 At the top of the page, recipients see the recording title prominently displayed along with a note indicating it's a shared recording. The audio player sits just below, providing full playback controls so they can listen to the original recording at their own pace. The player shows the total duration and current position, allowing recipients to navigate to specific moments or replay important sections.
 
-The transcript looks as it does on the recording page: speaker turns in the same colors, with the Simple and Bubble views when the recording has speakers. A click on a line plays the audio from there. While the audio plays, the playing line is highlighted and kept in view. Scrolling away stops that, so the page does not pull a reader back; the Follow button returns to the playing line. Copy puts the whole transcript on the clipboard.
+The transcript looks as it does on the recording page: speaker turns in the same colors. A click on a line plays the audio from there. While the audio plays, the playing line is highlighted and kept in view. Scrolling away stops that, so the page does not pull a reader back; the Follow button returns to the playing line. Copy puts the whole transcript on the clipboard.
 
 A long transcript opens at once, because only the part on screen is rendered. For such a transcript the browser's own search would see only that part, so Ctrl+F (or the search button) opens a find bar that searches the whole transcript. Printing the page prints the whole transcript.
 
-The summary and your notes, when shared, each have a tab with a copy button and are shown with their markdown formatting. The page follows the visitor's light or dark system setting, and works on a phone.
+The summary and your notes, when shared, each have a tab with a copy button and are shown with their markdown formatting. The files of the recording, when the link includes them, are listed in the **Notes** tab below the notes, with a download link for each file. The list is open when the page loads. A link with files and without notes has a **Files** tab in place of the Notes tab. The page follows the visitor's light or dark system setting, and works on a phone.
 
 At the bottom of the page, recipients see a small footer that reads "Built with Speakr" and links to the Speakr project. This gives your shares a professional appearance while maintaining the focus on your content. The entire experience is read-only - recipients cannot edit anything, cannot access your other recordings, and cannot see any of your account information or settings.
 
@@ -184,21 +196,21 @@ At the bottom of the page, recipients see a small footer that reads "Built with 
 
 All your shared recordings are centrally managed through the Shared recordings section in your account settings. This gives you a complete overview of everything you've shared and with whom.
 
-The list has three sections: your public links, the recordings you have shared with other users and groups, and the recordings shared with you. See [Shared Transcripts Tab](settings.md#shared-transcripts-tab). For public links, it shows each recording you've shared, when you created the share link, and what options you selected (summary and/or notes). A public link is answered with "not found" while public sharing is turned off by the administrator, or after your permission to share publicly was withdrawn. The link is kept, and it is served again when sharing is turned on again or the permission is returned. Each entry includes the full share URL that you can copy again if needed - perhaps you've lost the original link or need to reshare with additional people.
+The list has three sections: your public links, the recordings you have shared with other users and groups, and the recordings shared with you. See [Shared Transcripts Tab](settings.md#shared-transcripts-tab). For public links, it shows each recording you've shared, when you created the share link, and what options you selected (summary and/or notes). A public link is answered with "not found" while public sharing is turned off by the administrator, after your permission to share publicly was withdrawn, or after the link expired when it was created with an expiration. The link is kept, and it is served again when sharing is turned on again or the permission is returned; an expired link stays expired. Each entry includes the full share URL that you can copy again if needed - perhaps you've lost the original link or need to reshare with additional people.
 
-You can modify what's included in a share by toggling the summary and notes checkboxes directly in this interface. These changes take effect immediately for anyone accessing the link. This is useful when you initially share just the transcription but later decide to include the summary, or when you want to remove notes that are no longer relevant.
+You can modify what's included in a share by toggling the summary, notes and files checkboxes directly in this interface. These changes take effect immediately for anyone accessing the link. This is useful when you initially share just the transcription but later decide to include the summary, or when you want to remove notes that are no longer relevant. Turning off files also stops new downloads through file links that were copied earlier. Copies that people have already saved are not affected.
 
 The delete button next to each share instantly revokes access. Once deleted, the share link becomes invalid and anyone trying to access it will see an error message. This gives you complete control over the lifecycle of your shared content.
 
 ## Security and Privacy Considerations
 
-Speakr requires HTTPS for all sharing operations, ensuring that share links can only be created and accessed over secure connections. This protects the content during transmission and prevents interception of sensitive recordings.
+Speakr requires HTTPS when a public link is created, so the link is not handed out over an unprotected connection and the address in it starts with `https://`. Opening the link then follows the deployment: the recipient reaches the instance over whatever scheme that address uses, and you should keep the instance on HTTPS so their access is encrypted too.
 
 Each share link contains a cryptographically secure random token that's unique to that specific share. These tokens are generated using security best practices and are long enough to make guessing or brute-force attacks infeasible. Even if someone knows you've shared other recordings, they cannot derive or guess the links to those shares.
 
 It's important to understand that share links don't require authentication - anyone with the link can access the recording. This makes sharing convenient but means you should treat these links with the same care you'd treat sensitive documents. Share them only through secure channels like encrypted email or private messages, never post them publicly, and revoke access when it's no longer needed.
 
-The system doesn't track who accesses shared links or how often they're viewed. This respects recipient privacy but means you won't know if a link has been forwarded to others. If you need tighter access control, consider asking recipients to create Speakr accounts instead of using public sharing.
+Public opens and audio plays are recorded in the audit log when audit logging is enabled (the default): one row per 30 minutes and event type for each link and visitor, with the share id, the client address (subject to `audit_log_store_ip`) and the user agent. A visitor has no account, so the log does not tell you who they are, and a link forwarded to someone else looks like any other visitor. If you need to know who can read a recording, share it internally with accounts instead of using public links.
 
 ## Best Practices for Sharing
 
@@ -224,8 +236,8 @@ Legal and compliance groups may require unedited transcriptions of important con
 
 Share links are designed for occasional sharing with individuals or small groups, not for mass distribution or public posting. The system isn't optimized for hundreds of concurrent viewers, and publicly posted links could expose sensitive information to unintended audiences.
 
-Currently, shares don't expire automatically, though this feature may be added in future updates. Once created, a share link remains valid until you manually revoke it. This means you should periodically review your shared recordings and remove access to those no longer needed.
+Share links created in the web app don't expire automatically. A link created through API v1 can be given an expiration (`expires_in_days`); the expiration is set only when a new link is created. The web dialog reuses the existing link for a recording, so a link first created through the API keeps the expiration it was given. A request without `force_new` reuses the existing link and leaves its expiration unchanged, so a link with a different expiration requires a new link; the earlier link keeps its own expiry and continues to work until it expires or is revoked. A public link remains valid until it is revoked or expires, so you should periodically review your shared recordings and remove access to those no longer needed.
 
-The sharing feature is only available over HTTPS connections for security reasons. If you're running Speakr on a local network without SSL certificates, you won't be able to create share links. This is a deliberate security measure to prevent sensitive recordings from being shared over unencrypted connections.
+The sharing feature creates links only over HTTPS connections for security reasons. If you're running Speakr on a local network without SSL certificates, you won't be able to create share links. This is a deliberate security measure to prevent sensitive recordings from being shared over unencrypted connections. Whether a recipient can open a created link still depends on their network access to the deployment.
 
 Recipients need a modern web browser to view shared recordings. The audio player and transcription display require JavaScript and HTML5 support. While this covers the vast majority of users, recipients using very old browsers or restrictive corporate environments might experience issues.

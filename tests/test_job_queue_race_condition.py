@@ -12,9 +12,9 @@ method (via the module-level `job_queue` singleton) rather than re-implementing
 the claim SQL inline, so a regression in the source claim logic would fail here.
 """
 
-import os
 import sys
 import threading
+import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -23,18 +23,52 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
 def _make_user(db, User):
-    """Get the first existing user or create a throwaway test user."""
-    user = User.query.first()
-    if user:
-        return user, False
-    user = User(username='test_race_condition_user', email='test_race@example.com')
+    """Create a throwaway user for one test.
+
+    The name is new on every call and fits the 20 characters of the username
+    column, so the test does not depend on the users of other tests.
+    """
+    tag = uuid.uuid4().hex[:12]
+    user = User(username=f"race_{tag}", email=f"race_{tag}@example.com")
     # Different User models expose different password attributes; set whatever
     # exists so the row is valid without depending on a specific hashing path.
     if hasattr(user, 'password_hash'):
         user.password_hash = 'unused'
     db.session.add(user)
     db.session.commit()
-    return user, True
+    return user
+
+
+def _delete_user(db, User, user_id):
+    """Delete the user of _make_user; the caller commits."""
+    user = db.session.get(User, user_id)
+    if user:
+        db.session.delete(user)
+
+
+def _set_aside_other_jobs(db, ProcessingJob, own_ids):
+    """Take the queued jobs of earlier tests out of the queue for one test.
+
+    _claim_next_job claims the next queued job of any user, so a queued job
+    that an earlier test file left in the database would be claimed in place
+    of the jobs of this test. Returns the ids for _put_back_jobs.
+    """
+    rows = ProcessingJob.query.filter(
+        ProcessingJob.status == 'queued',
+        ProcessingJob.id.notin_(own_ids),
+    ).all()
+    ids = [row.id for row in rows]
+    for row in rows:
+        row.status = 'set_aside'
+    db.session.commit()
+    return ids
+
+
+def _put_back_jobs(db, ProcessingJob, ids):
+    """Queue the jobs of _set_aside_other_jobs again; the caller commits."""
+    if ids:
+        ProcessingJob.query.filter(ProcessingJob.id.in_(ids)).update(
+            {'status': 'queued'}, synchronize_session=False)
 
 
 def test_atomic_job_claiming():
@@ -53,9 +87,9 @@ def test_atomic_job_claiming():
     # opens the test DB. We never call start(), so no worker threads spawn.
     job_queue.init_app(app)
 
-    created_user = False
     with app.app_context():
-        test_user, created_user = _make_user(db, User)
+        test_user = _make_user(db, User)
+        user_id = test_user.id
 
         recording = Recording(
             user_id=test_user.id,
@@ -77,6 +111,7 @@ def test_atomic_job_claiming():
 
         job_id = job.id
         recording_id = recording.id
+        set_aside = _set_aside_other_jobs(db, ProcessingJob, [job_id])
         print(f"Created test job {job_id} with status 'queued'")
 
     successful_claims = []
@@ -122,6 +157,9 @@ def test_atomic_job_claiming():
             r = db.session.get(Recording, recording_id)
             if r:
                 db.session.delete(r)
+            _put_back_jobs(db, ProcessingJob, set_aside)
+            db.session.commit()
+            _delete_user(db, User, user_id)
             db.session.commit()
 
 
@@ -144,7 +182,8 @@ def test_multiple_jobs_fair_distribution():
     recording_ids = []
 
     with app.app_context():
-        test_user, _ = _make_user(db, User)
+        test_user = _make_user(db, User)
+        user_id = test_user.id
 
         for i in range(num_jobs):
             recording = Recording(
@@ -167,6 +206,7 @@ def test_multiple_jobs_fair_distribution():
             db.session.commit()
             job_ids.append(jb.id)
 
+        set_aside = _set_aside_other_jobs(db, ProcessingJob, job_ids)
         print(f"Created {num_jobs} test jobs: {job_ids}")
 
     claimed_jobs = []
@@ -193,7 +233,8 @@ def test_multiple_jobs_fair_distribution():
         print("\n[PASS] All jobs claimed exactly once!")
     finally:
         # Cleanup must run even if the assertions above fail, so synthetic
-        # 'Test Distribution Recording N' rows don't leak into the dev DB.
+        # 'Test Distribution Recording N' rows and the test user don't leak
+        # into the dev DB.
         with app.app_context():
             for jid in job_ids:
                 j = db.session.get(ProcessingJob, jid)
@@ -203,27 +244,7 @@ def test_multiple_jobs_fair_distribution():
                 r = db.session.get(Recording, rid)
                 if r:
                     db.session.delete(r)
+            _put_back_jobs(db, ProcessingJob, set_aside)
             db.session.commit()
-
-
-if __name__ == '__main__':
-    print("=" * 60)
-    print("Job Queue Race Condition Tests")
-    print("=" * 60)
-
-    try:
-        test_atomic_job_claiming()
-        test_multiple_jobs_fair_distribution()
-
-        print("\n" + "=" * 60)
-        print("All tests passed!")
-        print("=" * 60)
-
-    except AssertionError as e:
-        print(f"\n[FAIL] Test failed: {e}")
-        sys.exit(1)
-    except Exception as e:
-        print(f"\n[ERROR] Unexpected error: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+            _delete_user(db, User, user_id)
+            db.session.commit()

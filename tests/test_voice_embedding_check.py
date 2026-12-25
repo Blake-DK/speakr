@@ -21,6 +21,8 @@ from src.database import db
 from src.models import SystemSetting
 from src.services import voice_embedding_check as vec
 
+from tests.support import login as _login
+
 
 REF = [0.10, -0.20, 0.30, 0.40] * 64          # 256 dims, stands in for the baseline
 SAME = list(REF)
@@ -385,12 +387,6 @@ def admin_client():
         db.session.commit()
 
 
-def _login(client, user_id):
-    with client.session_transaction() as sess:
-        sess['_user_id'] = str(user_id)
-        sess['_fresh'] = True
-
-
 def test_status_endpoint_never_probes(admin_client):
     """A page load must not put a transcription job through the ASR service."""
     client, (admin_id, _) = admin_client
@@ -400,6 +396,37 @@ def test_status_endpoint_never_probes(admin_client):
     assert resp.status_code == 200
     assert 'status' in resp.get_json()
     probe.assert_not_called()
+
+
+def test_the_status_says_whether_vectors_are_computed_on_this_server(admin_client, monkeypatch, tmp_path):
+    """The admin page reads the state of the local extractor, with the cause
+    in one word when it is not active, and the path it was looked for at."""
+    from src.services import local_voice_embeddings as local
+    client, (admin_id, _) = admin_client
+    _login(client, admin_id)
+    monkeypatch.delenv('LOCAL_SPEAKER_EMBEDDINGS', raising=False)
+    monkeypatch.delenv('LOCAL_SPEAKER_EMBEDDING_MODEL', raising=False)
+    local._checked.clear()
+    # The default: off, with the file of the image as the path.
+    body = client.get('/admin/voice-embeddings/status').get_json()
+    assert body['local'] == {'state': 'off', 'enabled': False, 'model_path': local.BUNDLED_MODEL_PATH,
+                             'space_id': body['local']['space_id']}
+    path = str(tmp_path / 'absent.onnx')
+    monkeypatch.setenv('LOCAL_SPEAKER_EMBEDDINGS', 'true')
+    monkeypatch.setenv('LOCAL_SPEAKER_EMBEDDING_MODEL', path)
+    with patch.object(local, 'find_spec', return_value=object()):
+        body = client.get('/admin/voice-embeddings/status').get_json()
+    assert (body['local']['state'], body['local']['model_path']) == ('model_missing', path)
+    local._checked.clear()
+    with patch.object(local, 'find_spec', return_value=None):
+        assert client.get('/admin/voice-embeddings/status').get_json()['local']['state'] == 'package_missing'
+    monkeypatch.setenv('LOCAL_SPEAKER_EMBEDDINGS', 'false')
+    assert client.get('/admin/voice-embeddings/status').get_json()['local']['state'] == 'off'
+    local._checked.clear()
+    # A check that finds no vectors on the service still answers with the spaces.
+    with patch.object(vec, 'embeddings_supported', return_value=False):
+        checked = client.post('/admin/voice-embeddings/check').get_json()
+    assert checked['supported'] is False and checked['local']['state'] == 'off' and 'spaces' in checked
 
 
 def test_a_non_admin_cannot_read_or_change_the_verdict(admin_client):

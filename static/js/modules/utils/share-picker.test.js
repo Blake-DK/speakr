@@ -4,6 +4,7 @@ import {
     availableSearchResults,
     canGrantPermission,
     changedPermissions,
+    fetchPublicSharing,
     isSearchableQuery,
     needsFullIdentifierHint,
     resolveSearchScope,
@@ -109,6 +110,9 @@ describe('canGrantPermission', () => {
         expect(canGrantPermission({ can_edit: true }, { can_edit: false }, 'can_edit')).toBe(true);
         expect(canGrantPermission({ can_edit: false }, { can_edit: true }, 'can_edit')).toBe(true);
         expect(canGrantPermission({ can_edit: false }, { can_edit: false }, 'can_edit')).toBe(false);
+        const others = { can_edit: true, can_reshare: false, permissions_lower_only: true };
+        expect(canGrantPermission(others, { can_edit: true, can_reshare: true }, 'can_edit')).toBe(true);
+        expect(canGrantPermission(others, { can_edit: true, can_reshare: true }, 'can_reshare')).toBe(false);
     });
 });
 
@@ -118,5 +122,33 @@ describe('changedPermissions', () => {
             .toEqual({ can_edit: true });
         expect(changedPermissions({ can_edit: true, can_reshare: false }, { can_edit: true, can_reshare: false }))
             .toBeNull();
+    });
+});
+
+// #685: the share dialog offers public links only on a clear yes
+describe('fetchPublicSharing', () => {
+    const answer = (ok, body) => async (url) => {
+        expect(url).toBe('/api/permissions/can-share-publicly');
+        return { ok, json: async () => body };
+    };
+
+    const denied = { links: false, attachments: false };
+
+    it('requires a separate yes for files', async () => {
+        expect(await fetchPublicSharing(answer(true, { can_share_publicly: true })))
+            .toEqual({ links: true, attachments: false });
+        expect(await fetchPublicSharing(answer(true, { can_share_publicly: true, can_share_attachments: true })))
+            .toEqual({ links: true, attachments: true });
+    });
+
+    it('offers neither option without permission to create links', async () => {
+        expect(await fetchPublicSharing(answer(true, { can_share_publicly: false, can_share_attachments: true })))
+            .toEqual(denied);
+    });
+
+    it('denies both on an error answer, a missing field or a failed request', async () => {
+        expect(await fetchPublicSharing(answer(false, { can_share_publicly: true }))).toEqual(denied);
+        expect(await fetchPublicSharing(answer(true, {}))).toEqual(denied);
+        expect(await fetchPublicSharing(async () => { throw new Error('offline'); })).toEqual(denied);
     });
 });

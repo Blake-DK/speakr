@@ -39,6 +39,8 @@ from src.file_exporter import (
     apply_filename_template_for_user,
 )
 
+from tests.support import login as _login
+
 app.config["WTF_CSRF_ENABLED"] = False
 
 
@@ -57,12 +59,6 @@ def _mk_user(prefix="xf", template=None):
     db.session.add(user)
     db.session.commit()
     return user
-
-
-def _login(client, user):
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
 
 
 def _mk_recording(user, **kwargs):
@@ -222,7 +218,7 @@ def test_export_stores_filename_and_reexport_uses_it():
 
 
 def test_export_default_template_writes_legacy_path():
-    with app.app_context(), _export_env() as tmpdir:
+    with app.app_context(), _export_env():
         user = _mk_user(template=None)
         rec = _mk_recording(user)
         path = export_recording(rec.id)
@@ -287,7 +283,7 @@ def test_apply_filename_template_endpoint_renames_disk_and_db():
         user = _mk_user(template=None)
         rec1 = _mk_recording(user, title="Alpha Review")
         rec2 = _mk_recording(user, title="Beta Review")
-        rec3 = _mk_recording(user, title="Never Exported")
+        _mk_recording(user, title="Never Exported")
 
         # Simulate legacy exports on disk (NULL export_filename in DB).
         udir = _user_dir(tmpdir, user)
@@ -363,34 +359,23 @@ def test_apply_filename_template_requires_login():
 # Settings form (POST /account)
 # --------------------------------------------------------------------------- #
 
-def test_account_post_saves_template():
+@pytest.mark.parametrize('stored, posted, saved', [
+    pytest.param(None, "{{date}} {{title}}", "{{date}} {{title}}", id='saves the template'),
+    pytest.param("{{title}}", "   ", None, id='empty template saves null'),
+])
+def test_account_post_saves_template(stored, posted, saved):
     with app.app_context():
-        user = _mk_user()
+        user = _mk_user(template=stored)
         client = app.test_client()
         _login(client, user)
         resp = client.post(
             "/account",
-            data={"export_filename_template": "{{date}} {{title}}"},
+            data={"export_filename_template": posted},
             headers={"X-Requested-With": "XMLHttpRequest"},
         )
         assert resp.status_code == 200
         db.session.expire_all()
-        assert db.session.get(User, user.id).export_filename_template == "{{date}} {{title}}"
-
-
-def test_account_post_empty_template_saves_null():
-    with app.app_context():
-        user = _mk_user(template="{{title}}")
-        client = app.test_client()
-        _login(client, user)
-        resp = client.post(
-            "/account",
-            data={"export_filename_template": "   "},
-            headers={"X-Requested-With": "XMLHttpRequest"},
-        )
-        assert resp.status_code == 200
-        db.session.expire_all()
-        assert db.session.get(User, user.id).export_filename_template is None
+        assert db.session.get(User, user.id).export_filename_template == saved
 
 
 def test_account_post_rejects_path_separators():
@@ -408,9 +393,3 @@ def test_account_post_rejects_path_separators():
         db.session.expire_all()
         # Original template untouched.
         assert db.session.get(User, user.id).export_filename_template == "{{title}}"
-
-
-if __name__ == "__main__":
-    # Legacy standalone invocation support (mirrors other test files).
-    import pytest
-    sys.exit(pytest.main([__file__, "-v"]))

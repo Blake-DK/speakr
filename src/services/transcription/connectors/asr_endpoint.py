@@ -4,6 +4,12 @@ ASR Endpoint connector for custom self-hosted ASR services.
 Supports whisper-asr-webservice, WhisperX, and other compatible ASR services
 that expose a /asr endpoint. A WhisperX ASR service that advertises the
 asynchronous jobs API in /health (0.5.0 and later) is used through POST /jobs.
+
+A service with a key set (API_KEY of the WhisperX ASR service 0.5.3 and later,
+or a proxy in front of another service) gets the key of the configuration as
+"Authorization: Bearer <key>" with every request. The key belongs to the
+configured address: redirects are not followed, and without a key no header is
+sent.
 """
 
 import email.utils
@@ -16,8 +22,9 @@ import time
 from datetime import datetime, timezone
 
 import httpx
-from typing import Dict, Any, Set, Optional
+from typing import Dict, Any, Iterable, Set, Optional
 
+from ..base import effective_asr_timeout
 from ..base import (
     BaseTranscriptionConnector,
     TranscriptionCapability,
@@ -25,6 +32,10 @@ from ..base import (
     TranscriptionResponse,
     TranscriptionSegment,
     ConnectorSpecifications,
+    PROBE_TIMEOUT_SECONDS,
+    ProbeResult,
+    probe_failure,
+    probe_result_from_response,
 )
 from ..exceptions import TranscriptionError, ConfigurationError, ProviderError
 from src.config.app_config import ASR_ENABLE_CHUNKING, ASR_MAX_DURATION_SECONDS
@@ -43,11 +54,14 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         TranscriptionCapability.DIARIZATION,
         TranscriptionCapability.TIMESTAMPS,
         TranscriptionCapability.LANGUAGE_DETECTION,
+        TranscriptionCapability.LANGUAGE_SELECTION,
         TranscriptionCapability.SPEAKER_COUNT_CONTROL,  # Supports min/max speakers
         TranscriptionCapability.HOTWORDS,
         TranscriptionCapability.INITIAL_PROMPT,
     }
     PROVIDER_NAME = "asr_endpoint"
+    DISPLAY_NAME = "WhisperX / ASR endpoint"
+    DESCRIPTION = "A self-hosted WhisperX or whisper-asr webservice, reached over HTTP."
     # A job of the WhisperX jobs API is saved on the processing job, so a
     # retry or a restart polls it instead of submitting the audio again.
     SUPPORTS_TASK_RESUME = True
@@ -67,6 +81,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         Args:
             config: Configuration dict with keys:
                 - base_url: ASR service base URL (required)
+                - api_key: API key of the service (optional), sent as a bearer token
                 - timeout: Request timeout in seconds (default: 1800)
                 - return_speaker_embeddings: Whether to request embeddings (default: False)
                 - diarize: Whether to enable diarization by default (default: True)
@@ -74,6 +89,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         super().__init__(config)
 
         self.base_url = config['base_url'].rstrip('/')
+        self.api_key = (config.get('api_key') or '').strip()
         self._config_timeout = config.get('timeout', 1800)  # 30 minutes default
         self.return_embeddings = config.get('return_speaker_embeddings', False)
         self.default_diarize = config.get('diarize', True)
@@ -89,7 +105,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 max_duration_seconds=ASR_MAX_DURATION_SECONDS,
                 handles_chunking_internally=False,  # App handles chunking
                 recommended_chunk_seconds=recommended_chunk,
-            )
+                    )
             logger.info(
                 f"ASR chunking enabled: max_duration={ASR_MAX_DURATION_SECONDS}s, "
                 f"recommended_chunk={recommended_chunk}s"
@@ -100,7 +116,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 max_file_size_bytes=None,
                 max_duration_seconds=None,
                 handles_chunking_internally=True,
-            )
+                    )
 
         # Add speaker embeddings capability if enabled
         if self.return_embeddings:
@@ -108,31 +124,19 @@ class ASREndpointConnector(BaseTranscriptionConnector):
 
     @property
     def timeout(self):
-        """Get ASR timeout, reading fresh from env/DB each time to respect runtime changes."""
-        # Environment variables take priority
-        env_timeout = os.environ.get('ASR_TIMEOUT') or os.environ.get('asr_timeout_seconds')
-        if env_timeout:
-            try:
-                return int(env_timeout)
-            except (ValueError, TypeError):
-                pass
-
-        # Try database setting (Admin UI)
-        try:
-            from src.models import SystemSetting
-            db_timeout = SystemSetting.get_setting('asr_timeout_seconds', None)
-            if db_timeout is not None:
-                return int(db_timeout)
-        except Exception:
-            pass
-
-        # Fall back to config value from initialization
-        return self._config_timeout
+        """The asr_timeout_seconds setting (saved, else ASR_TIMEOUT in .env),
+        else the timeout of the connector's configuration. Read on every
+        request, so a saved change applies to the next one."""
+        return effective_asr_timeout(self._config_timeout)
 
     def _validate_config(self) -> None:
         """Validate required configuration."""
         if not self.config.get('base_url'):
             raise ConfigurationError("base_url is required for ASR endpoint connector")
+        # httpx quotes a header value it cannot send in its error text, so
+        # such a key is refused here, without the value.
+        if not _sendable_key((self.config.get('api_key') or '').strip()):
+            raise ConfigurationError("The API key contains characters that cannot be sent in an HTTP header")
 
     def transcribe(self, request: TranscriptionRequest) -> TranscriptionResponse:
         """
@@ -236,7 +240,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
             logger.info(f"Sending ASR request to {url} with params: {loggable_params(params)} (timeout: {self.timeout}s)")
             logger.debug(f"ASR request params in full: {params}")
 
-            with self._http_client() as client:
+            with self._client() as client:
                 response = client.post(url, params=params, files=files, timeout=timeout)
                 logger.info(f"ASR request completed with status: {response.status_code}")
                 response.raise_for_status()
@@ -263,6 +267,8 @@ class ASREndpointConnector(BaseTranscriptionConnector):
             return self._parse_response(data)
 
         except httpx.HTTPStatusError as e:
+            if e.response.status_code in KEY_REFUSED_STATUSES:
+                raise self._key_error(e.response.status_code) from e
             # Capture the upstream response body so the actual error message
             # (e.g. faster-whisper's "Invalid model size 'whisper-tiny'") is
             # preserved instead of being collapsed to just a status code.
@@ -290,19 +296,59 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 if body_excerpt
                 else f"ASR request failed with status {e.response.status_code}"
             )
-            raise ProviderError(
+            error = ProviderError(
                 detail,
                 provider=self.PROVIDER_NAME,
                 status_code=e.response.status_code
-            ) from e
+            )
+            # The whole file was sent before this answer arrived. A 504 is a
+            # gateway that gave up waiting: the service may still be working
+            # on the audio, so the job fails instead of sending the file
+            # again, as after a read timeout (#756). A 502 is retried: the
+            # service behind the gateway is down or restarting, and nothing
+            # is working on the audio. Any other status keeps the provider's
+            # Retry-After for the job queue to use as the retry delay.
+            if e.response.status_code == 504:
+                error.permanent = True
+            else:
+                try:
+                    retry_after = _retry_after(e.response)
+                except Exception:
+                    retry_after = None
+                if retry_after is not None:
+                    error.retry_after = retry_after
+            raise error from e
+
+        except httpx.ReadTimeout as e:
+            # The whole file was sent and the answer timed out. The service
+            # may still be working on the audio, so the job is not retried
+            # with a second upload of the file (#756, #771). A connect or
+            # write timeout below is retried: the file did not fully arrive.
+            logger.error(f"ASR request timed out after {self.timeout}s waiting for the answer")
+            error = TranscriptionError(
+                f"ASR request timed out after {self.timeout}s waiting for the answer; "
+                f"the service may still be processing the audio")
+            error.permanent = True
+            raise error from e
 
         except httpx.TimeoutException as e:
             logger.error(f"ASR request timed out after {self.timeout}s")
             raise TranscriptionError(f"ASR request timed out after {self.timeout}s") from e
 
         except Exception as e:
+            refused = self._key_refused_during_upload(e)
+            if refused is not None:
+                raise refused from e
             error_msg = str(e)
             log_failure(logger, logging.ERROR, "ASR transcription failed", e)
+            if isinstance(e, ProviderError):
+                # Same text, with the status code of the answer kept
+                error = ProviderError(f"ASR transcription failed: {error_msg}", provider=self.PROVIDER_NAME,
+                                      status_code=e.status_code)
+                for attr in ('permanent', 'retry_after'):
+                    if hasattr(e, attr):
+                        setattr(error, attr, getattr(e, attr))
+                raise error from e
             raise TranscriptionError(f"ASR transcription failed: {error_msg}") from e
 
     # -- Asynchronous jobs (WhisperX ASR service 0.5.0 and later) -----------
@@ -310,18 +356,38 @@ class ASREndpointConnector(BaseTranscriptionConnector):
     def _http_client(self, **kwargs) -> httpx.Client:
         return httpx.Client(**kwargs)
 
+    def _client(self, **kwargs) -> httpx.Client:
+        """The client of every request to the service, with the key when one is set."""
+        return self._http_client(**_key_options(self.api_key), **kwargs)
+
+    def _key_error(self, status: int) -> 'ServiceKeyError':
+        """The failure for a 401 or 403 answer. The body is not part of it."""
+        error = ServiceKeyError(status, key_sent=bool(self.api_key), provider=self.PROVIDER_NAME)
+        logger.error(str(error))
+        return error
+
+    def _key_refused_during_upload(self, error: Exception) -> Optional['ServiceKeyError']:
+        """The key error behind a connection that broke during an upload, or None.
+
+        The WhisperX ASR service checks the key before it reads the body and
+        then closes the connection. With a large file the 401 can be lost and
+        the upload ends with a connection error, which would be retried. The
+        model list needs the same key and shows the reason.
+        """
+        if not isinstance(error, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
+            return None
+        try:
+            with self._client(timeout=HEALTH_TIMEOUT_SECONDS) as client:
+                status = client.get(f"{self.base_url}/v1/models").status_code
+        except Exception as e:
+            logger.debug(f"ASR key check failed: {type(e).__name__}")
+            return None
+        return self._key_error(status) if status in KEY_REFUSED_STATUSES else None
+
     def _async_jobs_enabled(self) -> bool:
         """The asr_async_jobs setting (ASR_ASYNC_JOBS in .env, default on)."""
-        from src.utils.system_settings import env_fallback
-        fallback = env_fallback('ASR_ASYNC_JOBS', True)
-        try:
-            from flask import has_app_context
-            if has_app_context():
-                from src.models import SystemSetting
-                return bool(SystemSetting.get_setting('asr_async_jobs', fallback))
-        except Exception:
-            pass
-        return fallback
+        from src.utils import system_settings
+        return bool(system_settings.get('asr_async_jobs'))
 
     def _job_capabilities(self) -> Optional[Dict[str, Any]]:
         """The service's job capabilities, or None when it has no jobs API.
@@ -330,7 +396,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         /health gives no JSON. Services before 0.5.0 report no such object.
         """
         try:
-            with self._http_client(timeout=HEALTH_TIMEOUT_SECONDS) as client:
+            with self._client(timeout=HEALTH_TIMEOUT_SECONDS) as client:
                 for path in ('/health', '/'):
                     try:
                         response = client.get(f"{self.base_url}{path}")
@@ -388,7 +454,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         resubmits_left = 1
 
         try:
-            with self._http_client() as client:
+            with self._client() as client:
                 try:
                     while True:
                         if job_id is None:
@@ -453,6 +519,9 @@ class ASREndpointConnector(BaseTranscriptionConnector):
             logger.error(f"ASR job request timed out: {e}")
             raise TranscriptionError(f"ASR job request timed out after {self.timeout}s") from e
         except Exception as e:
+            refused = self._key_refused_during_upload(e)
+            if refused is not None:
+                raise refused from e
             log_failure(logger, logging.ERROR, "ASR transcription failed", e)
             raise TranscriptionError(f"ASR transcription failed: {e}") from e
 
@@ -538,7 +607,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 status = data.get('status')
                 self._note_progress(job_id, data, request, state)
                 if status == 'done':
-                    result = self._fetch_result(client, job_id)
+                    result = self._fetch_result(client, job_id, request, deadline)
                     if result is not None:
                         return result
                 elif status == 'error':
@@ -554,31 +623,78 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 wait = _poll_wait(data, response)
 
             if _now() + wait > deadline:
-                outlook = ("a retry resumes the same job" if request.save_provider_task is not None
-                           else "the job is deleted on the service")
-                raise TranscriptionError(
-                    f"ASR job {job_id} timed out after {self.timeout}s (status {status}); {outlook}")
+                raise self._job_timeout_error(job_id, status, request)
             _sleep(wait)
 
-    def _fetch_result(self, client, job_id: str) -> Optional[Dict[str, Any]]:
-        """GET /jobs/{id}/result as JSON; None while the job is unfinished."""
-        timeout = httpx.Timeout(None, connect=60.0, read=float(self.timeout), write=60.0, pool=None)
-        response = client.get(f"{self.base_url}/jobs/{job_id}/result",
-                              params={'output_format': 'json'}, timeout=timeout)
-        if response.status_code == 202:
-            return None
-        if response.status_code == 404:
-            raise _RemoteJobGone("the result has expired or is not known to the service")
-        if response.status_code == 409:
-            raise RemoteJobFailed(f"ASR job {job_id} ended without a result", permanent=False,
-                                  provider=self.PROVIDER_NAME)
-        if response.status_code != 200:
-            self._raise_for_status(response, f"ASR job {job_id} result")
-        data = _json_body(response)
-        if not isinstance(data, dict):
-            raise ProviderError(f"ASR job {job_id} returned an invalid result",
-                                provider=self.PROVIDER_NAME, status_code=response.status_code)
-        return data
+    def _job_timeout_error(self, job_id: str, status: Any,
+                           request: TranscriptionRequest) -> TranscriptionError:
+        """The attempt deadline expired; a saved remote job is resumed by the retry."""
+        outlook = ("a retry resumes the same job" if request.save_provider_task is not None
+                   else "the job is deleted on the service")
+        return TranscriptionError(
+            f"ASR job {job_id} timed out after {self.timeout}s (status {status}); {outlook}")
+
+    def _fetch_result(self, client, job_id: str, request: TranscriptionRequest,
+                      deadline: float) -> Optional[Dict[str, Any]]:
+        """GET /jobs/{id}/result as JSON, streamed; None while the job is unfinished.
+
+        The body is read in chunks with the attempt deadline and the cancel
+        mark checked between them (and before the request is sent, and again
+        once the headers arrive), so a service that trickles the result is
+        stopped at the first chunk after the timeout or a cancel instead of
+        holding the worker indefinitely. The httpx
+        connect/read timeouts are capped at the time remaining when the
+        download starts: that timeout applies per read, so a service that
+        falls silent aborts within it counted from its last chunk, and a
+        cancel landing during that silence is noticed only when it fires.
+        Transport errors mid-body propagate to the caller, which already
+        turns them into a retryable attempt failure.
+        """
+        if request.should_cancel and request.should_cancel():
+            raise JobCanceled(job_id)
+        remaining = deadline - _now()
+        if remaining <= 0:
+            raise self._job_timeout_error(job_id, 'done', request)
+        timeout = httpx.Timeout(None, connect=min(60.0, remaining), read=remaining, write=60.0, pool=None)
+        with client.stream("GET", f"{self.base_url}/jobs/{job_id}/result",
+                           params={'output_format': 'json'}, timeout=timeout) as response:
+            # The headers took whatever time they took: recheck before
+            # acting on the status, against a cancel or the deadline that
+            # landed while waiting for them.
+            if request.should_cancel and request.should_cancel():
+                raise JobCanceled(job_id)
+            if _now() >= deadline:
+                raise self._job_timeout_error(job_id, 'done', request)
+            if response.status_code == 202:
+                return None
+            if response.status_code == 404:
+                raise _RemoteJobGone("the result has expired or is not known to the service")
+            if response.status_code == 409:
+                raise RemoteJobFailed(f"ASR job {job_id} ended without a result", permanent=False,
+                                      provider=self.PROVIDER_NAME)
+            chunks = []
+            for chunk in response.iter_bytes():
+                chunks.append(chunk)
+                if request.should_cancel and request.should_cancel():
+                    raise JobCanceled(job_id)
+                if _now() >= deadline:
+                    raise self._job_timeout_error(job_id, 'done', request)
+            body = b''.join(chunks)
+            # iter_bytes() already decoded any content-encoding; this copy is
+            # only parsed, never sent, so drop the wire encoding/length
+            # headers instead of decoding a second time.
+            headers = httpx.Headers([(name, value) for name, value in response.headers.raw
+                                     if name.lower() not in (b'content-encoding', b'content-length',
+                                                            b'transfer-encoding')])
+            assembled = httpx.Response(response.status_code, headers=headers,
+                                       content=body, request=response.request)
+            if response.status_code != 200:
+                self._raise_for_status(assembled, f"ASR job {job_id} result")
+            data = _json_body(assembled)
+            if not isinstance(data, dict):
+                raise ProviderError(f"ASR job {job_id} returned an invalid result",
+                                    provider=self.PROVIDER_NAME, status_code=response.status_code)
+            return data
 
     def _delete_job(self, client, job_id: str) -> bool:
         """DELETE /jobs/{id}: the job and its transcript leave the service.
@@ -603,7 +719,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 or not _valid_job_id(saved.get('job_id')):
             return True
         try:
-            with self._http_client(timeout=CANCEL_TIMEOUT_SECONDS) as client:
+            with self._client(timeout=CANCEL_TIMEOUT_SECONDS) as client:
                 return self._delete_job(client, saved['job_id'])
         except Exception as e:
             logger.warning(f"ASR job {saved['job_id']} could not be deleted on the service: {e}")
@@ -643,6 +759,8 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                     request.report_progress(done, 100)
 
     def _raise_for_status(self, response: httpx.Response, what: str) -> None:
+        if response.status_code in KEY_REFUSED_STATUSES:
+            raise self._key_error(response.status_code)
         body_excerpt = summarize_error_body(response.text or '', 800)
         logger.error(f"{what} failed: {describe_body(response.status_code, response.text)}")
         logger.debug(f"{what} failed with status {response.status_code}: {body_excerpt}")
@@ -727,8 +845,10 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         not, in which case we return an empty list.
         """
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with self._client(timeout=10.0) as client:
                 resp = client.get(f"{self.base_url}/v1/models")
+                if resp.status_code in KEY_REFUSED_STATUSES:
+                    self._key_error(resp.status_code)
                 if resp.status_code != 200:
                     return []
                 data = resp.json().get('data', [])
@@ -747,7 +867,7 @@ class ASREndpointConnector(BaseTranscriptionConnector):
     def health_check(self) -> bool:
         """Check if ASR endpoint is reachable."""
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with self._client(timeout=10.0) as client:
                 # Try common health check endpoints
                 for endpoint in ['/health', '/']:
                     try:
@@ -760,6 +880,62 @@ class ASREndpointConnector(BaseTranscriptionConnector):
         except Exception:
             return False
 
+    def probe(self) -> ProbeResult:
+        options = _key_options(self.api_key)
+        health = None
+        health_status = None
+        last_error = None
+        last_status = None
+        for path in ('/health', '/'):
+            try:
+                response = httpx.get(f'{self.base_url}{path}', timeout=PROBE_TIMEOUT_SECONDS, **options)
+            except httpx.HTTPError as error:
+                last_error = error
+                continue
+            if response.status_code < 500:
+                health = response
+                health_status = response.status_code
+                break
+            last_status = response.status_code
+        if health_status is None:
+            if last_status is not None:
+                return ProbeResult(ok=False, status=last_status, message=f'HTTP {last_status}')
+            if last_error is not None:
+                return probe_failure(last_error)
+            return ProbeResult(ok=False, message='The ASR service did not answer.')
+        # /health is open on a service with a key, so the model list, which
+        # needs the key, shows whether the key is accepted.
+        models = []
+        models_status = None
+        try:
+            response = httpx.get(f'{self.base_url}/v1/models', timeout=PROBE_TIMEOUT_SECONDS, **options)
+            models_status = response.status_code
+            if models_status == 200:
+                models = probe_result_from_response(response).models
+        except httpx.HTTPError:
+            pass
+        failure = self._probe_key_failure(health, models_status)
+        if failure is not None:
+            return failure
+        return ProbeResult(ok=True, models=models, status=health_status, message='Connected.')
+
+    def _probe_key_failure(self, health: httpx.Response, models_status: Optional[int]) -> Optional[ProbeResult]:
+        """The failed probe of a service whose key is missing or refused, else None."""
+        refused = next((status for status in (models_status, health.status_code)
+                        if status in KEY_REFUSED_STATUSES), None)
+        if models_status == 200:
+            refused = None
+        if refused is None and not self.api_key and _api_key_required(health):
+            refused = 401
+        if refused is not None:
+            error = ServiceKeyError(refused, key_sent=bool(self.api_key))
+            return ProbeResult(ok=False, status=refused, message=str(error), code=error.code)
+        if self.api_key and models_status is not None and 300 <= models_status < 400:
+            return ProbeResult(ok=False, status=models_status, code=PROBE_REDIRECT, message=(
+                f'The address redirects to another address (HTTP {models_status}). '
+                'The API key is not sent there. Enter the final address as the base URL.'))
+        return None
+
     @classmethod
     def get_config_schema(cls) -> Dict[str, Any]:
         """Return JSON schema for configuration."""
@@ -770,6 +946,16 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 "base_url": {
                     "type": "string",
                     "description": "ASR service base URL (e.g., http://whisper-asr:9000)"
+                },
+                "api_key": {
+                    "type": "string",
+                    "writeOnly": True,
+                    "description": "API key of the ASR service, sent as a bearer token. Empty when the service requires none."
+                },
+                "model": {
+                    "type": "string",
+                    "examples": ["large-v3", "distil-large-v3", "medium", "small", "base", "tiny"],
+                    "description": "WhisperX model to request. The model must be installed in the ASR service."
                 },
                 "timeout": {
                     "type": "integer",
@@ -807,11 +993,37 @@ MAX_POLL_FAILURES = 5
 # without the retryable field.
 NON_RETRYABLE_CODES = frozenset({'audio_too_long', 'file_too_large', 'decode_failed', 'invalid_request'})
 
+# Answers of a service that requires a key, or does not accept the one sent.
+KEY_REFUSED_STATUSES = (401, 403)
+# ProbeResult.code of an address that redirects while a key is set.
+PROBE_REDIRECT = 'asr_redirect'
+
 _JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 
 # Replaced in tests.
 _sleep = time.sleep
 _now = time.monotonic
+
+
+class ServiceKeyError(ProviderError):
+    """The service requires an API key, or did not accept the one sent (401, 403).
+
+    Permanent: a retry sends the same key. The first sentences are matched by
+    ERROR_PATTERNS in src/utils/error_formatting.py.
+    """
+
+    def __init__(self, status: int, key_sent: bool, provider: Optional[str] = None):
+        if key_sent:
+            text = (f"The transcription service did not accept the API key (status {status}). "
+                    "An administrator can correct the key in System settings > Transcription models, "
+                    "or in ASR_API_KEY.")
+        else:
+            text = (f"The transcription service requires an API key (status {status}). "
+                    "An administrator can enter the key in System settings > Transcription models, "
+                    "or set ASR_API_KEY.")
+        super().__init__(text, provider=provider, status_code=status)
+        self.permanent = True
+        self.code = 'asr_key_rejected' if key_sent else 'asr_key_required'
 
 
 class RemoteJobFailed(ProviderError):
@@ -870,6 +1082,29 @@ def stage_word(status: Any, stage: Any) -> Optional[str]:
 
 
 _PROCESSING_JOB_GONE = "ASR job {job_id} was removed from the service: its processing job no longer exists"
+
+
+def _sendable_key(key: str) -> bool:
+    """Whether a key can be an HTTP header value (visible ASCII and spaces)."""
+    return all(' ' <= character <= '~' for character in key)
+
+
+def _key_options(api_key: str) -> Dict[str, Any]:
+    """httpx arguments that send the key; empty without a key.
+
+    A redirect is not followed, so the key and the audio stay at the
+    configured address.
+    """
+    if not api_key:
+        return {}
+    return {'headers': {'Authorization': f'Bearer {api_key}'}, 'follow_redirects': False}
+
+
+def _api_key_required(health: httpx.Response) -> bool:
+    """capabilities.api_key_required of /health (absent before 0.5.3)."""
+    data = _json_body(health)
+    capabilities = data.get('capabilities') if isinstance(data, dict) else None
+    return isinstance(capabilities, dict) and capabilities.get('api_key_required') is True
 
 
 def _valid_job_id(job_id: Any) -> bool:
@@ -946,8 +1181,13 @@ def _job_error(job_id: str, error: Any) -> RemoteJobFailed:
     return RemoteJobFailed(text, permanent=not retryable, code=code, provider=ASREndpointConnector.PROVIDER_NAME)
 
 
-def cancel_remote_job(base_url: str, job_id: str, timeout: float = CANCEL_TIMEOUT_SECONDS) -> bool:
+def cancel_remote_job(base_url: str, job_id: str, timeout: float = CANCEL_TIMEOUT_SECONDS,
+                      api_keys: Iterable[str] = ()) -> bool:
     """DELETE /jobs/{id} on the service: cancels a running job or drops its result.
+
+    ``api_keys`` are the keys configured for exactly this address
+    (asr_config.api_keys_for_address). Two models can have the same address
+    and different keys, so the next key is sent when one is refused.
 
     Best effort; returns whether the service confirmed it (200, or 404 for a
     job it no longer knows).
@@ -955,8 +1195,11 @@ def cancel_remote_job(base_url: str, job_id: str, timeout: float = CANCEL_TIMEOU
     if not _valid_job_id(job_id) or not base_url:
         return False
     try:
-        with httpx.Client(timeout=timeout) as client:
-            response = client.delete(f"{base_url.rstrip('/')}/jobs/{job_id}")
+        for api_key in tuple(api_keys) or ('',):
+            with httpx.Client(timeout=timeout, **_key_options(api_key)) as client:
+                response = client.delete(f"{base_url.rstrip('/')}/jobs/{job_id}")
+            if response.status_code not in KEY_REFUSED_STATUSES:
+                break
         logger.info(f"ASR job {job_id}: cancel answered {response.status_code}")
         return response.status_code in (200, 404)
     except Exception as e:

@@ -9,7 +9,7 @@ not.
 
 Deleting a recording writes a tombstone for the owner and for every user it
 was shared with; removing an internal share writes an access_revoked
-tombstone for that user. The changes feed reads updated_at and the
+tombstone for that user and takes the user's personal tags off the recording. The changes feed reads updated_at and the
 tombstones in one order, (changed_at, kind, id), and pages with an opaque
 cursor.
 
@@ -24,7 +24,6 @@ if one is added for the recording table.
 
 import base64
 import json
-import os
 from datetime import datetime, timedelta
 
 from sqlalchemy import event, or_, and_, func, select
@@ -78,12 +77,13 @@ def effective_updated_at(recording):
 def _child_recording_ids(session):
     """{recording id: webhook field or None} for rows that belong to a recording.
 
-    Tags, events and external references are part of the owner's view
-    (fields tags, events, external_refs). Shares and a recipient's own state
+    Tags, events, attachments and external references are part of the
+    owner's view. Shares and a recipient's own state
     move updated_at but fire no recording.updated for the owner (None).
     """
-    from src.models import Event, InternalShare, RecordingTag, SharedRecordingState
-    kinds = [(RecordingTag, 'tags'), (Event, 'events'), (InternalShare, None), (SharedRecordingState, None)]
+    from src.models import Event, InternalShare, RecordingAttachment, RecordingTag, SharedRecordingState, Tag
+    kinds = [(RecordingTag, 'tags'), (Event, 'events'), (InternalShare, None),
+             (SharedRecordingState, None), (RecordingAttachment, 'attachments')]
     try:
         from src.models import RecordingExternalRef  # G8
         kinds.append((RecordingExternalRef, 'external_refs'))
@@ -100,6 +100,13 @@ def _child_recording_ids(session):
                         # References are private: only the owner's own tell
                         # the owner's webhooks something changed.
                         fields.add(('external_refs', getattr(obj, 'user_id', None)))
+                    elif field == 'tags':
+                        # A personal tag is private to its owner, a group tag
+                        # is seen by everyone who sees the recording's tags.
+                        with session.no_autoflush:
+                            tag = session.get(Tag, obj.tag_id) if obj.tag_id is not None else obj.tag
+                        personal = tag is not None and tag.group_id is None
+                        fields.add(('tags', tag.user_id) if personal else 'tags')
                     elif field:
                         fields.add(field)
     return ids
@@ -165,8 +172,9 @@ def _before_flush(session, flush_context, instances):
             if rec is not None and rec not in session.new:
                 rec.updated_at = now
                 plain = {f for f in fields if isinstance(f, str)}
-                if any(isinstance(f, tuple) and f[1] == rec.user_id for f in fields):
+                if ('external_refs', rec.user_id) in fields:
                     plain.add('external_refs')
+                plain.update(f for f in fields if isinstance(f, tuple) and f[0] == 'tags')
                 changes.setdefault(rid, set()).update(plain)
 
         for obj in session.deleted:
@@ -174,17 +182,20 @@ def _before_flush(session, flush_context, instances):
                 _tombstones_for_deleted_recording(session, obj, now)
             elif isinstance(obj, InternalShare) and obj.recording_id not in deleted_recordings:
                 _add_tombstone(session, obj.recording_id, obj.shared_with_user_id, now, 'access_revoked')
+                from src.services.tag_apply import drop_recipient_tags
+                drop_recipient_tags(session, obj.recording_id, obj.shared_with_user_id)
+                from src.services.voice_profiles import drop_recipient_samples
+                drop_recipient_samples(session, obj.recording_id, obj.shared_with_user_id)
 
 
 def _tombstones_for_deleted_recording(session, recording, now):
-    from src.models import InternalShare
+    from src.services.recording_access import recipient_ids
     reason = session.info.get('tombstone_reason', 'deleted')
     users = set()
     if recording.user_id is not None:
         users.add(recording.user_id)
-    for (uid,) in session.query(InternalShare.shared_with_user_id).filter(
-            InternalShare.recording_id == recording.id).all():
-        users.add(uid)
+    # Every recipient, also while sharing is off: a client may hold the recording
+    users.update(recipient_ids(recording.id, session, any_setting=True))
     for uid in users:
         _add_tombstone(session, recording.id, uid, now, reason)
 
@@ -215,11 +226,13 @@ def _after_commit(session):
     events = []
     for rid, columns in changes.items():
         fields = sorted({WEBHOOK_FIELD_NAMES.get(c, c) for c in columns
-                         if c in WEBHOOK_FIELD_NAMES or c in ('tags', 'events', 'external_refs')})
-        if fields and rid in facts:
+                         if c in WEBHOOK_FIELD_NAMES or c in ('tags', 'events', 'external_refs', 'attachments')})
+        # The users whose personal tags changed: 'tags' is named to them alone
+        tag_owners = {c[1] for c in columns if isinstance(c, tuple)}
+        if (fields or tag_owners) and rid in facts:
             user_id, title, updated_at = facts[rid]
             events.append((user_id, {'recording_id': rid, 'title': title, 'fields_changed': fields,
-                                     'updated_at': updated_at}))
+                                     'updated_at': updated_at}, tag_owners))
     if not events:
         return
     try:
@@ -227,8 +240,8 @@ def _after_commit(session):
         if not _global_enabled():
             return
         with Session(bind=session.get_bind()) as webhook_session:
-            for user_id, data in events:
-                enqueue_event(webhook_session, user_id, 'recording.updated', data)
+            for user_id, data, tag_owners in events:
+                enqueue_event(webhook_session, user_id, 'recording.updated', data, tag_owners=tag_owners)
     except Exception as e:  # webhooks never undo or fail the change itself
         import logging
         logging.getLogger(__name__).warning(f"recording.updated webhook not queued: {e}")
@@ -257,7 +270,7 @@ def prune_tombstones(now=None):
     """Remove tombstones older than RECORDING_TOMBSTONE_DAYS. Returns the count."""
     from src.models import RecordingTombstone, SystemSetting
     now = now or datetime.utcnow()
-    horizon = now - timedelta(days=_self.TOMBSTONE_DAYS)
+    horizon = now - timedelta(days=_self.RECORDING_TOMBSTONE_DAYS)
     removed = RecordingTombstone.query.filter(RecordingTombstone.deleted_at < horizon).delete(
         synchronize_session=False)
     db.session.commit()
@@ -353,8 +366,10 @@ def read_changes(user_id, cursor=None, limit=100, now=None, scope='own'):
         key, full_since = None, now   # a full pass: tombstones only from its start
 
     changed = func.coalesce(Recording.updated_at, Recording.created_at)
+    from src.services.recording_list import api_v1_list_load_options
     from src.services.recording_scope import scope_condition
-    rq = Recording.query.filter(scope_condition(user_id, scope), changed <= settle)
+    rq = (Recording.query.options(*api_v1_list_load_options())
+          .filter(scope_condition(user_id, scope), changed <= settle))
     if key:
         rq = rq.filter(_after(changed, Recording.id, _UPSERT, key))
     recs = rq.order_by(changed.asc(), Recording.id.asc()).limit(limit + 1).all()
@@ -409,24 +424,59 @@ def etag_matches(request, etag):
     return False
 
 
-def conditional(request, etag, build):
-    """304 when If-None-Match matches etag, else build() with the ETag set.
-    Call only after the access check."""
-    from flask import make_response
+# The web app revalidates from its own script and keeps the last answer in
+# memory (static/js/modules/composables/recordings.js), so the browser has no
+# reason to keep a copy: with no-store a transcript is not written to the
+# HTTP cache on disk. An API client keeps its own copy as before.
+WEB_CACHE_CONTROL = 'private, no-store'
+API_CACHE_CONTROL = 'private, no-cache'
+
+
+def list_etag_response(response, total, cache_control=API_CACHE_CONTROL):
+    """Weak ETag and If-None-Match for a page of recordings.
+
+    The tag holds the caller, every query parameter (page, per_page, sort,
+    filters), the total and a hash of the page as sent, so a change to any
+    recording on the page, to the page's order or to the number of matches
+    gives a new tag. It is applied to the finished answer, after the scope,
+    access and parameter checks: a refused request gets its error, never 304.
+    """
+    import hashlib
+    from flask import make_response, request
+    from flask_login import current_user
+
+    user_id = getattr(current_user, 'id', None)
+    params = '&'.join(f'{key}={value}' for key, value in sorted(request.args.items(multi=True)))
+    key = hashlib.sha1(f'{user_id}|{params}|{total}'.encode('utf-8')).hexdigest()[:12]
+    digest = hashlib.sha1(response.get_data()).hexdigest()[:16]
+    etag = f'W/"rl{user_id}-{key}-{digest}"'
     if etag_matches(request, etag):
         response = make_response('', 304)
-    else:
-        response = make_response(build())
-        if response.status_code != 200:
-            return response
     response.headers['ETag'] = etag
-    response.headers['Cache-Control'] = 'private, no-cache'
+    response.headers['Cache-Control'] = cache_control
+    return response
+
+
+def detail_etag_response(response, prefix, recording_id, recording, cache_control=API_CACHE_CONTROL):
+    """Weak ETag and If-None-Match for a GET on one recording.
+
+    The tag holds a prefix, the recording id, its updated_at and a hash of the
+    body, so it also changes when something outside the recording changes the
+    answer (a tag or folder name, the viewer's transcript template, voice
+    suggestions). Apply it to the finished 200 answer after the access check.
+    """
+    import hashlib
+    from flask import make_response, request
+
+    digest = hashlib.sha1(response.get_data()).hexdigest()[:16]
+    etag = f'W/"{prefix}{recording_id}-{updated_at_us(recording) if recording else 0}-{digest}"'
+    if etag_matches(request, etag):
+        response = make_response('', 304)
+    response.headers['ETag'] = etag
+    response.headers['Cache-Control'] = cache_control
     return response
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "TOMBSTONE_DAYS": ('recording_tombstone_days', 'RECORDING_TOMBSTONE_DAYS', 90),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'RECORDING_TOMBSTONE_DAYS')

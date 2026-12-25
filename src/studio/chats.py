@@ -323,7 +323,7 @@ def edit_last(message, chat, user, content):
 
 def voice_examples(project, user, excluded_ids=()):
     """The project's voice references the person may open, oldest first: [{"name", "content"}]."""
-    from src.app import has_recording_access
+    from src.services import recording_access
     from src.models import Recording
     from src.studio.models import StudioVoiceReference
     excluded = {i for i in excluded_ids if isinstance(i, int)}
@@ -335,7 +335,7 @@ def voice_examples(project, user, excluded_ids=()):
             continue
         if row.recording_id:
             rec = db.session.get(Recording, row.recording_id)
-            if rec is None or not has_recording_access(rec, user):
+            if rec is None or not recording_access.can(user, rec, recording_access.VIEW):
                 continue
             content = attachments.transcript_text(rec, timestamps=False)
         else:

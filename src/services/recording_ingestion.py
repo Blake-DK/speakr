@@ -9,9 +9,16 @@ handling and the staging cleanup (discussion #556).
 Duplicate detection:
 
 * :func:`lookup_duplicate` hashes the staged upload and finds an earlier
-  recording of the same file.
-* :func:`handle_duplicate_replay` answers a retried upload
-  (``reuse_duplicate``) with the recording it already created.
+  recording of the same bytes and the same kept span.
+* :func:`handle_duplicate_replay` answers an upload that repeats an earlier
+  one with that recording. The voice-recorder endpoint always asks for it
+  (``reuse_duplicate``). Every other upload is stored again as a new
+  recording with a ``duplicate_warning``, unless the administrator turned
+  on ``replay_duplicate_uploads``: then :func:`find_replayable_duplicate`
+  picks the earlier recording to answer with, if one is usable and was made
+  with the same options. The file monitor and the meeting bots never
+  replay, and neither does a join part or an upload with
+  ``allow_duplicate=true``.
 
 Size policy:
 
@@ -60,6 +67,7 @@ Assembly:
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple, Optional
@@ -72,27 +80,33 @@ from werkzeug.utils import secure_filename
 
 from src.database import db
 from src.models import (
-    Folder, GroupMembership, ProcessingJob, Recording, RecordingTag, SystemSetting, Tag,
+    Folder, ProcessingJob, Recording, SystemSetting, Tag,
 )
+from src.models.recording_status import WAITING_STATUSES
+from src.services.recording_create import announce_created, new_recording, fill_recording
+from src.services.tag_apply import attach_tags, tag_use_error
 from src.services.job_queue import CONVERT_WORKERS, job_queue
 from src.services.transcription_defaults import resolve_transcription_params
-from src.utils.audio_conversion import convert_if_needed
-from src.utils.dates import to_utc_naive
+from src.utils.audio_conversion import convert_if_needed, needs_conversion_for_upload
+from src.utils.dates import MeetingDateError, parse_meeting_date, to_utc_naive
 from src.utils.log_filters import loggable_error, loggable_locator, loggable_path
 from src.utils.ffmpeg_utils import FFmpegError, FFmpegNotFoundError, FFmpegTimeoutError
 from src.utils.ffprobe import (
-    FFProbeError, get_codec_info, get_creation_date, get_duration, has_audio_stream,
-    probe_rejected_input, try_repair_malformed_webm,
+    FFProbeError, creation_date_from_probe, file_probe_stat, get_codec_info, get_creation_date,
+    get_duration, has_audio_stream, mp3_duration_is_estimated_from_probe, probe_rejected_input,
+    probe_stat_matches, try_repair_malformed_webm,
 )
 from src.utils.filenames import shorten_filename
 from src.utils.localization import api_error, format_number, translate
-from src.utils.mime import guess_media_type, served_media_mime
-from src.utils.titles import resolve_upload_title, upload_title_source
+from src.utils.mime import stored_media_mime
 
 
 # Extensions taken as video before (or without) a probe: the size limit
 # before the upload is saved, and the fallback when the probe fails.
 VIDEO_EXTENSIONS = frozenset({'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.wmv', '.flv', '.ts', '.mts'})
+
+# No probed duration to hand the chunking check: it measures the file itself.
+_DURATION_NOT_PROBED = object()
 
 
 def _discard_staging(path):
@@ -118,25 +132,33 @@ class DuplicateLookup(NamedTuple):
 
 
 def lookup_duplicate(*, owner, filepath, form, processing_source, original_filename,
-                     reuse_duplicate):
+                     reuse_duplicate, trim_start=None, trim_end=None, file_hash=None):
     """Hash the staged upload and look for an earlier recording of it.
 
-    With reuse_duplicate the match must also have the same source, filename,
-    notes and meeting date (or, without a meeting date, be under a day old).
-    duplicate_warning is set only when reuse_duplicate is off. A failure to
-    hash or query is logged and leaves the remaining fields None.
+    The match is the same bytes and the same kept span. ``trim_start`` and
+    ``trim_end`` are the resolved span: None keeps the start or the real end,
+    so a range that still covers the whole file matches an upload with no
+    range. A different span is a different recording. With reuse_duplicate the
+    match must also have the same source, filename, notes and meeting date
+    (or, without a meeting date, be under a day old). duplicate_warning is set
+    only when reuse_duplicate is off, for the uploads that store a new copy.
+    ``file_hash`` is the hash of the file as
+    received, when the caller took it before the probe could repair the file
+    (#340); without it the staged file is hashed here. A failure to hash or
+    query is logged and leaves the remaining fields None.
     """
     # Imported at call time so a patch of src.utils.file_hash reaches it.
     from src.utils.file_hash import compute_file_sha256
 
-    file_hash = None
     duplicate_warning = None
     existing = None
     try:
-        file_hash = compute_file_sha256(filepath)
+        file_hash = file_hash or compute_file_sha256(filepath)
         duplicate_query = Recording.query.filter_by(
             user_id=owner.id,
             file_hash=file_hash,
+            upload_trim_start=trim_start,
+            upload_trim_end=trim_end,
         )
         if reuse_duplicate:
             duplicate_query = duplicate_query.filter_by(
@@ -144,15 +166,11 @@ def lookup_duplicate(*, owner, filepath, form, processing_source, original_filen
                 original_filename=original_filename,
                 notes=form.get('notes'),
             )
-            replay_meeting_date = None
-            raw_meeting_date = form.get('meeting_date')
-            if raw_meeting_date:
-                try:
-                    replay_meeting_date = to_utc_naive(
-                        datetime.fromisoformat(raw_meeting_date.replace('Z', '+00:00'))
-                    )
-                except (ValueError, TypeError):
-                    pass
+            # Read as the upload below stores it (src/utils/dates.py).
+            try:
+                replay_meeting_date = parse_meeting_date(form.get('meeting_date'))
+            except MeetingDateError:
+                replay_meeting_date = None
             if replay_meeting_date is not None:
                 duplicate_query = duplicate_query.filter_by(meeting_date=replay_meeting_date)
             else:
@@ -161,9 +179,10 @@ def lookup_duplicate(*, owner, filepath, form, processing_source, original_filen
                 )
         existing = duplicate_query.first()
     except Exception as e:
-        current_app.logger.warning(f"Could not compute file hash or check duplicates: {e}")
+        current_app.logger.warning(f"Could not compute file hash or check duplicates: {loggable_error(e)}")
 
-    # A replay (reuse_duplicate) is answered by handle_duplicate_replay instead.
+    # A replay (reuse_duplicate, or replay_duplicate_uploads) is answered by
+    # handle_duplicate_replay instead.
     if existing and not reuse_duplicate:
         duplicate_warning = {
             'existing_recording_id': existing.id,
@@ -178,11 +197,232 @@ def lookup_duplicate(*, owner, filepath, form, processing_source, original_filen
     return DuplicateLookup(file_hash, existing, duplicate_warning)
 
 
-def handle_duplicate_replay(existing, *, owner, filepath, file_hash, success_status):
-    """Answer a retried upload with the recording it already created.
+def hash_received_file(filepath):
+    """SHA-256 of the staged upload as received, or None when it cannot be read."""
+    from src.utils.file_hash import compute_file_sha256
+    try:
+        return compute_file_sha256(filepath)
+    except Exception as e:
+        current_app.logger.warning(f"Could not compute file hash: {loggable_error(e)}")
+        return None
 
-    Removes the retry's staging copy and queues the transcription again if
+
+def upload_recorded_in_app(owner, form):
+    """Whether this upload proves an in-app recording, using up its session.
+
+    A recording made in the browser was checked against the storage quota
+    when it started, so its upload is accepted whatever its size. Only a
+    signed-in browser can say so, never an API token, and only with the
+    recorder session opened at the start. This is the single decision,
+    evaluated where the request's authentication is available: a job that
+    ingests the file later cannot tell a session request from a token one
+    (``current_api_token`` is None outside a request), so the request hands
+    the answer down instead of recomputing it.
+
+    While browser recording is disabled (disable_browser_recording), no
+    upload is exempt. The session named is still used up, so that its
+    chunks are not finalized later into a second copy of the recording.
+    """
+    from src.services.storage_quota import recorder_session_reserves
+    from src.utils.token_auth import current_api_token
+    form = form or {}
+    reserved = (str(form.get('from_recorder', '')).lower() == 'true'
+                and current_api_token() is None
+                and recorder_session_reserves(owner, form.get('recording_session_id'), use=True))
+    return bool(reserved) and not _self.DISABLE_BROWSER_RECORDING
+
+
+# The upload fields that change what the transcription or the summary
+# produce. An upload that names one of them with another value than the
+# earlier recording was made with is a new recording, never a replay.
+RESULT_OPTIONS = ('language', 'min_speakers', 'max_speakers', 'hotwords', 'initial_prompt',
+                  'transcription_model')
+# The upload fields that only describe or file the recording. They do not
+# prevent a replay. A replay stores none of them and names them in `ignored`.
+ORGANIZING_FIELDS = ('title', 'notes', 'meeting_date', 'participants', 'external_refs')
+
+
+def read_prompt_variables(form):
+    """The upload's prompt variables: a sanitized dict, or None.
+
+    Sent as a JSON string so several values fit in one form field. The
+    sanitizer enforces identifier-shaped keys and the size limits per value
+    and in total, so an arbitrary JSON blob cannot bloat the column.
+    """
+    from src.utils.prompt_variables import sanitize_variable_values
+    raw = form.get('prompt_variables')
+    if not raw:
+        return None
+    try:
+        return sanitize_variable_values(json.loads(raw))
+    except (TypeError, ValueError):
+        current_app.logger.warning(
+            f"Could not parse prompt_variables form field as JSON ({len(raw)} characters)"
+        )
+        return None
+
+
+def replayable_recording(recording, storage):
+    """Whether a duplicate upload may be answered with this earlier recording.
+
+    The one definition of a usable recording for replay_duplicate_uploads:
+    the person who uploads the file again must find a recording that is in
+    the main list and has, or will have, its audio and its transcript.
+
+    * Not FAILED. A failed recording has no transcript, and uploading the
+      file again is the usual way to try once more.
+    * Not archived. An archived recording is hidden from the main list.
+    * The audio was not removed (``audio_deleted_at``, set by retention or by
+      the user) and the stored file still exists.
+
+    A recording that still waits or is being processed is usable: the upload
+    is answered with it, and it completes as it would have. A deleted
+    recording has no row, so it never matches. A STITCHING placeholder has
+    no file hash, so it never matches either.
+    """
+    if recording.status == 'FAILED' or recording.is_archived:
+        return False
+    if recording.audio_deleted_at is not None or not recording.audio_path:
+        return False
+    try:
+        return bool(storage.exists(recording.audio_path))
+    except Exception as e:
+        current_app.logger.warning(
+            f"Could not check the stored file of recording {recording.id}: {loggable_error(e)}")
+        return False
+
+
+def _named(form, name):
+    """The value an upload gives a field, or None when it leaves it out or empty."""
+    value = form.get(name)
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _same_option(name, named, stored):
+    if name in ('min_speakers', 'max_speakers'):
+        try:
+            return stored is not None and int(named) == int(stored)
+        except (TypeError, ValueError):
+            return False
+    return stored is not None and named.casefold() == str(stored).strip().casefold()
+
+
+def result_options_differ(form, recording, *, effective_audio_only):
+    """Whether the upload names an option the earlier recording was not made with.
+
+    Only an option the upload names counts: a field left out or empty asks
+    for nothing in particular, and the earlier recording answers it. A named
+    option is compared with the parameters of the recording's transcription
+    job. Without that job (completed jobs are removed after some days) the
+    language, the hotwords and the prompt are read from the recording, and
+    any other named option counts as different, because it can no longer be
+    shown to be the same. ``keep_audio_only`` and ``prompt_variables`` are
+    compared with the recording's own columns.
+    """
+    named = {name: _named(form, name) for name in RESULT_OPTIONS}
+    named = {name: value for name, value in named.items() if value is not None}
+    if named.get('transcription_model'):
+        from src.services.transcription_defaults import resolve_transcription_model
+        named['transcription_model'] = resolve_transcription_model(named['transcription_model'])
+        if named['transcription_model'] is None:
+            # Not a model a user may pick: the upload would run on the default.
+            del named['transcription_model']
+    if named:
+        job = (ProcessingJob.query
+               .filter(ProcessingJob.recording_id == recording.id,
+                       ProcessingJob.job_type.in_(('transcribe', 'convert')))
+               .order_by(ProcessingJob.id.desc()).first())
+        stored = None
+        if job is not None:
+            try:
+                stored = json.loads(job.params) if job.params else {}
+            except (TypeError, ValueError):
+                stored = None
+            if stored is not None and job.job_type == 'convert':
+                stored = stored.get('transcribe') or {}
+        if stored is None:
+            stored = {
+                'language': recording.transcription_requested_language,
+                'hotwords': recording.resolved_hotwords,
+                'initial_prompt': recording.resolved_initial_prompt,
+            }
+        for name, value in named.items():
+            if not _same_option(name, value, stored.get(name)):
+                return True
+    if _named(form, 'keep_audio_only') is not None \
+            and bool(effective_audio_only) != bool(recording.keep_audio_only):
+        return True
+    if _named(form, 'prompt_variables') is not None \
+            and (read_prompt_variables(form) or None) != (recording.prompt_variables or None):
+        return True
+    return False
+
+
+def find_replayable_duplicate(*, owner, file_hash, trim_start, trim_end, form, storage,
+                              effective_audio_only):
+    """The earlier recording a duplicate upload is answered with, or None.
+
+    The newest recording of the same owner with the same bytes and the same
+    kept span that is usable (:func:`replayable_recording`) and was made
+    with the options this upload names (:func:`result_options_differ`).
+    Another user's recording of the same file never matches.
+    """
+    if not file_hash:
+        return None
+    candidates = (Recording.query
+                  .filter_by(user_id=owner.id, file_hash=file_hash,
+                             upload_trim_start=trim_start, upload_trim_end=trim_end)
+                  .order_by(Recording.id.desc()).all())
+    for candidate in candidates:
+        if not replayable_recording(candidate, storage):
+            continue
+        if result_options_differ(form, candidate, effective_audio_only=effective_audio_only):
+            continue
+        return candidate
+    return None
+
+
+def unapplied_on_replay(form):
+    """What a replayed upload asked for and the replay did not store.
+
+    A replay returns the earlier recording as it is. The tags, the folder and
+    the describing fields of the second upload are not applied to it: adding
+    a group's tag or folder shares the recording, and an upload of a file is
+    no request to share an older recording. They are named here, so that the
+    answer does not claim them.
+    """
+    tag_ids = []
+    index = 0
+    while form.get(f'tag_ids[{index}]'):
+        tag_ids.append(form.get(f'tag_ids[{index}]'))
+        index += 1
+    if not tag_ids and form.get('tag_id'):
+        tag_ids.append(form.get('tag_id'))
+    as_id = lambda raw: int(raw) if str(raw).isdigit() else raw  # noqa: E731
+    folder_id = form.get('folder_id')
+    return {
+        'tag_ids': [as_id(raw) for raw in tag_ids],
+        'folder_id': as_id(folder_id) if folder_id else None,
+        'fields': [name for name in ORGANIZING_FIELDS if _named(form, name) is not None],
+    }
+
+
+def handle_duplicate_replay(existing, *, owner, filepath, file_hash, success_status,
+                            duplicate_form=None):
+    """Answer an upload with the recording an earlier upload of the file created.
+
+    Removes this upload's staging copy and queues the transcription again if
     the recording is still waiting without a job. Returns the response.
+
+    A retry of the voice-recorder endpoint is marked ``idempotent_replay``.
+    With ``duplicate_form`` (the form of an upload answered under
+    replay_duplicate_uploads) the answer has ``duplicate_replay`` and
+    ``duplicate_of`` instead, and ``ignored`` names what the upload asked
+    for and the replay did not store. ``idempotent_replay`` keeps its one
+    meaning: the idempotency key or the client's upload id matched.
     """
     # The existing recording already owns the durable media object, so
     # the retry's staging copy is never needed for job recovery. Remove
@@ -195,7 +435,7 @@ def handle_duplicate_replay(existing, *, owner, filepath, file_hash, success_sta
         ProcessingJob.recording_id == existing.id,
         ProcessingJob.job_type.in_(('transcribe', 'convert')),
     ).first()
-    if existing.status in ('PENDING', 'QUEUED') and existing_job is None:
+    if existing.status in WAITING_STATUSES and existing_job is None:
         # Resolve from the existing recording (tags/folder aware), not
         # just the owner: equivalent for ASR-sourced recordings today,
         # but robust if another caller ever reuses this recovery path.
@@ -208,11 +448,16 @@ def handle_duplicate_replay(existing, *, owner, filepath, file_hash, success_sta
             is_new_upload=True,
         )
     current_app.logger.info(
-        f"Idempotent upload replay for user {owner.id}: "
+        f"{'Duplicate' if duplicate_form is not None else 'Idempotent'} upload replay for user {owner.id}: "
         f"hash={file_hash[:12]}... matches recording {existing.id}"
     )
     response_data = existing.to_dict(viewer_user=owner)
-    response_data['idempotent_replay'] = True
+    if duplicate_form is not None:
+        response_data['duplicate_replay'] = True
+        response_data['duplicate_of'] = existing.id
+        response_data['ignored'] = unapplied_on_replay(duplicate_form)
+    else:
+        response_data['idempotent_replay'] = True
     return jsonify(response_data), success_status
 
 
@@ -290,9 +535,8 @@ def resolve_size_policy(*, file, form, original_filename, enforce_upload_limits)
     connector_specs = None
     if USE_NEW_TRANSCRIPTION_ARCHITECTURE:
         try:
-            from src.services.transcription import get_registry
-            registry = get_registry()
-            connector = registry.get_active_connector()
+            from src.services import asr_config
+            connector = asr_config.default_connector()
             if connector:
                 connector_specs = connector.specifications
         except Exception as e:
@@ -436,6 +680,127 @@ def probe_upload(*, filepath, original_filename):
     return UploadProbe(codec_info, probe_error, has_video)
 
 
+class UploadTrimError(Exception):
+    """A trim range the upload cannot apply. ``code`` is the API error code."""
+
+    def __init__(self, code):
+        self.code = code
+
+
+_WHOLE_SECONDS = re.compile(r"-?\d+\Z")
+# int() refuses a digit string longer than this (sys.get_int_max_str_digits,
+# 4300 by default) with ValueError. A trim field that long is not a duration.
+# Refusing it here keeps the upload on invalid_trim_range instead of a 500.
+_MAX_TRIM_DIGITS = 4300
+
+
+def _whole_seconds_field(form, name):
+    """The form field as a whole number of seconds, or None when it is absent.
+
+    An empty string is absent. Anything else that is not a whole number
+    raises UploadTrimError. A digit string longer than ``_MAX_TRIM_DIGITS``
+    is the same refusal: converting it would raise ValueError.
+    """
+    raw = form.get(name) if form is not None else None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text == "":
+        return None
+    if _WHOLE_SECONDS.fullmatch(text) is None:
+        raise UploadTrimError("invalid_trim_range")
+    digits = text[1:] if text.startswith("-") else text
+    if len(digits) > _MAX_TRIM_DIGITS:
+        raise UploadTrimError("invalid_trim_range")
+    try:
+        return int(text)
+    except ValueError:
+        raise UploadTrimError("invalid_trim_range") from None
+
+
+def check_upload_trim_fields(form):
+    """Refuse what can be told of a range before the file has arrived.
+
+    A sliced upload names its range when its session is created, so a range
+    that no file could accept (not whole seconds, a negative start, an end
+    not after the start, or less than MIN_KEPT_SECONDS) is refused before a
+    slice is sent. What depends on the file's length is checked by
+    resolve_upload_trim at finalize. Raises UploadTrimError.
+    """
+    from src.services.recording_trim import MIN_KEPT_SECONDS
+
+    start = _whole_seconds_field(form, "trim_start")
+    end = _whole_seconds_field(form, "trim_end")
+    if start is not None and start < 0:
+        raise UploadTrimError("invalid_trim_range")
+    if end is not None and end <= (start or 0):
+        raise UploadTrimError("invalid_trim_range")
+    if end is not None and end - (start or 0) < MIN_KEPT_SECONDS:
+        raise UploadTrimError("trim_too_short")
+
+
+def resolve_upload_trim(form, filepath, codec_info):
+    """The convert-job trim for this upload, or None when the whole file is kept.
+
+    ``trim_start`` alone keeps from that second through the real end.
+    ``trim_end`` alone keeps from the start through that second. An end at or
+    beyond the probed duration keeps through the real end. A range that still
+    covers the whole file returns None, so nothing is cut and no extra encode
+    is added. Raises UploadTrimError when a present field is not a whole
+    number of seconds, the start is negative or past the end, the span is
+    empty (invalid_trim_range), the span is shorter than a trim in the
+    transcript editor may keep (trim_too_short, MIN_KEPT_SECONDS), or the
+    fields are present and the duration cannot be read.
+    """
+    from src.services.recording_trim import MIN_KEPT_SECONDS
+
+    start = _whole_seconds_field(form, "trim_start")
+    end = _whole_seconds_field(form, "trim_end")
+    if start is None and end is None:
+        return None
+    duration = None
+    if codec_info is not None:
+        try:
+            duration = get_duration(filepath, timeout=30, codec_info=codec_info)
+        except Exception:
+            duration = None
+    if not duration or duration <= 0:
+        raise UploadTrimError("audio_decode_failed")
+    if start is not None and start < 0:
+        raise UploadTrimError("invalid_trim_range")
+    if start is not None and start >= duration:
+        raise UploadTrimError("invalid_trim_range")
+    if end is not None and end >= duration:
+        end = None
+    if end is not None and end <= (0 if start is None else start):
+        raise UploadTrimError("invalid_trim_range")
+    if (duration if end is None else end) - (start or 0) < MIN_KEPT_SECONDS:
+        raise UploadTrimError("trim_too_short")
+    params = {}
+    if start:
+        params["trim_start"] = start
+    if end is not None:
+        params["trim_end"] = end
+    return params or None
+
+
+def kept_duration(full_seconds, start, end):
+    """Length of a span that has not been cut yet.
+
+    The upload is answered while a deferred cut still has the whole file.
+    Reporting that whole length makes the player show it, then jump to the
+    span once the convert job finishes.
+    """
+    if not full_seconds or full_seconds <= 0:
+        return full_seconds
+    begin = float(start or 0)
+    stop = float(full_seconds) if end is None else min(float(end), float(full_seconds))
+    span = stop - begin
+    if span <= 0:
+        return float(full_seconds)
+    return span
+
+
 def has_video_after_failed_probe(*, codec_info, probe_error, has_video, original_filename):
     """Take a video extension as video when the probe did not finish.
 
@@ -460,7 +825,7 @@ def has_video_after_failed_probe(*, codec_info, probe_error, has_video, original
                 has_video = True
                 current_app.logger.info(
                     f"Probe failed but file extension '{file_ext}' indicates video — "
-                    f"treating as video for {'VIDEO_PASSTHROUGH_ASR' if _self.VIDEO_PASSTHROUGH_ASR else 'VIDEO_RETENTION'}"
+                    f"treating as video for {system_settings.setting('video_passthrough_asr' if _self.VIDEO_PASSTHROUGH_ASR else 'video_retention').env}"
                 )
     return has_video
 
@@ -478,12 +843,13 @@ class ConversionDecision(NamedTuple):
 
 def decide_conversion(*, codec_info, has_video, keep_audio_only_flag, join, original_filename,
                       should_enforce_size_limit, enforce_upload_limits, effective_audio_only,
-                      is_likely_video_by_ext, regular_limit_mb, original_file_size):
+                      is_likely_video_by_ext, regular_limit_mb, original_file_size, log_path=None):
     """Decide whether the upload is kept as it is, converted later or converted now.
 
     A retained or passed-through video and an audio part of a join are kept;
     a readable file with audio is left to the convert job (#543). Anything
     else has convert_in_request set: :func:`convert_upload_in_request`.
+    log_path is the staged file: the log names the upload by it (#620).
     """
     # Read from src.api.recordings at call time: init sets it.
     from src.api.recordings import chunking_service
@@ -534,10 +900,10 @@ def decide_conversion(*, codec_info, has_video, keep_audio_only_flag, join, orig
     if keep_video_for_this_upload:
         current_app.logger.info(f"Video {'passthrough' if _self.VIDEO_PASSTHROUGH_ASR else 'retention'}: keeping original video, skipping conversion")
     elif skip_conversion_for_join:
-        current_app.logger.info(f"Join part {loggable_path(original_filename)}: skipping conversion, the merge re-encodes it")
+        current_app.logger.info(f"Join part {loggable_path(log_path or original_filename)}: skipping conversion, the merge re-encodes it")
     elif can_defer_conversion:
         conversion_deferred = True
-        current_app.logger.info(f"Upload {loggable_path(original_filename)}: converting after the upload is answered")
+        current_app.logger.info(f"Upload {loggable_path(log_path or original_filename)}: converting after the upload is answered")
     else:
         convert_in_request = True
     return ConversionDecision(
@@ -558,7 +924,8 @@ class ConvertedUpload(NamedTuple):
 
 
 def convert_upload_in_request(filepath, *, original_filename, codec_info,
-                              needs_chunking_for_processing, connector_specs):
+                              needs_chunking_for_processing, connector_specs,
+                              keep_start=None, keep_end=None):
     """Convert the staged upload before the request is answered.
 
     Returns the path of the file left (the same path when nothing needed
@@ -566,8 +933,8 @@ def convert_upload_in_request(filepath, *, original_filename, codec_info,
     cannot decode the file, the staging copy is removed and error_response
     holds the answer (500, 500 or 400) for the caller to return.
     """
-    # Read from src.api.recordings at call time: its routes use it too.
-    from src.api.recordings import USE_ASR_ENDPOINT
+    # The active connector decides, not the deprecated USE_ASR_ENDPOINT flag (#754).
+    from src.services.transcription.registry import asr_endpoint_in_use
 
     # Use shared conversion utility - handles ALL conversion needs (codec conversion + compression)
     try:
@@ -576,9 +943,11 @@ def convert_upload_in_request(filepath, *, original_filename, codec_info,
             original_filename=original_filename,
             codec_info=codec_info,
             needs_chunking=needs_chunking_for_processing,
-            is_asr_endpoint=USE_ASR_ENDPOINT,
+            is_asr_endpoint=asr_endpoint_in_use(),
             delete_original=True,
-            connector_specs=connector_specs  # Pass connector specs for codec restrictions
+            connector_specs=connector_specs,  # Pass connector specs for codec restrictions
+            keep_start=keep_start,
+            keep_end=keep_end,
         )
         filepath = result.output_path
 
@@ -675,8 +1044,9 @@ def select_tags_and_folder(*, form, owner):
         # Check if tag belongs to user OR is a group tag where user is a member
         tag = Tag.query.filter_by(id=tag_id).first()
         if tag and tag.id not in seen_tag_ids:
-            # Allow tag if it's user's own tag OR it's a group tag where user is a member
-            if tag.user_id == owner.id or (tag.group_id and GroupMembership.query.filter_by(group_id=tag.group_id, user_id=owner.id).first()):
+            # The owner's personal tag or a tag of the owner's group
+            # (src/services/tag_apply.py)
+            if not tag_use_error(owner.id, tag):
                 selected_tags.append(tag)
                 seen_tag_ids.add(tag.id)
         tag_index += 1
@@ -687,7 +1057,7 @@ def select_tags_and_folder(*, form, owner):
         if single_tag_id:
             # Check if tag belongs to user OR is a group tag where user is a member
             tag = Tag.query.filter_by(id=single_tag_id).first()
-            if tag and (tag.user_id == owner.id or (tag.group_id and GroupMembership.query.filter_by(group_id=tag.group_id, user_id=owner.id).first())):
+            if tag and not tag_use_error(owner.id, tag):
                 selected_tags.append(tag)
 
     # Get folder_id if provided
@@ -695,10 +1065,10 @@ def select_tags_and_folder(*, form, owner):
     folder_id = form.get('folder_id')
     if folder_id:
         folder = Folder.query.filter_by(id=folder_id).first()
-        if folder:
-            # Allow folder if it's user's own folder OR it's a group folder where user is a member
-            if folder.user_id == owner.id or (folder.group_id and GroupMembership.query.filter_by(group_id=folder.group_id, user_id=owner.id).first()):
-                selected_folder = folder
+        # The rule of every move into a folder, for the owner's own recording
+        from src.services.folder_assign import placement_error
+        if folder and not placement_error(owner.id, folder, owner, 'folder_access_denied'):
+            selected_folder = folder
     return TagFolderSelection(selected_tags, selected_folder)
 
 
@@ -729,7 +1099,8 @@ class StoredRecording(NamedTuple):
 def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_filename,
                     user_title, final_file_size, meeting_date, mime_type, audio_duration_seconds,
                     notes, selected_folder, selected_tags, processing_source, file_hash,
-                    prompt_variables, effective_audio_only, prepare):
+                    prompt_variables, effective_audio_only, prepare,
+                    upload_trim_start=None, upload_trim_end=None, existing_recording=None):
     """Create the recording, store the staged file and commit both.
 
     Unless the upload was recorded in this browser, the owner's quota is
@@ -739,6 +1110,13 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
     the tags and folder shares are added before the one commit. An
     IntegrityError from the commit propagates to the caller's handler
     (:func:`handle_unique_conflict`).
+
+    ``existing_recording`` fills a placeholder row instead of creating one.
+    A deferred ingest (a sliced upload answered before its file is read)
+    needs a recording id in the response, so it creates the row up front and
+    this step fills it in with exactly the fields a single-shot upload would
+    have written. Duplicate detection, the quota reservation, tags, folder
+    shares and the commit are the same either way.
     """
     from src.services.storage_quota import StorageQuotaExceeded
 
@@ -755,21 +1133,19 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
             _discard_staging(filepath)
             return StoredRecording(None, quota_error.response())
 
-    recording = Recording(
-        audio_path=None,
-        original_filename=original_filename,
-        title=resolve_upload_title(user_title, original_filename),
-        title_source=upload_title_source(user_title),
-        file_size=final_file_size,
+    # PENDING until enqueue_ingestion_jobs queues its first job.
+    fields = dict(
         status='PENDING',
+        original_filename=original_filename,
+        title=user_title,
+        file_size=final_file_size,
         meeting_date=meeting_date,
-        user_id=owner.id,
         mime_type=mime_type,
         audio_duration_seconds=audio_duration_seconds,
         notes=notes,
-        folder_id=selected_folder.id if selected_folder else None,
-        processing_source=processing_source,
         file_hash=file_hash,
+        upload_trim_start=upload_trim_start,
+        upload_trim_end=upload_trim_end,
         prompt_variables=prompt_variables,
         # Per-upload override: record the effective audio-only flag so
         # the processing task knows whether to drop the video stream
@@ -777,7 +1153,17 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
         # the user explicitly toggled it or when VIDEO_RETENTION is off.
         keep_audio_only=effective_audio_only,
     )
-    db.session.add(recording)
+    if existing_recording is None:
+        recording = new_recording(owner.id, source=processing_source, **fields)
+    else:
+        # A deferred sliced upload fills the placeholder its request created
+        # with new_recording; the title rule is the factory's.
+        recording = existing_recording
+        fill_recording(recording, **{k: v for k, v in fields.items() if k != 'status'})
+    if selected_folder:
+        # The folder and its shares (#515)
+        from src.services.folder_assign import assign_folder
+        assign_folder(recording, selected_folder)
     db.session.flush()  # Assign recording.id without committing transaction yet
     if prepare is not None:
         prepare(recording)
@@ -794,21 +1180,15 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
     # the staging file may already be gone (notably on S3 backend). Workers should
     # always read from recording.audio_path via the storage facade.
     recording.audio_path = stored_object.locator
+    # The one line that has the staging label, the id and the stored label (#620).
+    current_app.logger.info(f"Stored upload {loggable_path(filepath)} of recording {recording.id} "
+                            f"as {loggable_locator(stored_object.locator)}")
 
     try:
-        # Add tags to recording if selected (preserve order)
-        for order, tag in enumerate(selected_tags, 1):
-            new_association = RecordingTag(
-                recording_id=recording.id,
-                tag_id=tag.id,
-                order=order,
-                added_at=datetime.utcnow()
-            )
-            db.session.add(new_association)
-
-        if selected_folder:
-            from src.api.folders import apply_group_folder_shares
-            apply_group_folder_shares(recording, selected_folder)
+        # Add tags to recording if selected (preserve order). The recording
+        # is not completed yet: a group tag shares it when processing
+        # completes (src/tasks/processing.py).
+        attach_tags(recording, selected_tags, by_owner=True)
 
         db.session.commit()
     except Exception:
@@ -824,8 +1204,10 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
         raise
 
     if selected_tags:
-        tag_names = [tag.name for tag in selected_tags]
-        current_app.logger.info(f"Added {len(selected_tags)} tags to recording {recording.id}: {', '.join(tag_names)}")
+        # Tags are named by id at INFO, by name at DEBUG.
+        tag_ids = ', '.join(str(tag.id) for tag in selected_tags)
+        current_app.logger.info(f"Added {len(selected_tags)} tags to recording {recording.id}: tag ids {tag_ids}")
+        current_app.logger.debug(f"Tags added to recording {recording.id}: {', '.join(tag.name for tag in selected_tags)}")
 
     current_app.logger.info(f"Initial recording record created with ID: {recording.id}")
     return StoredRecording(recording, None)
@@ -846,7 +1228,7 @@ def handle_unique_conflict(error, *, filepath, on_conflict):
     if replay is not None:
         current_app.logger.info("Upload lost a race on a unique key; answering with the earlier recording")
         return replay
-    current_app.logger.error(f"Error during file upload: {error}", exc_info=True)
+    current_app.logger.error(f"Error during file upload: {loggable_error(error)}", exc_info=True)
     return jsonify(api_error('unexpected_error_upload')), 500
 
 
@@ -861,14 +1243,42 @@ def build_ingestion_response(recording, *, owner, duplicate_warning, reuse_dupli
     return jsonify(response_data), success_status
 
 
+def _probe_job_params(codec_info, duration, mp3_duration_is_estimated, probe_stat):
+    """Upload-probe facts a job's params can carry, JSON-safe or absent.
+
+    Only facts that exist are included: a job that finds none (a row queued
+    before these keys existed, or an upload whose probe failed) probes the
+    file itself, exactly as jobs always have. The codec mapping is copied to
+    a plain dict: attributes of the probe result object (its raw payload and
+    warning log) do not survive JSON serialization, so the MP3-duration fact
+    travels as its own key.
+    """
+    if codec_info is None or probe_stat is None:
+        return {}
+    params = {
+        'codec_info': dict(codec_info),
+        'probe_size': probe_stat[0],
+        'probe_mtime_ns': probe_stat[1],
+    }
+    if duration is not None:
+        params['duration'] = duration
+    if mp3_duration_is_estimated is not None:
+        params['mp3_duration_is_estimated'] = bool(mp3_duration_is_estimated)
+    return params
+
+
 def enqueue_ingestion_jobs(recording, *, owner, resolved_params, conversion_deferred,
-                           extracted_audio_limit_mb):
+                           extracted_audio_limit_mb, trim_params=None, retain_video=False,
+                           codec_info=None, duration=None, mp3_duration_is_estimated=None,
+                           probe_stat=None):
     """Queue the committed recording's first job and emit its recording.created event.
 
     A deferred conversion queues the convert job, which carries the
     transcribe params and extracted_audio_limit_mb and queues the
-    transcription itself; otherwise the transcribe job is queued. Returns
-    nothing.
+    transcription itself; otherwise the transcribe job is queued. A real cut
+    adds trim_start and/or trim_end; a kept video with a real cut sets
+    retain_video, and that job cuts the stored video to the kept span instead
+    of extracting audio. Returns nothing.
     """
     # Read from src.api.recordings at call time: its routes use it too, and
     # tests replace it there.
@@ -897,11 +1307,20 @@ def enqueue_ingestion_jobs(recording, *, owner, resolved_params, conversion_defe
 
     if conversion_deferred:
         # The convert job queues the transcription with these params.
+        # trim_params is set only for a real cut. The job encodes that
+        # span; the whole file carries no trim.
+        convert_params = {'transcribe': job_params, 'extracted_audio_limit_mb': extracted_audio_limit_mb}
+        if trim_params:
+            convert_params.update(trim_params)
+        if retain_video:
+            convert_params['retain_video'] = True
+        convert_params.update(_probe_job_params(
+            codec_info, duration, mp3_duration_is_estimated, probe_stat))
         job_queue.enqueue(
             user_id=owner_id,
             recording_id=recording_id,
             job_type='convert',
-            params={'transcribe': job_params, 'extracted_audio_limit_mb': extracted_audio_limit_mb},
+            params=convert_params,
             is_new_upload=True
         )
         current_app.logger.info(f"Conversion job queued for recording ID: {recording_id}")
@@ -909,11 +1328,15 @@ def enqueue_ingestion_jobs(recording, *, owner, resolved_params, conversion_defe
         from src.utils.log_filters import loggable_params
         current_app.logger.info(f"Queueing transcription for recording {recording_id} with params: {loggable_params(job_params)}")
         current_app.logger.debug(f"Transcription params in full for recording {recording_id}: {job_params}")
+        # A copy: job_params aliases the caller's resolved params.
+        transcribe_params = dict(job_params)
+        transcribe_params.update(_probe_job_params(
+            codec_info, duration, mp3_duration_is_estimated, probe_stat))
         job_queue.enqueue(
             user_id=owner_id,
             recording_id=recording_id,
             job_type='transcribe',
-            params=job_params,
+            params=transcribe_params,
             is_new_upload=True
         )
         current_app.logger.info(f"Transcription job queued for recording ID: {recording_id}")
@@ -921,8 +1344,7 @@ def enqueue_ingestion_jobs(recording, *, owner, resolved_params, conversion_defe
     # Webhook event (#275). Fan-out happens off-request via the
     # dispatcher; this call only enqueues a delivery row per matching
     # subscription, so it is cheap and safe inside the request path.
-    from src.services.webhook_dispatch import emit_recording_created
-    emit_recording_created(recording)
+    announce_created(recording)
 
 
 def ingest(
@@ -938,15 +1360,23 @@ def ingest(
     on_conflict=None,
     source=None,
     enforce_upload_limits=True,
+    existing_recording=None,
+    recorded_in_app=None,
+    replay_duplicates=True,
 ):
     """Run an upload through every step above; ``ingest_uploaded_recording`` is its facade.
 
     Takes the facade's arguments and returns its answer (see its docstring).
-    The outer error handling stays here, around every step: a
-    RequestEntityTooLarge is answered with the limit that fired, an
-    IntegrityError by :func:`handle_unique_conflict`, and any other error
-    with the 500 unexpected_error_upload answer, each after removing the
-    staging copy in ``filepath``.
+    ``replay_duplicates=False`` stores the file whatever replay_duplicate_uploads
+    says: a file dropped in the watch folder has no way to ask for a copy,
+    and the audio of a meeting bot fills the recording the bot already has.
+    ``existing_recording`` fills that placeholder row instead of creating
+    one, and ``recorded_in_app`` carries the quota exemption decided by the
+    request that answered before the ingest. The outer error handling stays
+    here, around every step: a RequestEntityTooLarge is answered with the
+    limit that fired, an IntegrityError by :func:`handle_unique_conflict`,
+    and any other error with the 500 unexpected_error_upload answer, each
+    after removing the staging copy in ``filepath``.
     """
     # Read from src.api.recordings at call time: its routes use USE_ASR_ENDPOINT
     # and get_storage_service too, init sets chunking_service, and the join
@@ -956,6 +1386,7 @@ def ingest(
     )
 
     filepath = None
+    client_upload_id = upload_claim = None
     try:
         from src.services.recording_source import coerce_source
         file = coerce_source(uploaded_file=uploaded_file, source=source)
@@ -979,6 +1410,33 @@ def ingest(
                 response_data = already.to_dict(viewer_user=owner)
                 response_data['idempotent_replay'] = True
                 return jsonify(response_data), success_status
+            if existing_recording is not None:
+                # A join part has no recording of its own until the group is
+                # complete, so it cannot fill a placeholder created up front.
+                # The sliced-upload endpoint keeps join parts on its
+                # synchronous path for this reason.
+                raise ValueError('a join part cannot fill an existing recording')
+
+        # A retry of an upload whose answer was lost gets the recording the
+        # first request stored (#626): nothing is staged, stored or queued.
+        # A retry sent while the first request still works on the file
+        # waits a moment for that recording; only one request holds the
+        # claim and stores the upload.
+        from src.services.upload_cancel import claim_upload, client_upload_id_from
+        client_upload_id = None if join else client_upload_id_from(form)
+        if client_upload_id:
+            outcome, value = claim_upload(owner.id, client_upload_id)
+            if outcome == 'replay':
+                current_app.logger.info(f"Upload replay for user {owner.id}: recording {value.id}")
+                response_data = value.to_dict(viewer_user=owner)
+                response_data['idempotent_replay'] = True
+                return jsonify(response_data), success_status
+            if outcome == 'canceled':
+                return jsonify(api_error('upload_canceled')), 409
+            if outcome == 'in_progress':
+                current_app.logger.info(f"Upload of user {owner.id} is still stored by another request")
+                return jsonify(api_error('upload_in_progress')), 409
+            upload_claim = (owner.id, value)
 
         safe_filename = shorten_filename(secure_filename(original_filename))
         storage = get_storage_service()
@@ -1005,74 +1463,88 @@ def ingest(
         enforce_size_policy(size_policy, enforce_upload_limits=enforce_upload_limits)
 
         # Storage quota (#413). A recording made in this browser was checked
-        # when it started and is not refused at the end, so it is never lost;
-        # only a signed-in browser can say so, never an API token.
-        from src.services.storage_quota import check_room, StorageQuotaExceeded
-        from src.utils.token_auth import current_api_token
-        recorded_in_app = (str(form.get('from_recorder', '')).lower() == 'true'
-                           and current_api_token() is None)
+        # when it started and is not refused at the end, so it is never lost.
+        # Only a signed-in browser can say so, never an API token, and only
+        # with the recorder session opened at the start, which this upload
+        # uses up. Without one the upload gets the normal check. A
+        # deferred ingest receives the answer the request already worked out,
+        # because outside that request the token check and the session use
+        # cannot be repeated as they were.
+        if recorded_in_app is None:
+            recorded_in_app = upload_recorded_in_app(owner, form)
         if not recorded_in_app:
+            from src.services.storage_quota import check_room, StorageQuotaExceeded
             try:
                 check_room(owner, original_file_size)
             except StorageQuotaExceeded as quota_error:
                 current_app.logger.info(f"Upload refused for user {owner.id}: {quota_error}")
                 return quota_error.response()
 
-        file.save(filepath)
+        # Stage the bytes and compute their SHA-256 in the same pass, before
+        # any conversion/compression or probe repair can change them. Lossy
+        # re-encoding (e.g. FLAC to MP3) produces different bytes each run, so
+        # hashing after conversion would miss duplicates (#340).
+        save_and_hash = getattr(file, 'save_and_hash', None)
+        if callable(save_and_hash):
+            received_hash = save_and_hash(filepath)
+        else:
+            file.save(filepath)
+            received_hash = hash_received_file(filepath)
         current_app.logger.info(f"File saved to {loggable_path(filepath)} for user {owner.id}")
         current_app.logger.debug(f"File saved to {filepath} (original filename {original_filename!r})")
 
         # The browser aborted this upload and said so (POST /upload/cancel)
         # while the body was still arriving: nothing is probed or converted.
-        from src.services.upload_cancel import client_upload_id_from, is_canceled, register_recording
-        client_upload_id = None if join else client_upload_id_from(form)
+        from src.services.upload_cancel import is_canceled, register_recording
         if client_upload_id and is_canceled(owner.id, client_upload_id):
             current_app.logger.info(f"Upload of user {owner.id} was canceled; the file is discarded")
             _discard_staging(filepath)
             return jsonify(api_error('upload_canceled')), 409
 
         # An empty part has nothing to decode: refuse it before the probe and
-        # the conversion (#482).
-        if os.path.getsize(filepath) == 0:
+        # the conversion (#482). The size before a probe repair is also what
+        # the chunking check sees: a repaired WebM is smaller than the upload.
+        staged_file_size = os.path.getsize(filepath)
+        if staged_file_size == 0:
             current_app.logger.info(f"Upload refused for user {owner.id}: the file is empty")
             _discard_staging(filepath)
             return jsonify(api_error('empty_file')), 400
 
-        # Compute file hash on the ORIGINAL upload before any conversion/compression.
-        # Lossy re-encoding (e.g. FLAC→MP3) produces different bytes each run,
-        # so hashing after conversion would miss duplicates.
-        duplicate = lookup_duplicate(
-            owner=owner,
-            filepath=filepath,
-            form=form,
-            processing_source=processing_source,
-            original_filename=original_filename,
-            reuse_duplicate=reuse_duplicate,
-        )
-        file_hash = duplicate.file_hash
-        duplicate_warning = duplicate.duplicate_warning
-
-        if duplicate.existing and reuse_duplicate:
-            return handle_duplicate_replay(
-                duplicate.existing,
-                owner=owner,
-                filepath=filepath,
-                file_hash=file_hash,
-                success_status=success_status,
-            )
-
-        # --- Convert files only when chunking is needed ---
-
-        # Check if chunking will be needed for this file (uses connector-aware logic)
-        needs_chunking_for_processing = bool(
-            chunking_service and
-            chunking_service.needs_chunking(filepath, USE_ASR_ENDPOINT, connector_specs)
-        )
+        # The upload was hashed as it was staged, before the probe below can
+        # repair a malformed WebM in place (#340). The duplicate lookup itself
+        # waits for the kept span, which needs the probe.
 
         upload_probe = probe_upload(filepath=filepath, original_filename=original_filename)
         codec_info = upload_probe.codec_info
+        probed_filepath = filepath
         probe_error = upload_probe.probe_error
         has_video = upload_probe.has_video
+        # Fingerprint of the probed file. A job handed the probe facts below
+        # re-checks it against the file it opens before reusing them, so a
+        # file replaced or rewritten since this probe is probed again there.
+        probe_stat = file_probe_stat(filepath) if codec_info is not None else None
+
+        # --- Convert files only when chunking is needed ---
+
+        # Check if chunking will be needed for this file (uses connector-aware
+        # logic). The probe above already read the duration; only when it could
+        # not give one (an unfixed or duration-less container, or a failed
+        # probe) does the check measure the file itself. A repaired WebM was
+        # unreadable to it before, so its duration stays unknown.
+        known_chunk_duration = _DURATION_NOT_PROBED
+        if codec_info is not None:
+            if getattr(codec_info, 'repaired', False):
+                known_chunk_duration = None
+            elif codec_info.get('duration') is not None:
+                known_chunk_duration = codec_info.get('duration')
+        chunking_kwargs = {'file_size': staged_file_size}
+        if known_chunk_duration is not _DURATION_NOT_PROBED:
+            chunking_kwargs['known_duration'] = known_chunk_duration
+        needs_chunking_for_processing = bool(
+            chunking_service and
+            chunking_service.needs_chunking(
+                filepath, USE_ASR_ENDPOINT, connector_specs, **chunking_kwargs)
+        )
 
         size_recheck = recheck_size_after_probe(
             codec_info=codec_info,
@@ -1095,6 +1567,78 @@ def ingest(
             has_video=has_video,
             original_filename=original_filename,
         )
+        # Resolve the range for every upload, including a join part. The part
+        # is still cut only in the merge encode, not by this request's convert.
+        try:
+            trim_params = resolve_upload_trim(form, filepath, codec_info)
+        except UploadTrimError as trim_error:
+            _discard_staging(filepath)
+            filepath = None
+            return jsonify(api_error(trim_error.code)), 400
+        # The kept span is the resolved one: a different span is a different
+        # recording, and a range that still covers the whole file matches an
+        # upload that named no range.
+        duplicate = lookup_duplicate(
+            owner=owner,
+            filepath=filepath,
+            form=form,
+            processing_source=processing_source,
+            original_filename=original_filename,
+            reuse_duplicate=reuse_duplicate,
+            trim_start=(trim_params or {}).get('trim_start'),
+            trim_end=(trim_params or {}).get('trim_end'),
+            file_hash=received_hash,
+        )
+        file_hash = duplicate.file_hash
+        duplicate_warning = duplicate.duplicate_warning
+
+        if duplicate.existing and reuse_duplicate:
+            return handle_duplicate_replay(
+                duplicate.existing,
+                owner=owner,
+                filepath=filepath,
+                file_hash=file_hash,
+                success_status=success_status,
+            )
+        # With replay_duplicate_uploads on, an upload of a file the owner
+        # already has is answered with that recording. Off (the default) it
+        # is stored again with duplicate_warning, and allow_duplicate is
+        # accepted and changes nothing.
+        allow_duplicate = str(form.get('allow_duplicate') or '').strip().lower() == 'true'
+        if (duplicate.existing and replay_duplicates and not join and not allow_duplicate
+                and _self.REPLAY_DUPLICATE_UPLOADS):
+            replayed = find_replayable_duplicate(
+                owner=owner,
+                file_hash=file_hash,
+                trim_start=(trim_params or {}).get('trim_start'),
+                trim_end=(trim_params or {}).get('trim_end'),
+                form=form,
+                storage=storage,
+                effective_audio_only=effective_audio_only,
+            )
+            if replayed is not None:
+                # An API upload with an idempotency key keeps its keyed replay
+                # answer (200) when the earlier recording of the same bytes
+                # holds this key.
+                if on_conflict is not None:
+                    # The earlier recording may have been loaded while its
+                    # upload was still in flight (status PENDING, job not yet
+                    # queued). Expire it so the keyed replay, like the
+                    # post-conflict rollback replay, answers with its
+                    # current state.
+                    db.session.expire(replayed)
+                    keyed_replay = on_conflict()
+                    if keyed_replay is not None:
+                        _discard_staging(filepath)
+                        return keyed_replay
+                return handle_duplicate_replay(
+                    replayed,
+                    owner=owner,
+                    filepath=filepath,
+                    file_hash=file_hash,
+                    success_status=success_status,
+                    duplicate_form=form,
+                )
         conversion = decide_conversion(
             codec_info=codec_info,
             has_video=has_video,
@@ -1107,10 +1651,53 @@ def ingest(
             is_likely_video_by_ext=is_likely_video_by_ext,
             regular_limit_mb=regular_limit_mb,
             original_file_size=original_file_size,
+            log_path=filepath,
         )
         keep_video_for_this_upload = conversion.keep_video_for_this_upload
         extracted_audio_limit_mb = conversion.extracted_audio_limit_mb
         conversion_deferred = conversion.conversion_deferred
+        # A retained video stays a video. A real cut keeps that shorter file
+        # for playback and for transcription. With convert workers the cut
+        # runs after this response, the same way an audio cut does. With
+        # none, it runs here so the file is not left whole.
+        # The same holds for a video passed through to the ASR service
+        # (VIDEO_PASSTHROUGH_ASR): it is cut as a video, so the service hears
+        # only the kept span.
+        retain_video = bool(keep_video_for_this_upload and trim_params and not join)
+        if retain_video and CONVERT_WORKERS <= 0:
+            from src.services.recording_trim import TrimError, cut_upload_span
+            try:
+                cut_path = cut_upload_span(
+                    filepath,
+                    trim_params.get('trim_start'),
+                    trim_params.get('trim_end'),
+                )
+            except FFmpegNotFoundError as e:
+                current_app.logger.error(f"FFmpeg not found: {e}")
+                _discard_staging(filepath)
+                filepath = None
+                return jsonify(api_error('audio_converter_missing')), 500
+            except FFmpegTimeoutError as e:
+                current_app.logger.error(
+                    f"FFmpeg conversion timed out for {loggable_path(filepath)}: {loggable_error(e, filepath)}")
+                _discard_staging(filepath)
+                filepath = None
+                return jsonify({'error': translate('server.apiError.audio_conversion_timeout'),
+                                'code': 'audio_conversion_timeout'}), 500
+            except (FFmpegError, TrimError) as e:
+                current_app.logger.error(
+                    f"FFmpeg conversion failed for {loggable_path(filepath)}: {loggable_error(e, filepath)}")
+                _discard_staging(filepath)
+                filepath = None
+                return jsonify(api_error('audio_decode_failed')), 400
+            if cut_path != filepath:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                filepath = cut_path
+        elif retain_video:
+            conversion_deferred = True
         if conversion.convert_in_request:
             converted = convert_upload_in_request(
                 filepath,
@@ -1118,10 +1705,49 @@ def ingest(
                 codec_info=codec_info,
                 needs_chunking_for_processing=needs_chunking_for_processing,
                 connector_specs=connector_specs,
+                # A join part is cut in the merge encode, not before it.
+                keep_start=None if join else (trim_params or {}).get('trim_start'),
+                keep_end=None if join else (trim_params or {}).get('trim_end'),
             )
             if converted.error_response is not None:
                 return converted.error_response
             filepath = converted.filepath
+
+        # A deferred conversion that would leave the stored bytes unchanged
+        # goes straight to transcription. A retained video cut keeps its job.
+        if conversion_deferred and not retain_video:
+            from src.services.transcription.registry import asr_endpoint_in_use
+            from src.services.upload_conversion import conversion_settings
+            # The probe that describes the file also answered the MP3 header
+            # warning; reuse it instead of probing the same file again for it.
+            mp3_estimated = (mp3_duration_is_estimated_from_probe(codec_info)
+                             if filepath == probed_filepath else None)
+            gate = dict(
+                codec_info=codec_info,
+                is_asr_endpoint=asr_endpoint_in_use(),
+                keep_start=(trim_params or {}).get('trim_start'),
+                keep_end=(trim_params or {}).get('trim_end'),
+                # The staging name can lack the extension the stored file
+                # keeps (secure_filename drops a name without ASCII letters),
+                # and the convert job reads the stored one.
+                stored_extension=os.path.splitext(_stored_file_name(original_filename, filepath))[1],
+                mp3_estimated=mp3_estimated,
+            )
+            needs_convert_job = needs_conversion_for_upload(
+                filepath, needs_chunking=needs_chunking_for_processing,
+                connector_specs=connector_specs, **gate)
+            if not needs_convert_job:
+                # This request read the default model's connector; the
+                # convert job reads the environment's. The job is skipped
+                # only when it would leave the file unchanged under both.
+                job_specs, job_chunking = conversion_settings(filepath)
+                if job_specs != connector_specs or job_chunking != needs_chunking_for_processing:
+                    needs_convert_job = needs_conversion_for_upload(
+                        filepath, needs_chunking=job_chunking, connector_specs=job_specs, **gate)
+            if not needs_convert_job:
+                current_app.logger.info(
+                    f"Upload {loggable_path(filepath)} needs no conversion; queueing transcription directly")
+                conversion_deferred = False
 
         # Get final file size (of original or converted file)
         final_file_size = os.path.getsize(filepath)
@@ -1138,28 +1764,16 @@ def ingest(
 
         # (file_hash and duplicate_warning already computed above, before conversion)
 
-        # Determine MIME type of the final file
-        mime_type = guess_media_type(filepath)
-
-        # For a retained-video file, derive the MIME from the file's ACTUAL
-        # container via the shared probe-driven resolver (the same one the
-        # processing task uses) rather than the extension guess, which
-        # mislabels ambiguous containers — notably '.webm', registered as
-        # audio/webm in app.py — and would hide the video player in the UI.
-        # We already have codec_info from the probe above, so no second probe.
-        if keep_video_for_this_upload:
-            from src.utils.mime import resolve_media_mime
-            corrected = resolve_media_mime(filepath, codec_info=codec_info, has_video=True)
-            if corrected != mime_type:
-                current_app.logger.info(f"Resolved video mime {mime_type!r} -> {corrected!r} from container for {loggable_path(filepath)}")
-            mime_type = corrected
-
-        # The extension is the uploader's choice: an audio file named .html
-        # was stored as text/html (#438). A guess that is not audio or video
-        # is replaced by the type of the contents.
-        if not (mime_type or '').startswith(('audio/', 'video/')):
-            from src.utils.mime import resolve_media_mime
-            mime_type = served_media_mime(resolve_media_mime(filepath, codec_info=codec_info))
+        # The MIME type of the final file comes from its contents, through
+        # the probe-driven resolver the processing task and the stitch use
+        # (#759). The extension is the uploader's choice: an MP3 named .flac
+        # is audio/mpeg, an audio-only MP4 audio/mp4, and an audio file named
+        # .html is not text/html (#438). The extension counts only when the
+        # probe fails. A retained video stays a video. The upload probe
+        # describes the file only while no cut or conversion replaced it.
+        mime_probe = codec_info if filepath == probed_filepath else None
+        mime_type = stored_media_mime(filepath, codec_info=mime_probe,
+                                      has_video=True if keep_video_for_this_upload else None)
 
         current_app.logger.info(f"Final MIME type: {mime_type} for file {loggable_path(filepath)}")
 
@@ -1167,11 +1781,24 @@ def ingest(
         # This avoids later S3 materialization just to serialize API responses.
         audio_duration_seconds = None
         try:
-            detected_duration = get_duration(filepath, timeout=30)
+            # Reuse the upload probe while the file is still the probed one.
+            duration_codec_info = codec_info if filepath == probed_filepath else None
+            detected_duration = get_duration(filepath, timeout=30, codec_info=duration_codec_info)
             if detected_duration is not None and detected_duration > 0:
                 audio_duration_seconds = float(detected_duration)
         except Exception as e:
             current_app.logger.warning(f"Could not determine duration for upload {loggable_path(filepath)}: {loggable_error(e, filepath)}")
+        probed_duration = audio_duration_seconds
+        # A deferred cut still has the whole file here. Store the span the
+        # player will have, so a video does not show its full length and
+        # then jump when the convert job replaces the file. A cut that
+        # already ran in this request is probed above and left as it is.
+        if conversion_deferred and trim_params and audio_duration_seconds:
+            audio_duration_seconds = kept_duration(
+                audio_duration_seconds,
+                trim_params.get('trim_start'),
+                trim_params.get('trim_end'),
+            )
 
         # Get notes from the form
         notes = form.get('notes')
@@ -1190,7 +1817,11 @@ def ingest(
         # the title of this very recording already uses it. Only for the
         # uploader's own recordings, never for an owner uploaded on behalf of.
         client_timezone = form.get('client_timezone')
-        if client_timezone and current_user.is_authenticated and owner.id == current_user.id:
+        # A deferred ingest runs in a job, without the request that carried
+        # this form, so there is no current user to compare against.
+        from flask import has_request_context
+        if (client_timezone and has_request_context()
+                and current_user.is_authenticated and owner.id == current_user.id):
             from src.utils.timezones import record_browser_timezone
             if record_browser_timezone(owner, client_timezone):
                 db.session.commit()
@@ -1207,21 +1838,8 @@ def ingest(
         initial_prompt = form.get('initial_prompt', '').strip() or None
         transcription_model = form.get('transcription_model', '').strip() or None
 
-        # Per-recording prompt-template variables. Sent as a JSON string from
-        # the upload form so multiple values fit in a single form field. The
-        # sanitiser enforces identifier-shaped keys and per-value / total
-        # size caps so an arbitrary JSON blob cannot bloat the column.
-        from src.utils.prompt_variables import sanitize_variable_values
-        prompt_variables = None
-        raw_prompt_variables = form.get('prompt_variables')
-        if raw_prompt_variables:
-            try:
-                parsed_vars = json.loads(raw_prompt_variables)
-                prompt_variables = sanitize_variable_values(parsed_vars)
-            except (TypeError, ValueError):
-                current_app.logger.warning(
-                    f"Could not parse prompt_variables form field as JSON ({len(raw_prompt_variables)} characters)"
-                )
+        # Per-recording prompt-template variables (read_prompt_variables).
+        prompt_variables = read_prompt_variables(form)
 
         # Convert to int if provided
         if min_speakers:
@@ -1263,16 +1881,16 @@ def ingest(
         # Determine meeting_date: prefer user-provided, then client lastModified, then file metadata, then current time
         meeting_date = None
 
-        # First try user-provided meeting_date (ISO 8601 format)
-        if user_meeting_date:
-            try:
-                parsed = datetime.fromisoformat(user_meeting_date.replace('Z', '+00:00'))
-                # meeting_date is stored as naive UTC: convert zone-aware input
-                # to UTC before stripping the timezone
-                meeting_date = to_utc_naive(parsed)
+        # First try the user-provided meeting_date, read as on every path
+        # (src/utils/dates.py). The API v1 upload refuses a value that is
+        # not a date before this point; here it falls through to the
+        # file's dates.
+        try:
+            meeting_date = parse_meeting_date(user_meeting_date)
+            if meeting_date:
                 current_app.logger.info(f"Using user-provided meeting_date: {meeting_date}")
-            except (ValueError, TypeError) as e:
-                current_app.logger.warning(f"Could not parse user meeting_date '{user_meeting_date}': {e}")
+        except MeetingDateError as e:
+            current_app.logger.warning(f"Could not parse user meeting_date '{user_meeting_date}': {e}")
 
         # Then try parsing a date from the filename when the user opted in
         # (#342). The pattern is explicit user intent, so it outranks the
@@ -1310,7 +1928,12 @@ def ingest(
 
         # Fall back to file metadata (creation_time, date tags, etc.)
         if not meeting_date:
-            meeting_date = to_utc_naive(get_creation_date(filepath, use_file_mtime=False))
+            raw_probe = getattr(codec_info, 'probe_data', None)
+            if filepath == probed_filepath and isinstance(raw_probe, dict):
+                meeting_date = to_utc_naive(creation_date_from_probe(
+                    raw_probe, filename=filepath, use_file_mtime=False))
+            else:
+                meeting_date = to_utc_naive(get_creation_date(filepath, use_file_mtime=False))
             if meeting_date:
                 current_app.logger.info(f"Using file metadata creation date: {meeting_date}")
 
@@ -1326,8 +1949,19 @@ def ingest(
                 mime_type=mime_type, duration=audio_duration_seconds, meeting_date=meeting_date,
                 title=user_title, notes=notes, folder=selected_folder, tags=selected_tags,
                 prompt_variables=prompt_variables, transcribe_params=resolved_params,
+                processing_source=processing_source,
                 duplicate_warning=duplicate_warning, success_status=success_status,
+                trim_start=(trim_params or {}).get('trim_start'),
+                trim_end=(trim_params or {}).get('trim_end'),
             )
+
+        # The file about to be stored is still the probed one only when
+        # nothing in this request replaced or rewrote it (a conversion, a
+        # cut, an in-place remux). Only then do its probe facts travel to
+        # the first job.
+        stored_is_probed = (
+            codec_info is not None and filepath == probed_filepath
+            and probe_stat_matches(probe_stat, filepath))
 
         stored = store_recording(
             owner=owner,
@@ -1349,6 +1983,9 @@ def ingest(
             prompt_variables=prompt_variables,
             effective_audio_only=effective_audio_only,
             prepare=prepare,
+            upload_trim_start=(trim_params or {}).get('trim_start'),
+            upload_trim_end=(trim_params or {}).get('trim_end'),
+            existing_recording=existing_recording,
         )
         if stored.error_response is not None:
             return stored.error_response
@@ -1367,6 +2004,13 @@ def ingest(
             resolved_params=resolved_params,
             conversion_deferred=conversion_deferred,
             extracted_audio_limit_mb=extracted_audio_limit_mb,
+            trim_params=trim_params,
+            retain_video=retain_video and conversion_deferred,
+            codec_info=codec_info if stored_is_probed else None,
+            duration=probed_duration if stored_is_probed else None,
+            mp3_duration_is_estimated=(
+                mp3_duration_is_estimated_from_probe(codec_info) if stored_is_probed else None),
+            probe_stat=probe_stat if stored_is_probed else None,
         )
 
         return build_ingestion_response(
@@ -1405,14 +2049,19 @@ def ingest(
     except Exception as e:
         db.session.rollback()
         _discard_staging(filepath)
-        current_app.logger.error(f"Error during file upload: {e}", exc_info=True)
+        current_app.logger.error(f"Error during file upload: {loggable_error(e, filepath)}", exc_info=True)
         return jsonify(api_error('unexpected_error_upload')), 500
+    finally:
+        # register_recording let the claim go with the recording; a request
+        # that ended without one (refused, failed or a duplicate reused)
+        # lets it go here, so a retry of this upload may go ahead at once.
+        if upload_claim is not None:
+            from src.services.upload_cancel import release_claim
+            release_claim(upload_claim[0], client_upload_id, upload_claim[1])
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "VIDEO_RETENTION": ('video_retention', 'VIDEO_RETENTION', False),
-    "VIDEO_PASSTHROUGH_ASR": ('video_passthrough_asr', 'VIDEO_PASSTHROUGH_ASR', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils import system_settings
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'VIDEO_RETENTION', 'VIDEO_PASSTHROUGH_ASR',
+                                       'DISABLE_BROWSER_RECORDING', 'REPLAY_DUPLICATE_UPLOADS')

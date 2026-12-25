@@ -12,9 +12,8 @@ Run:
 
 import uuid
 
-import pytest
 
-from src.app import app, db
+from src.app import db
 from src.models import (
     User, Recording, Folder, Group, GroupMembership, Tag, RecordingTag,
 )
@@ -29,18 +28,12 @@ def _u():
     return u
 
 
-@pytest.fixture
-def ctx():
-    with app.app_context():
-        yield
-
-
 def _tag_recording(rec, tag):
     db.session.add(RecordingTag(recording_id=rec.id, tag_id=tag.id, order=0))
     db.session.commit()
 
 
-def test_group_tag_share_shows_context_tags_from_the_source_group_only(ctx):
+def test_group_tag_share_shows_context_tags_from_the_source_group_only(ctx, folders_on):
     owner, viewer = _u(), _u()
     grp = Group(name=f"g_{uuid.uuid4().hex[:6]}")
     other_grp = Group(name=f"g_{uuid.uuid4().hex[:6]}")
@@ -91,7 +84,7 @@ def test_group_tag_share_shows_context_tags_from_the_source_group_only(ctx):
     assert od['folder']['name'] == "OwnerFolder"
 
 
-def test_foreign_recording_shows_only_share_reason_folder(ctx):
+def test_foreign_recording_shows_only_share_reason_folder(ctx, folders_on):
     owner, viewer = _u(), _u()
     grp = Group(name=f"g_{uuid.uuid4().hex[:6]}")
     db.session.add(grp)

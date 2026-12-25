@@ -14,6 +14,7 @@ import os
 import sys
 import uuid
 from contextlib import contextmanager
+from functools import partial
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -25,6 +26,8 @@ from src.app import app, db
 from src.config.prompts import DEFAULT_TITLE_PROMPT
 from src.models import User, Recording, Tag, Folder, RecordingTag, SystemSetting
 
+from tests.support import login_client
+
 app.config["WTF_CSRF_ENABLED"] = False
 
 TRANSCRIPT = json.dumps([
@@ -33,10 +36,6 @@ TRANSCRIPT = json.dumps([
 ])
 
 
-@pytest.fixture
-def ctx():
-    with app.app_context():
-        yield
 
 
 @contextmanager
@@ -83,12 +82,7 @@ def _folder(user, title_prompt=None):
     return folder
 
 
-def _client(user):
-    c = app.test_client()
-    with c.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    return c
+_client = partial(login_client, app)
 
 
 # ----------------------------------------------------------------- precedence
@@ -110,10 +104,12 @@ def test_user_title_instructions_from_titling(ctx):
 
 
 def test_each_level_overrides_the_ones_below(ctx):
+    from tests.folder_settings_support import folders_on
     user = _user()
     folder = _folder(user)
     rec = _recording(user, folder)
-    with admin_title_prompt('ADMIN'):
+    # A folder's settings apply while folders are on
+    with admin_title_prompt('ADMIN'), folders_on():
         assert processing.resolve_title_instructions(rec) == ('ADMIN', 'admin')
 
         user.title_prompt = 'USER'
@@ -211,7 +207,8 @@ def test_incognito_titles_use_the_user_level(ctx):
 
     fake_client = MagicMock()
     fake_client.chat.completions.create.side_effect = fake_create
-    with patch("src.tasks.processing.client", new=fake_client), patch("src.services.llm.client", new=fake_client):
+    with patch("src.services.llm_config.is_configured", return_value=True), \
+         patch("src.services.llm.client", new=fake_client):
         processing._generate_incognito_title(TRANSCRIPT, user=user)
     assert '- Start with the date' in calls[-1][1]["content"]
 

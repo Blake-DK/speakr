@@ -21,6 +21,8 @@ import uuid
 from datetime import datetime, timedelta
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app, db
@@ -33,6 +35,8 @@ from src.services.webhook_dispatch import (
     _delay_for_attempt,
     _is_retryable_status,
 )
+
+from tests.support import login_clearing as _login
 
 
 app.config["WTF_CSRF_ENABLED"] = False
@@ -48,19 +52,6 @@ def _make_user(prefix):
     db.session.add(user)
     db.session.commit()
     return user
-
-
-def _login(client, user):
-    from flask import g
-    with client.session_transaction() as sess:
-        sess.clear()
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    try:
-        g.pop("_login_user", None)
-    except RuntimeError:
-        pass
-
 
 # --- Model tests -----------------------------------------------------------
 
@@ -137,7 +128,6 @@ def test_emit_and_test_fire_produce_identical_wire_format():
     payload bytes in the same canonical form, otherwise a delivery
     written by one path and verified against the format of the other
     will fail HMAC verification."""
-    import json as _json
     with app.app_context():
         user = _make_user('wh_canonical')
         wh = Webhook(user_id=user.id, name='c', url='https://example.com/c', enabled=True)
@@ -420,7 +410,7 @@ def test_extract_events_from_transcript_fires_events_extracted_webhook():
             }
             try:
                 extract_events_from_transcript(rid, 'transcript text', 'summary text')
-            except Exception as e:
+            except Exception:
                 # The parser path may still raise on absent fields in the
                 # mock; what matters for this test is whether the webhook
                 # fires when Event rows were created.
@@ -692,36 +682,28 @@ def test_autopaused_webhook_resumes_on_successful_trial_delivery():
         db.session.commit()
 
 
-def test_is_url_safe_rejects_reserved_ip():
-    """webhook_dispatch.py:193 — an address flagged is_reserved (but not
-    otherwise private/multicast in this Python) must be rejected. Mocks
-    DNS to a reserved-only IPv6 (5f00::/16). Kills the
-    `or ip.is_reserved` -> `and ip.is_reserved` survivor: under the
-    mutation this address is no longer caught and is wrongly allowed."""
+@pytest.mark.parametrize('host, sockaddr', [
+    # An address flagged is_reserved (but not otherwise private/multicast in
+    # this Python): a reserved-only IPv6 (5f00::/16). Kills the
+    # `or ip.is_reserved` -> `and ip.is_reserved` survivor: under the
+    # mutation this address is no longer caught and is wrongly allowed.
+    pytest.param('reserved.example.test', ('5f00::1', 0, 0, 0), id='reserved'),
+    # 224.0.0.1 is multicast (224.0.0.0/4) but NOT private, so only the
+    # is_multicast clause catches it.
+    pytest.param('multicast.example.test', ('224.0.0.1', 0), id='multicast'),
+])
+def test_is_url_safe_rejects_special_ip(host, sockaddr):
+    """webhook_dispatch.py:193 — a host that resolves to a reserved or a
+    multicast address must be rejected, and the reason names the address."""
     with patch.dict(os.environ, {}, clear=False):
         os.environ.pop('WEBHOOK_INTRANET_HOST_ALLOWLIST', None)
         with patch('src.services.webhook_dispatch.socket.getaddrinfo') as mock_resolve:
             mock_resolve.return_value = [
-                (None, None, None, None, ('5f00::1', 0, 0, 0)),
+                (None, None, None, None, sockaddr),
             ]
-            ok, reason = is_url_safe_for_webhook('http://reserved.example.test/x', allow_http=True)
+            ok, reason = is_url_safe_for_webhook(f'http://{host}/x', allow_http=True)
             assert not ok
-            assert '5f00::1' in reason
-
-
-def test_is_url_safe_rejects_multicast_ip():
-    """webhook_dispatch.py:193 — a multicast address (224.0.0.0/4) must be
-    rejected. 224.0.0.1 is multicast but NOT private, so only the
-    is_multicast clause catches it."""
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop('WEBHOOK_INTRANET_HOST_ALLOWLIST', None)
-        with patch('src.services.webhook_dispatch.socket.getaddrinfo') as mock_resolve:
-            mock_resolve.return_value = [
-                (None, None, None, None, ('224.0.0.1', 0)),
-            ]
-            ok, reason = is_url_safe_for_webhook('http://multicast.example.test/x', allow_http=True)
-            assert not ok
-            assert '224.0.0.1' in reason
+            assert sockaddr[0] in reason
 
 
 def test_is_url_safe_allows_public_ip():
@@ -1268,26 +1250,28 @@ def test_language_is_omitted_rather_than_null_when_it_is_unknown():
 
 def test_http_post_applies_default_timeout():
     from src.services import webhook_dispatch as wd
+    session = MagicMock()
     with patch.object(wd, '_host_is_allowlisted', return_value=True), \
-         patch.object(wd.requests, 'post') as post:
-        wd._http_post('https://example.com/hook', data=b'{}')
-    assert post.call_args.kwargs['timeout'] == wd._delivery_timeout()
-    assert post.call_args.kwargs['data'] == b'{}'
+         patch.object(wd, 'ssrf_guarded_session', return_value=session):
+        wd._http_post('https://example.com/hook', pinned_ips=['93.184.215.14'], data=b'{}')
+    assert session.post.call_args.kwargs['timeout'] == wd._delivery_timeout()
+    assert session.post.call_args.kwargs['data'] == b'{}'
 
 
 def test_http_post_preserves_explicit_timeout():
     from src.services import webhook_dispatch as wd
+    session = MagicMock()
     with patch.object(wd, '_host_is_allowlisted', return_value=True), \
-         patch.object(wd.requests, 'post') as post:
-        wd._http_post('https://example.com/hook', data=b'{}', timeout=3)
-    assert post.call_args.kwargs['timeout'] == 3
+         patch.object(wd, 'ssrf_guarded_session', return_value=session):
+        wd._http_post('https://example.com/hook', pinned_ips=['93.184.215.14'], data=b'{}', timeout=3)
+    assert session.post.call_args.kwargs['timeout'] == 3
 
 
 def test_http_post_ssrf_branch_applies_default_timeout():
     from src.services import webhook_dispatch as wd
     session = MagicMock()
     with patch.object(wd, '_host_is_allowlisted', return_value=False), \
-         patch.object(wd, 'ssrf_guarded_session', return_value=session):
-        wd._http_post('https://example.com/hook', data=b'{}', timeout=None)
+         patch.object(wd, 'ssrf_guarded_session', return_value=session) as make:
+        wd._http_post('https://example.com/hook', pinned_ips=['93.184.215.14'], data=b'{}', timeout=None)
     assert session.post.call_args.kwargs['timeout'] == wd._delivery_timeout()
-
+    assert make.call_args.kwargs == {'pins': {'example.com': ['93.184.215.14']}, 'allow_private': False}

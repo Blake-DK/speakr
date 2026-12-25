@@ -6,7 +6,6 @@ import os
 import time
 import threading
 from datetime import datetime, timedelta
-from flask import current_app
 from src.utils.localization import api_error
 
 
@@ -34,6 +33,9 @@ AUTO_DELETION_OWNER_LOCK = 'speakr.auto_deletion_owner'
 SESSION_CLEANUP_OWNER_LOCK = 'speakr.session_cleanup_owner'
 WEBHOOK_DISPATCHER_OWNER_LOCK = 'speakr.webhook_dispatcher_owner'
 VOICE_EMBEDDING_CHECK_OWNER_LOCK = 'speakr.voice_embedding_check_owner'
+TRANSCRIPT_UNICODE_REWRITE_OWNER_LOCK = 'speakr.transcript_unicode_rewrite_owner'
+MEETING_BOT_POLLER_OWNER_LOCK = 'speakr.meeting_bot_poller_owner'
+MEETING_CALENDAR_SYNC_OWNER_LOCK = 'speakr.meeting_calendar_sync_owner'
 
 # Every lock name this module elects on. The test suite asserts that each
 # background starter in run_startup_tasks() goes through one of these.
@@ -44,6 +46,9 @@ SINGLE_INSTANCE_LOCKS = (
     SESSION_CLEANUP_OWNER_LOCK,
     WEBHOOK_DISPATCHER_OWNER_LOCK,
     VOICE_EMBEDDING_CHECK_OWNER_LOCK,
+    TRANSCRIPT_UNICODE_REWRITE_OWNER_LOCK,
+    MEETING_BOT_POLLER_OWNER_LOCK,
+    MEETING_CALENDAR_SYNC_OWNER_LOCK,
 )
 
 
@@ -150,6 +155,15 @@ def run_daily_maintenance(app):
         from src.services.ownerless_cleanup import run_ownerless_cleanup
         run_ownerless_cleanup()
 
+    # Completed job rows past 7 days, failed ones past
+    # job_failed_retention_hours (a week by default), and jobs of deleted
+    # recordings (#625).
+    try:
+        from src.services.job_queue import job_queue
+        job_queue.cleanup_old_jobs()
+    except Exception as e:
+        app.logger.error(f"Error while cleaning up old jobs: {type(e).__name__}")
+
     # Audit log rows past audit_log_retention_days. Here and not in the hourly
     # cleanup loop, because that loop can be turned off and this thread
     # always starts.
@@ -173,7 +187,6 @@ def initialize_auto_deletion_scheduler(app):
     def run_daily_deletion():
         """Background thread that runs auto-deletion daily at 2 AM."""
         import time
-        from datetime import datetime, timedelta
 
         app.logger.info("Auto-deletion scheduler started - will run daily at 2:00 AM")
 
@@ -202,7 +215,6 @@ def initialize_auto_deletion_scheduler(app):
                 time.sleep(3600)
 
     # Start the scheduler thread
-    import threading
     scheduler_thread = threading.Thread(target=run_daily_deletion, daemon=True, name="AutoDeletionScheduler")
     scheduler_thread.start()
     app.logger.info("✅ Auto-deletion scheduler initialized - running daily at 2:00 AM")
@@ -258,13 +270,6 @@ def start_job_queue(app):
     )
 
 
-def initialize_job_queue(app):
-    """Backwards-compatible wrapper: bind, elect, then start if we won."""
-    bind_job_queue(app)
-    start_single_instance(app, JOB_QUEUE_OWNER_LOCK,
-                          lambda: start_job_queue(app), 'job queue')
-
-
 # Guards a SECOND START INSIDE ONE PROCESS (Flask --reload, gunicorn --reload,
 # container restart-on-change). It cannot guard against other processes,
 # because each has its own copy of it; start_single_instance() does that.
@@ -285,7 +290,6 @@ def initialize_recording_session_cleanup(app):
     ``RECORDING_SESSION_CLEANUP_INTERVAL_SECONDS`` (default 3600 = hourly).
     """
     import os
-    import threading
     import time
 
     global _cleanup_thread_started
@@ -351,7 +355,6 @@ def initialize_voice_embedding_check(app):
     failure to check is logged and leaves the previous verdict alone; a
     backend that is down is not a backend that changed.
     """
-    import threading
 
     if os.environ.get('DISABLE_VOICE_EMBEDDING_CHECK', 'false').lower() == 'true':
         app.logger.info("Voice embedding check disabled (DISABLE_VOICE_EMBEDDING_CHECK=true)")
@@ -367,6 +370,89 @@ def initialize_voice_embedding_check(app):
             app.logger.warning(f"Voice embedding check failed to run: {e}")
 
     threading.Thread(target=_run, daemon=True, name="VoiceEmbeddingCheck").start()
+
+
+def initialize_transcript_unicode_rewrite(app):
+    """Rewrite the transcripts stored with \\u escapes once, on a thread (#622).
+
+    The thread waits TRANSCRIPT_UNICODE_REWRITE_DELAY_SECONDS (default 30)
+    so that the rewrite does not compete with the boot, and does nothing once
+    the setting of a completed run is stored. See
+    src/services/transcript_unicode_rewrite.py.
+    """
+
+    if os.environ.get('DISABLE_TRANSCRIPT_UNICODE_REWRITE', 'false').lower() == 'true':
+        app.logger.info("Transcript Unicode rewrite disabled (DISABLE_TRANSCRIPT_UNICODE_REWRITE=true)")
+        return
+    try:
+        delay = max(0, int(os.environ.get('TRANSCRIPT_UNICODE_REWRITE_DELAY_SECONDS', '30')))
+    except ValueError:
+        delay = 30
+
+    def _run():
+        from src.services.transcript_unicode_rewrite import run_transcript_unicode_rewrite
+        time.sleep(delay)
+        try:
+            with app.app_context():
+                run_transcript_unicode_rewrite(log=app.logger)
+        except Exception as e:
+            # Rows already rewritten stay rewritten; the next start resumes.
+            app.logger.error(f"Transcript Unicode rewrite stopped: {type(e).__name__}")
+
+    threading.Thread(target=_run, daemon=True, name="TranscriptUnicodeRewrite").start()
+
+
+def initialize_meeting_bot_poller(app):
+    """Poll the meeting bots that have not ended, on a background thread.
+
+    Every MEETING_BOT_POLL_INTERVAL_SECONDS (default 30): the state of each
+    bot, for installs the provider's webhooks cannot reach, the time limit,
+    the fetch of ready audio, and the removal of bots ended more than seven
+    days ago (src/services/meeting_bots/service.py, poll_once). Without a
+    bot that has not ended, a pass is one query.
+    """
+    from src.services.meeting_bots.service import is_configured, poll_interval_seconds
+    interval = poll_interval_seconds()
+    # A refused MEETING_BOT_API_URL is named in the log at startup
+    # (is_configured logs the reason once), not only at the first use.
+    is_configured()
+
+    def _loop():
+        from src.services.meeting_bots.service import poll_once
+        while True:
+            time.sleep(interval)
+            try:
+                with app.app_context():
+                    poll_once()
+            except Exception as e:
+                app.logger.error(f"Meeting bot poll failed: {type(e).__name__}")
+
+    threading.Thread(target=_loop, daemon=True, name="MeetingBotPoller").start()
+
+
+def initialize_meeting_calendar_sync(app):
+    """Read the connected calendars and send their bots, on a background thread.
+
+    Every MEETING_CALENDAR_SYNC_INTERVAL_SECONDS (default 60): each connected
+    calendar for the next hours, the bots that are due, and the removal of
+    meetings that ended a week ago (src/services/meeting_calendar/service.py,
+    sync_once). Without the Microsoft app registration, meeting bots or the
+    system setting meeting_calendar_enabled, a pass does nothing.
+    """
+    from src.services.meeting_calendar.service import sync_interval_seconds
+    interval = sync_interval_seconds()
+
+    def _loop():
+        from src.services.meeting_calendar.service import sync_once
+        while True:
+            time.sleep(interval)
+            try:
+                with app.app_context():
+                    sync_once()
+            except Exception as e:
+                app.logger.error(f"Meeting calendar sync failed: {type(e).__name__}")
+
+    threading.Thread(target=_loop, daemon=True, name="MeetingCalendarSync").start()
 
 
 def run_startup_tasks(app):
@@ -390,6 +476,11 @@ def run_startup_tasks(app):
             f"(max_file_size_mb={max_file_size_mb}, "
             f"max_audio_only_video_size_mb={max_audio_only_video_mb})"
         )
+
+        # An ALLOWED_ATTACHMENT_EXTENSIONS value with an invalid entry blocks
+        # new attachments: say so in the log at startup, not on a request.
+        from src.utils import system_settings
+        system_settings.warn_unreadable_env(app.logger)
 
         # Bind the queue in EVERY process, so any of them can accept an
         # upload and enqueue it. Only the owner elected below runs workers.
@@ -439,16 +530,38 @@ def run_startup_tasks(app):
             app, VOICE_EMBEDDING_CHECK_OWNER_LOCK,
             lambda: initialize_voice_embedding_check(app), 'voice embedding check')
 
+        # Rewrites the transcripts stored with \u escapes once (#622).
+        # Several processes running it would read and update the same rows.
+        start_single_instance(
+            app, TRANSCRIPT_UNICODE_REWRITE_OWNER_LOCK,
+            lambda: initialize_transcript_unicode_rewrite(app), 'transcript Unicode rewrite')
+
+        # Polls the meeting bots. Several pollers would read the same bots
+        # and race to make one leave.
+        start_single_instance(
+            app, MEETING_BOT_POLLER_OWNER_LOCK,
+            lambda: initialize_meeting_bot_poller(app), 'meeting bot poller')
+
+        # Reads the connected calendars and sends their bots. Several syncs
+        # would send the bot of one meeting more than once.
+        start_single_instance(
+            app, MEETING_CALENDAR_SYNC_OWNER_LOCK,
+            lambda: initialize_meeting_calendar_sync(app), 'meeting calendar sync')
+
         # Not elected: this only creates a directory and logs. No thread, no
         # sweep, nothing to duplicate. If it ever grows a background task it
         # needs to move up into the block above.
         initialize_file_exporter(app)
 
+        # Not elected either: one log line and a notice that is deduplicated
+        # (#743). Password-reset and verification mail needs APP_BASE_URL.
+        try:
+            from src.services.email import check_account_mail_base_url
+            check_account_mail_base_url()
+        except Exception as e:
+            app.logger.warning(f"Could not check APP_BASE_URL for account mail: {e}")
+
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "GLOBAL_RETENTION_DAYS": ('global_retention_days', 'GLOBAL_RETENTION_DAYS', 0),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_AUTO_DELETION', 'GLOBAL_RETENTION_DAYS')

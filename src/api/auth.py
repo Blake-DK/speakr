@@ -5,33 +5,36 @@ This blueprint handles user registration, login, logout, account management,
 and password changes.
 """
 
-import hmac
 import os
 import re
-import mimetypes
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, session, current_app, make_response
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, session, current_app, make_response, g
 from markupsafe import escape
 from flask_login import login_user, logout_user, login_required, current_user
 from flask_wtf import FlaskForm
 from wtforms import StringField, PasswordField, SubmitField, BooleanField
 from wtforms.validators import DataRequired, Length, Email, EqualTo, ValidationError
 from email_validator import validate_email, EmailNotValidError
-from werkzeug.security import generate_password_hash, check_password_hash
 import markdown
 
 from src.database import db
 from src.models import User, SystemSetting, GroupMembership
 from src.utils import password_check, is_safe_url
+from src.utils.security import bcrypt_input
+from src.utils.search import text_equals
 from src.services import audit, login_lock
+from src.services.account_access import revoke_api_tokens
+from src.services.session_policy import sign_out_everywhere_forced, signs_out_everywhere
+from src.config.settings_spec import FALSE_WORDS, TRUE_WORDS
+from src.utils.token_auth import browser_session_refusal, signed_in_by_session
 from src.utils.localization import format_file_size, format_number, translate, api_error, request_language, LazyTranslation
+from src.auth import ldap_signin, sso_groups
 from src.auth.sso import (
     init_sso_client,
     is_sso_enabled,
     get_sso_config,
     get_sso_client,
     create_or_update_sso_user,
-    is_domain_allowed,
-    link_sso_to_existing_user,
+    record_object_id,
     resolve_userinfo,
     update_user_profile_from_claims,
 )
@@ -44,6 +47,7 @@ from src.services.email import (
     send_password_reset_email,
     verify_email_token,
     verify_reset_token,
+    stored_token_matches,
     can_resend_verification,
     can_resend_password_reset,
 )
@@ -80,31 +84,9 @@ def init_auth_extensions(_bcrypt, _csrf, _limiter):
     limiter = _limiter
 
 
-def rate_limit(limit_string):
-    """Decorator that applies a per-endpoint Flask-Limiter limit.
+from src.utils.rate_limit import make_rate_limit as _make_rate_limit
 
-    The limiter is injected via init_auth_extensions AFTER this module is
-    imported (and after the routes below are decorated), so we can't wrap the
-    view with limiter.limit() at decoration time. Instead we apply and cache
-    it lazily on the first request. Previously this decorator was a no-op that
-    only stashed the limit string, so login/register/password-reset ran with
-    only the loose global default — a brute-force exposure.
-    """
-    def decorator(f):
-        from functools import wraps
-        state = {'limited': None}
-
-        @wraps(f)
-        def wrapper(*args, **kwargs):
-            if limiter is not None and getattr(limiter, 'enabled', True):
-                if state['limited'] is None:
-                    state['limited'] = limiter.limit(limit_string)(f)
-                return state['limited'](*args, **kwargs)
-            return f(*args, **kwargs)
-
-        wrapper._rate_limit = limit_string
-        return wrapper
-    return decorator
+rate_limit = _make_rate_limit(lambda: limiter)
 
 
 # --- Forms ---
@@ -168,6 +150,9 @@ class RegistrationForm(FlaskForm):
         user = User.query.filter_by(username=username.data).first()
         if user:
             raise ValidationError(translate('server.form.usernameTaken'))
+        from src.services.user_lookup import username_imitates_email
+        if username_imitates_email(username.data, self.email.data):
+            raise ValidationError(translate('server.form.usernameNotEmail'))
 
     def validate_email(self, email):
         # Case-insensitive so a case-variant of an existing address can't be
@@ -176,9 +161,23 @@ class RegistrationForm(FlaskForm):
             raise ValidationError(translate('server.form.emailTaken'))
 
 
+class LoginIdentifier:
+    """The sign-in field: an email address, as AccountEmail(any_domain=True)
+    checks it. With LDAP sign-in on, a login of the directory that is not an
+    email address (such as a sAMAccountName) is accepted too."""
+
+    def __init__(self):
+        self.email = AccountEmail(any_domain=True)
+
+    def __call__(self, form, field):
+        if ldap_signin.is_ldap_enabled() and len(field.data or '') <= ldap_signin.MAX_LOGIN_LENGTH:
+            return
+        self.email(form, field)
+
+
 class LoginForm(FlaskForm):
     email = StringField('Email', filters=[_normalize_email_filter], validators=[
-        DataRequired(message=_REQUIRED), AccountEmail(any_domain=True)])
+        DataRequired(message=_REQUIRED), LoginIdentifier()])
     password = PasswordField('Password', validators=[DataRequired(message=_REQUIRED)])
     remember = BooleanField('Remember Me')
     submit = SubmitField('Login')
@@ -193,26 +192,15 @@ def registration_enabled() -> bool:
     the page never advertises a route that refuses (#479). Read per request:
     the environment can change under the test suite.
     """
-    try:
-        from src.models import SystemSetting
-        row = SystemSetting.query.filter_by(key='allow_registration').first()
-        if row is not None and row.value is not None:
-            return row.value.strip().lower() == 'true'
-    except Exception:
-        pass
-    return os.environ.get('ALLOW_REGISTRATION', 'true').strip().lower() == 'true'
+    from src.utils import system_settings
+    return bool(system_settings.get('allow_registration'))
 
 
 def registration_allowed_domains() -> list:
     """The domains in REGISTRATION_ALLOWED_DOMAINS, lowercased; empty when unset."""
-    try:
-        from src.models import SystemSetting
-        domains_env = SystemSetting.get_setting('registration_allowed_domains', os.environ.get('REGISTRATION_ALLOWED_DOMAINS', ''))
-    except Exception:
-        domains_env = os.environ.get('REGISTRATION_ALLOWED_DOMAINS', '')
-    if domains_env is None:
-        domains_env = ''
-    return [d.strip().lower() for d in domains_env.split(',') if d.strip()]
+    from src.utils import system_settings
+    domains = system_settings.get('registration_allowed_domains') or ''
+    return [d.strip().lower() for d in domains.split(',') if d.strip()]
 
 
 def is_registration_domain_allowed(email: str) -> bool:
@@ -234,6 +222,20 @@ def is_registration_domain_allowed(email: str) -> bool:
 
     domain = parts[1]
     return domain in allowed
+
+
+def _voice_identify_available(user) -> bool:
+    """Whether Account settings offers the voice scope for a new API token
+    (src/services/voice_identify.py): the server setting and the permission."""
+    from src.services import voice_identify
+    return voice_identify.available_for(user)
+
+
+def _meeting_calendar_available(user) -> bool:
+    """Whether Account settings has the Calendar tab (Outlook calendar for the
+    meeting bot): configured, switched on, and the bot permission."""
+    from src.services.meeting_calendar import service as meeting_calendar
+    return meeting_calendar.available_for(user)
 
 
 def _email_notifications_available(user) -> bool:
@@ -264,7 +266,10 @@ def record_timezone():
     chose a zone in Account settings keeps it.
     """
     from src.utils.timezones import record_browser_timezone, user_timezone, MODE_AUTO
-    data = request.get_json(silent=True) or {}
+    from src.utils.request_body import json_object_body
+    data, body_error = json_object_body(optional=True)
+    if body_error:
+        return body_error
     if record_browser_timezone(current_user, data.get('timezone')):
         db.session.commit()
     return jsonify({
@@ -305,7 +310,7 @@ def register():
         )
         from src.services.storage_quota import default_quota_mb
         user.storage_quota_mb = default_quota_mb()
-        from src.config.ui_themes import apply_new_user_defaults
+        from src.services.user_defaults import apply_new_user_defaults
         apply_new_user_defaults(user)
         db.session.add(user)
         db.session.flush()
@@ -330,19 +335,9 @@ def register():
     return render_template('register.html', title='Register', form=form)
 
 
-def _password_accepted(user, password):
-    """Check a sign-in password against the account and the login lock (#529).
-
-    The hash is always checked, so a locked account answers as slowly as a
-    wrong password. While the account is locked for this client address, a
-    correct password is refused too, and the count does not change.
-    """
-    return _password_result(user, password)[0]
-
-
 def _password_result(user, password):
     """(accepted, reason): reason is the audit code of a refusal, else None."""
-    matches = bcrypt.check_password_hash(user.password, password)
+    matches = bcrypt.check_password_hash(user.password, bcrypt_input(password))
     max_attempts, minutes = login_lock.lock_settings()
     if max_attempts == 0:
         return matches, (None if matches else 'bad_password')
@@ -374,8 +369,97 @@ def _dummy_password_check(password):
     global _dummy_password_hash
     if _dummy_password_hash is None:
         _dummy_password_hash = bcrypt.generate_password_hash(os.urandom(16).hex()).decode('utf-8')
-    bcrypt.check_password_hash(_dummy_password_hash, password or '')
+    # Only this check gets the shortened password: an LDAP sign-in needs all of it
+    bcrypt.check_password_hash(_dummy_password_hash, bcrypt_input(password))
     return False
+
+
+def ldap_refusal_message(refusal):
+    """The message of a refusal of an LDAP sign-in that is given only after
+    the directory accepted the password; None for every other refusal, which
+    gets the general message."""
+    if refusal == ldap_signin.REFUSAL_GROUP:
+        return translate('server.flash.ldapGroupNotAllowed')
+    if refusal == ldap_signin.REFUSAL_ACCOUNT:
+        return translate('server.flash.ldapSignInRefused')
+    return None
+
+
+def password_sign_in_method():
+    """'ldap' when the last authenticate_password_credentials call of this
+    request went to the LDAP directory, else 'password'. For the audit log."""
+    return getattr(g, 'password_sign_in_method', 'password')
+
+
+def authenticate_password_credentials(identifier, password, *, allow_username=False):
+    """Verify local password credentials with timing-safe bcrypt, lockout,
+    SSO password-disable check, email verification check, and audit logging.
+
+    With LDAP sign-in on (src/auth/ldap_signin.py), credentials that the
+    local check did not accept are checked against the directory.
+
+    Returns ``(user, None)`` on success or ``(user_or_none, refusal_code)`` on
+    refusal where ``refusal_code`` is one of ``'password_login_disabled'``,
+    ``'unverified_email'``, a refusal of ``ldap_refusal_message``, or an
+    invalid-credential reason.
+    """
+    g.password_sign_in_method = 'password'
+    sso_enabled = is_sso_enabled()
+    sso_config = get_sso_config() if sso_enabled else {}
+    password_login_disabled = bool(sso_enabled and sso_config.get('disable_password_login', False))
+
+    # No account has a NUL character in its email or username, and
+    # PostgreSQL refuses a query with one, so such a login is not looked up.
+    lookup = identifier if identifier and '\x00' not in identifier else None
+    user = User.find_by_email(lookup) if lookup else None
+    if user is None and allow_username and lookup:
+        user = User.query.filter(text_equals(User.username, lookup)).first()
+
+    # Every attempt pays for one bcrypt check and gets the same message,
+    # whether or not the account exists or has a local password (#534).
+    # The local password of an account that is linked to the directory is
+    # not accepted while LDAP is on: its password is that of the directory.
+    counted_user_id = None
+    if user and user.password and not ldap_signin.is_ldap_managed(user):
+        accepted, refusal = _password_result(user, password)
+        if refusal == 'bad_password' and login_lock.lock_settings()[0]:
+            counted_user_id = user.id
+    else:
+        accepted = _dummy_password_check(password)
+        refusal = 'no_local_password' if user else 'unknown_account'
+
+    if password_login_disabled and not (accepted and user.is_admin):
+        # Only an admin with the correct password gets past this.
+        _audit_login_failed(user, 'password_login_disabled')
+        return user, 'password_login_disabled'
+
+    # The directory is asked only for credentials the local check did not
+    # accept, so local accounts keep working when the directory is down, and
+    # never for an account that is locked here. SSO_DISABLE_PASSWORD_LOGIN
+    # (handled above) turns LDAP sign-in off too.
+    if not accepted and refusal != 'locked' and ldap_signin.is_ldap_enabled():
+        g.password_sign_in_method = 'ldap'
+        ldap_user, ldap_refusal = ldap_signin.sign_in(identifier, password, counted_user_id=counted_user_id)
+        if ldap_refusal is None:
+            # The directory vouches for the address; no verification email.
+            return ldap_user, None
+        # When the directory found no entry, or a wrong local password was
+        # counted and the directory named no account, the attempt stays the
+        # failure of the local account, below. Every other refusal is that
+        # of the directory.
+        local_failure = user is not None and ldap_user is None and (
+            refusal == 'bad_password' or ldap_refusal == 'unknown_account')
+        if not local_failure:
+            _audit_login_failed(ldap_user or user, ldap_refusal, method='ldap')
+            return ldap_user or user, ldap_refusal
+        g.password_sign_in_method = 'password'
+    if not accepted:
+        _audit_login_failed(user, refusal)
+        return user, refusal or 'invalid_credentials'
+    if is_email_verification_required() and not user.email_verified:
+        _audit_login_failed(user, 'unverified_email')
+        return user, 'unverified_email'
+    return user, None
 
 
 @auth_bp.route('/login', methods=['GET', 'POST'])
@@ -393,36 +477,29 @@ def login():
 
     form = LoginForm()
     if form.validate_on_submit():
-        user = User.find_by_email(form.email.data)
-        # Every attempt pays for one bcrypt check and gets the same message,
-        # whether or not the account exists or has a local password (#534).
-        if user and user.password:
-            accepted, refusal = _password_result(user, form.password.data)
-        else:
-            accepted = _dummy_password_check(form.password.data)
-            refusal = 'no_local_password' if user else 'unknown_account'
-        if password_login_disabled and not (accepted and user.is_admin):
-            # Only an admin with the correct password gets past this.
-            _audit_login_failed(user, 'password_login_disabled')
+        user, refusal = authenticate_password_credentials(form.email.data, form.password.data)
+        if refusal == 'password_login_disabled':
             flash(translate('server.flash.passwordLoginDisabled'), 'warning')
-        elif not accepted:
-            _audit_login_failed(user, refusal)
+        elif refusal == 'unverified_email':
+            # Store user email in session for resend functionality
+            session['unverified_email'] = user.email
+            return render_template('auth/check_email.html',
+                                 title='Email Verification Required',
+                                 email=user.email,
+                                 action='verification_required',
+                                 show_resend=True)
+        elif ldap_refusal_message(refusal):
+            flash(ldap_refusal_message(refusal), 'danger')
+        elif refusal is not None:
             flash(translate('server.flash.loginFailed'), 'danger')
         else:
-            # Check email verification if required
-            if is_email_verification_required() and not user.email_verified:
-                _audit_login_failed(user, 'unverified_email')
-                # Store user email in session for resend functionality
-                session['unverified_email'] = user.email
-                return render_template('auth/check_email.html',
-                                     title='Email Verification Required',
-                                     email=user.email,
-                                     action='verification_required',
-                                     show_resend=True)
 
+            # Rotate the session on authentication so a pre-existing
+            # (possibly fixated) session ID cannot be reused after login.
+            session.clear()
             login_user(user, remember=form.remember.data)
             audit.record('auth.login.succeeded', actor_kind='session', actor_user_id=user.id,
-                         details={'method': 'password', 'remember': bool(form.remember.data)})
+                         details={'method': password_sign_in_method(), 'remember': bool(form.remember.data)})
             next_page = request.args.get('next')
             if not is_safe_url(next_page):
                 return redirect(url_for('recordings.index'))
@@ -434,7 +511,8 @@ def login():
         form=form,
         sso_enabled=sso_enabled,
         sso_provider_name=sso_config.get('provider_name', 'SSO'),
-        password_login_disabled=password_login_disabled
+        password_login_disabled=password_login_disabled,
+        ldap_enabled=ldap_signin.is_ldap_enabled()
     )
 
 
@@ -457,6 +535,21 @@ def sso_login():
         session.pop('sso_next', None)
     # "Remember me" on the sign-in page, as for a password sign-in (#437)
     session['sso_remember'] = request.args.get('remember') == '1'
+    from src.api.api_v1_parity import (
+        is_native_server_sso_allowed,
+        is_valid_native_redirect,
+        is_valid_pkce_challenge,
+    )
+    native_challenge = request.args.get('native_challenge')
+    native_redirect = request.args.get('native_redirect')
+    if (is_native_server_sso_allowed()
+            and is_valid_pkce_challenge(native_challenge)
+            and is_valid_native_redirect(native_redirect)):
+        session['sso_native_challenge'] = native_challenge
+        session['sso_native_redirect'] = native_redirect
+    else:
+        session.pop('sso_native_challenge', None)
+        session.pop('sso_native_redirect', None)
 
     from src.studio.sign_in import authorize_params as _studio_authorize_params  # studio add-on: which account to offer (src/studio/sign_in.py)
     return _leave_for_provider(oauth.sso.authorize_redirect(redirect_uri=get_sso_config().get('redirect_uri'), **_studio_authorize_params()))
@@ -487,6 +580,19 @@ def sso_callback():
         flash(translate('server.flash.ssoNotConfigured'), 'danger')
         return redirect(url_for('auth.login'))
 
+    # Taken out of the session first, so a cancelled or failed attempt leaves
+    # no pending link for the next SSO sign-in in this browser
+    # (GHSA-w7wf-8p3w-rmj7).
+    link_user_id = session.pop('sso_link_user_id', None)
+    if link_user_id:
+        refusal = browser_session_refusal() if current_user.is_authenticated else None
+        if refusal:
+            return refusal
+    next_url = session.pop('sso_next', None)
+    remember = bool(session.pop('sso_remember', False))
+    native_challenge = session.pop('sso_native_challenge', None)
+    native_redirect = session.pop('sso_native_redirect', None)
+
     oauth = get_sso_client() or init_sso_client(current_app)
     if not oauth:
         flash(translate('server.flash.ssoClientFailed'), 'danger')
@@ -507,15 +613,32 @@ def sso_callback():
         flash(translate('server.flash.ssoMissingSubject'), 'danger')
         return redirect(url_for('auth.login'))
 
-    link_user_id = session.pop('sso_link_user_id', None)
-    next_url = session.pop('sso_next', None)
-    remember = bool(session.pop('sso_remember', False))
     cfg = get_sso_config()
+
+    # A link completes only for the signed-in user who asked for it. A stale
+    # value from another user is ignored, and the callback continues as an
+    # ordinary SSO sign-in.
+    if link_user_id and not (current_user.is_authenticated
+                             and str(current_user.id) == str(link_user_id)):
+        current_app.logger.warning("SSO callback: ignored a pending account link that does not belong to the signed-in user")
+        link_user_id = None
+        next_url = None
+
+    # SSO_ALLOWED_GROUPS (#839) applies to a sign-in and to a link alike: an
+    # identity outside the groups creates, links and signs in to nothing.
+    if not sso_groups.is_allowed(userinfo, 'SSO account link' if link_user_id else 'SSO sign-in'):
+        _audit_login_failed(current_user if link_user_id else None, 'sso_group_not_allowed', method='sso')
+        flash(translate('server.sso.groupNotAllowed'), 'danger')
+        return redirect(url_for('auth.account' if link_user_id else 'auth.login'))
 
     if link_user_id:
         target_user = db.session.get(User, int(link_user_id))
         if not target_user:
             flash(translate('server.flash.ssoLinkUserNotFound'), 'danger')
+            return redirect(url_for('auth.account'))
+
+        if ldap_signin.is_ldap_managed(target_user):
+            flash(translate('server.sso.accountOfDirectory'), 'danger')
             return redirect(url_for('auth.account'))
 
         existing = User.query.filter_by(sso_subject=subject).first()
@@ -526,6 +649,7 @@ def sso_callback():
         update_user_profile_from_claims(target_user, userinfo)
         target_user.sso_provider = cfg.get('provider_name', 'SSO')
         target_user.sso_subject = subject
+        record_object_id(target_user, userinfo)
         audit.record_in_tx('auth.sso.linked', target_user_id=target_user.id)
         db.session.commit()
         flash(translate('server.flash.ssoLinked'), 'success')
@@ -547,6 +671,36 @@ def sso_callback():
         flash(translate('server.flash.ssoLoginIncomplete'), 'danger')
         return redirect(url_for('auth.login'))
 
+    # SSO_ADMIN_GROUPS (#839): the admin right follows the group claim of
+    # this sign-in. A failure ends the sign-in, so that an account that
+    # should lose the right is not signed in with it.
+    try:
+        sso_groups.sync_admin(user, userinfo)
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.warning(f"SSO admin mapping error: {e}")
+        _audit_login_failed(None, 'sso_error', method='sso')
+        flash(translate('server.flash.ssoLoginIncomplete'), 'danger')
+        return redirect(url_for('auth.login'))
+
+    if native_challenge and native_redirect and not link_user_id:
+        from src.api.api_v1_parity import (
+            is_native_server_sso_allowed,
+            is_valid_native_redirect,
+            is_valid_pkce_challenge,
+            issue_native_sso_code,
+        )
+        if (is_native_server_sso_allowed()
+                and is_valid_pkce_challenge(native_challenge)
+                and is_valid_native_redirect(native_redirect)):
+            code = issue_native_sso_code(user.id, native_challenge, native_redirect)
+            resp = redirect(f'{native_redirect}?code={code}')
+            resp.headers['Cache-Control'] = 'no-store'
+            return resp
+
+    # Rotate the session on authentication (see the password login).
+    # remember/next_url were already taken out of the session above.
+    session.clear()
     login_user(user, remember=remember)
     audit.record('auth.login.succeeded', actor_kind='session', actor_user_id=user.id,
                  details={'method': 'sso', 'remember': remember})
@@ -559,6 +713,9 @@ def sso_callback():
 @auth_bp.route('/auth/sso/link', methods=['POST'])
 @login_required
 def sso_link():
+    refusal = browser_session_refusal()
+    if refusal:
+        return refusal
     if not is_sso_enabled():
         flash(translate('server.flash.ssoNotConfigured'), 'danger')
         return redirect(url_for('auth.account'))
@@ -572,6 +729,9 @@ def sso_link():
 @auth_bp.route('/auth/sso/unlink', methods=['POST'])
 @login_required
 def sso_unlink():
+    refusal = browser_session_refusal()
+    if refusal:
+        return refusal
     if not current_user.sso_subject:
         flash(translate('server.flash.ssoNotLinked'), 'warning')
         return redirect(url_for('auth.account'))
@@ -582,6 +742,7 @@ def sso_unlink():
 
     current_user.sso_provider = None
     current_user.sso_subject = None
+    current_user.sso_object_id = None
     audit.record_in_tx('auth.sso.unlinked')
     db.session.commit()
     flash(translate('server.flash.ssoUnlinked'), 'success')
@@ -606,6 +767,38 @@ def signed_out_redirect():
     return response
 
 
+def revoke_sessions_on_logout():
+    """End every session of the signed-in account, when its sign-out does that.
+
+    session_policy.signs_out_everywhere decides, from the administrator's
+    setting and the choice of the user. When it says no, nothing changes
+    here, and the caller signs out the current browser only.
+
+    Bumping the session version (User.end_all_sessions) signs the account
+    out everywhere: the login id in the session cookie and in the
+    remember-me cookie carries the version (User.get_id), and load_user
+    refuses an older one, so a copied cookie stops authenticating in any
+    browser. The current browser is signed out by the caller as before.
+    With nobody signed in nothing changes, and neither does a request that is
+    authenticated by an API token: a token, limited to some scopes or not,
+    must not end the browser sessions of its account. If the bump cannot be committed
+    it is rolled back and logged, and the caller still signs this browser
+    out.
+    """
+    if not current_user.is_authenticated or not signed_in_by_session():
+        return
+    user_id = current_user.id
+    try:
+        if not signs_out_everywhere(current_user):
+            return
+        current_user.end_all_sessions()
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(
+            f"Could not end every session at sign-out for user {user_id}: {e}")
+
+
 @auth_bp.route('/logout', methods=['POST'])
 def logout():
     # POST-only so the global CSRF check applies: a cross-site GET (e.g.
@@ -613,7 +806,12 @@ def logout():
     # "Sign out" controls are CSRF-token-carrying POST forms.
     if current_user.is_authenticated:
         audit.record('auth.logout')
+    revoke_sessions_on_logout()
     logout_user()
+    # A pending SSO link or sign-in must not outlive the session that started
+    # it (GHSA-w7wf-8p3w-rmj7).
+    for key in ('sso_link_user_id', 'sso_next', 'sso_remember', 'sso_native_challenge', 'sso_native_redirect'):
+        session.pop(key, None)
     return signed_out_redirect()
 
 
@@ -637,6 +835,13 @@ def verify_email(token):
         flash(translate('server.flash.emailAlreadyVerified'), 'info')
         return redirect(url_for('auth.login'))
 
+    # Single use (#693): the link must belong to the hash of the latest
+    # verification token stored on the user. A used link (cleared below) or
+    # one replaced by a newer email no longer matches.
+    if not stored_token_matches(user.email_verification_token, token):
+        flash(translate('server.flash.verificationLinkInvalid'), 'danger')
+        return redirect(url_for('auth.login'))
+
     # Verify the email
     user.email_verified = True
     user.email_verification_token = None  # Clear the token
@@ -658,7 +863,8 @@ def resend_verification():
         return redirect(url_for('auth.login'))
 
     # Get email from session (set during failed login) or form
-    email = User.normalize_email(session.get('unverified_email') or request.form.get('email'))
+    signed_in_email = User.normalize_email(session.get('unverified_email'))
+    email = signed_in_email or User.normalize_email(request.form.get('email'))
 
     if not email:
         flash(translate('server.flash.emailRequired'), 'danger')
@@ -666,10 +872,19 @@ def resend_verification():
 
     user = User.find_by_email(email)
 
-    if not user:
-        # Don't reveal if user exists
+    if user is None or not signed_in_email:
+        # The address was only typed: the answer is the same whether an
+        # account exists, is verified, is inside the cooldown, or the email
+        # could not be sent. The details below are for someone who gave the
+        # password of the account.
+        if user is not None and not user.email_verified and can_resend_verification(user)[0]:
+            send_verification_email(user)
         flash(translate('server.flash.verificationSentIfExists'), 'info')
-        return redirect(url_for('auth.login'))
+        return render_template('auth/check_email.html',
+                             title='Check Your Email',
+                             email=email,
+                             action='verification_required',
+                             show_resend=True)
 
     if user.email_verified:
         flash(translate('server.flash.emailAlreadyVerified'), 'info')
@@ -736,8 +951,11 @@ def forgot_password():
             # only ever appear for a real account, confirming the address
             # exists. Silently skip within the window; the generic message
             # below is returned identically whether or not the account exists.
+            # An account of the LDAP directory gets no link: a local password
+            # would be a way in that bypasses the directory. The answer below
+            # is the same.
             can_resend, _ = can_resend_password_reset(user)
-            if can_resend:
+            if can_resend and not ldap_signin.is_ldap_managed(user):
                 send_password_reset_email(user)
 
         flash(translate('server.flash.passwordResetSentIfExists'), 'info')
@@ -769,13 +987,18 @@ def reset_password(token):
 
     # Single-use enforcement: the itsdangerous token is only signature+expiry
     # checked, so on its own it stays replayable for the whole TTL even after
-    # it has been used or superseded. Bind it to the token currently stored on
-    # the user: a used token (cleared on reset) or one superseded by a newer
-    # reset request no longer matches and is rejected immediately.
-    stored_token = user.password_reset_token or ''
-    if not stored_token or not hmac.compare_digest(stored_token, token):
+    # it has been used or superseded. Bind it to the hash of the token stored
+    # on the user (#693): a used token (cleared on reset) or one superseded by
+    # a newer reset request no longer matches and is rejected immediately.
+    if not stored_token_matches(user.password_reset_token, token):
         flash(translate('server.flash.resetLinkInvalid'), 'danger')
         return redirect(url_for('auth.forgot_password'))
+
+    # A link that was sent before the account was linked to the LDAP
+    # directory sets no local password either.
+    if ldap_signin.is_ldap_managed(user):
+        flash(translate('server.flash.passwordManagedByDirectory'), 'warning')
+        return redirect(url_for('auth.login'))
 
     if request.method == 'POST':
         password = request.form.get('password')
@@ -796,13 +1019,37 @@ def reset_password(token):
             flash(str(e), 'danger')
             return render_template('auth/reset_password.html', title='Reset Password', token=token)
 
-        # Update password
         hashed_password = bcrypt.generate_password_hash(password).decode('utf-8')
+
+        # Consume the token atomically (#739). The check above reads the token
+        # without a lock, so two submissions of one link could both pass it
+        # and both reset the password. Only the request whose conditional
+        # UPDATE still finds the stored token clears it; the other one sees
+        # no row and is turned away. PostgreSQL re-checks the condition after
+        # the first transaction commits, and SQLite runs the writes one at a
+        # time, so on both databases exactly one request matches.
+        from src.utils.token_auth import hash_token
+        consumed = User.query.filter(
+            User.id == user.id,
+            User.password_reset_token == hash_token(token),
+        ).update(
+            {User.password_reset_token: None, User.password_reset_sent_at: None,
+             User.password: hashed_password},
+            synchronize_session=False,
+        )
+        if consumed != 1:
+            db.session.rollback()
+            flash(translate('server.flash.resetLinkInvalid'), 'danger')
+            return redirect(url_for('auth.forgot_password'))
+
         user.password = hashed_password
-        user.password_reset_token = None  # Clear the token
+        user.password_reset_token = None
         user.password_reset_sent_at = None
         # Sign the account out of every browser (#437)
         user.end_all_sessions()
+        # A reset is also the answer to a stolen password, and an API token
+        # can be created with a password alone.
+        revoke_api_tokens(user, actor_kind='system')
         # A new password ends any login lock on the account (#529)
         login_lock.clear_failures(user.id)
 
@@ -833,31 +1080,31 @@ def _usage_limits(user):
     against its limit when one is set, for the Account page (#413). The
     numbers are in the interface language's notation (#481)."""
 
-    def row(key, label_key, icon, used, limit, fmt):
+    def row(key, label_key, icon, used, limit, fmt, level):
         pct = round(used / limit * 100, 1) if limit else None
         return {'key': key, 'label_key': label_key, 'icon': icon, 'used': fmt(used),
-                'limit': fmt(limit) if limit else None, 'percentage': pct}
+                'limit': fmt(limit) if limit else None, 'percentage': pct, 'level': level}
 
     rows = []
     try:
-        from src.services.token_tracking import token_tracker
-        rows.append(row('tokens', 'account.aiTokensMonth', 'fa-coins',
-                        int(token_tracker.get_monthly_usage(user.id) or 0), user.monthly_token_budget,
-                        lambda n: format_number(int(n))))
+        from src.services.budget import usage_summary
+        summary = usage_summary(user)
+        tokens, transcription = summary['tokens'], summary['transcription']
+        rows.append({'key': 'tokens', 'label_key': 'account.aiTokensMonth', 'icon': 'fa-coins',
+                     'used': format_number(tokens['used']),
+                     'limit': format_number(tokens['limit']) if tokens['limit'] else None,
+                     'percentage': tokens['percentage'], 'level': tokens['level']})
+        minutes = lambda n: translate('adminDashboard.statsPage.minutesShort', count=format_number(int(n)))
+        rows.append({'key': 'transcription', 'label_key': 'account.transcriptionMonth', 'icon': 'fa-microphone',
+                     'used': minutes(transcription['used_minutes']),
+                     'limit': minutes(transcription['limit_minutes']) if transcription['limit'] else None,
+                     'percentage': transcription['percentage'], 'level': transcription['level']})
     except Exception as e:
-        current_app.logger.warning(f"Could not read token usage for user {user.id}: {e}")
-    try:
-        from src.services.transcription_tracking import transcription_tracker
-        seconds = int(transcription_tracker.get_monthly_usage(user.id) or 0)
-        budget = user.monthly_transcription_budget
-        rows.append(row('transcription', 'account.transcriptionMonth', 'fa-microphone',
-                        seconds // 60, (budget // 60) if budget else None,
-                        lambda n: translate('adminDashboard.statsPage.minutesShort', count=format_number(int(n)))))
-    except Exception as e:
-        current_app.logger.warning(f"Could not read transcription usage for user {user.id}: {e}")
+        current_app.logger.warning(f"Could not read the budget usage of user {user.id}: {e}")
     storage = _storage_usage(user)
     if storage:
-        rows.append(row('storage', 'account.storage', 'fa-hdd', storage['used_bytes'], storage['quota_bytes'], format_file_size))
+        rows.append(row('storage', 'account.storage', 'fa-hdd', storage['used_bytes'], storage['quota_bytes'], format_file_size,
+                        storage.get('level')))
     return rows
 
 
@@ -869,6 +1116,29 @@ def account_storage():
     return jsonify(usage(current_user))
 
 
+def _save_sign_out_everywhere():
+    """Store the user's choice for the switch "Sign out of all browsers when I sign out".
+
+    It changes how the account is signed in to, so an API token cannot
+    change it. While the administrator has it on for everyone, a choice is
+    refused, and the one stored before is kept.
+    """
+    refusal = browser_session_refusal()
+    if refusal:
+        return refusal
+    if sign_out_everywhere_forced():
+        return jsonify({'success': False, **api_error('sign_out_everywhere_managed')}), 403
+    text = request.form.get('sign_out_everywhere', '').strip().lower()
+    if text not in TRUE_WORDS + FALSE_WORDS:
+        return jsonify({'success': False, **api_error('invalid_boolean_value')}), 400
+    enabled = text in TRUE_WORDS
+    if current_user.sign_out_everywhere is not enabled:
+        current_user.sign_out_everywhere = enabled
+        audit.record_in_tx('auth.sign_out_everywhere.changed', details={'enabled': enabled})
+        db.session.commit()
+    return jsonify({'success': True, 'sign_out_everywhere': enabled})
+
+
 @auth_bp.route('/account', methods=['GET', 'POST'])
 @login_required
 def account():
@@ -876,6 +1146,10 @@ def account():
     from flask import current_app
 
     if request.method == 'POST':
+        # The switch in "Sign-in & security" is saved by itself when it is changed
+        if 'sign_out_everywhere' in request.form:
+            return _save_sign_out_everywhere()
+
         # Only update fields that are present in the form submission
         # This prevents clearing data when switching between tabs
 
@@ -899,10 +1173,38 @@ def account():
             # form without it cannot turn them off.
             if 'keyboard_shortcuts_shown' in request.form:
                 current_user.keyboard_shortcuts = 'keyboard_shortcuts' in request.form
+            # Speaker stats on the recording page: the same rule, so a form
+            # without the checkbox cannot turn them off.
+            if 'show_speaker_stats_shown' in request.form:
+                current_user.show_speaker_stats = 'show_speaker_stats' in request.form
+            # Where the files of a recording are listed in the Notes tab: only
+            # when submitted (the radios are rendered while attachments are
+            # on). Anything other than the two known places is stored as
+            # NULL, which means below the notes.
+            if 'files_position' in request.form:
+                place = request.form.get('files_position')
+                current_user.files_position = place if place in ('below', 'above') else None
+            if 'stats_position' in request.form:
+                place = request.form.get('stats_position')
+                current_user.stats_position = place if place in ('below', 'above') else None
             # Auto-translation: only when the section rendered, and only if
             # the administrator allows it globally. The account page hides the
             # checkbox otherwise, so an absent field must not clear a value the
             # user set while the feature was available.
+            # The meeting bot defaults: only when the section rendered (the
+            # user may send bots). An empty name means the instance default;
+            # a name outside the rule of the bot name is refused.
+            if 'meeting_bot_shown' in request.form:
+                from src.services.meeting_bots.service import MeetingBotRefused, set_preferences
+                try:
+                    set_preferences(current_user, request.form.get('meeting_bot_name') or '',
+                                    'meeting_bot_notice' in request.form)
+                except MeetingBotRefused:
+                    message = translate('server.apiError.invalid_name')
+                    if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.accept_mimetypes.best == 'application/json':
+                        return jsonify({'success': False, 'error': message, 'code': 'invalid_name'}), 400
+                    flash(message, 'error')
+                    return redirect(url_for('auth.account'))
             if 'auto_translation_shown' in request.form:
                 current_user.auto_translation = (
                     'auto_translation' in request.form
@@ -944,7 +1246,9 @@ def account():
             ui_lang = request.form.get('ui_language')
             transcription_lang = request.form.get('transcription_language')
             output_lang = request.form.get('output_language')
-            current_user.ui_language = ui_lang if ui_lang else 'en'
+            # Only a shipped interface locale is stored (#659)
+            from src.utils.localization import match_language
+            current_user.ui_language = match_language(ui_lang) or 'en'
             # Normalize transcription_language so legacy display-name values
             # ("Français", "Deutsch", ...) can't reach the ASR call (issue #256).
             from src.utils.language import normalize_language_code
@@ -996,6 +1300,33 @@ def account():
 
         # Check if this is the custom prompts form (has summary_prompt field)
         elif 'summary_prompt' in request.form:
+            # Validate before modifying any other setting on this form.
+            # An older client omitting the field must keep the owner's rules.
+            # With the administrator's switch off the field is ignored: the
+            # saved rules are kept as they are.
+            from src.utils import system_settings
+            if 'transcription_corrections' in request.form and system_settings.get('transcript_corrections'):
+                from src.services.transcript_corrections import (
+                    InvalidCorrection, MAX_CHARACTERS, MAX_RULES, MAX_TERM, parse_rules)
+                corrections = request.form['transcription_corrections'].replace('\r\n', '\n')
+                try:
+                    rules = parse_rules(corrections)
+                except InvalidCorrection as error:
+                    if error.line is not None:
+                        message = translate('server.flash.correctionLine', line=error.line, length=MAX_TERM)
+                    else:
+                        message = translate('server.flash.correctionLimit', count=MAX_RULES, length=MAX_CHARACTERS)
+                    if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.accept_mimetypes.best == 'application/json':
+                        # The page marks the row of that line (the rule editor).
+                        return jsonify({'success': False, 'error': message,
+                                        'field': 'transcription_corrections', 'line': error.line}), 400
+                    # 'danger' is the category the page shows in red. The
+                    # messages are part of the Account tab, so no other tab
+                    # is opened.
+                    flash(message, 'danger')
+                    return redirect(url_for('auth.account'))
+                current_user.transcription_corrections = corrections.strip() if rules else None
+
             # Handle custom prompt updates
             summary_prompt_text = request.form.get('summary_prompt')
             current_user.summary_prompt = summary_prompt_text if summary_prompt_text else None
@@ -1079,32 +1410,45 @@ def account():
 
     USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
     USE_NEW_TRANSCRIPTION_ARCHITECTURE = os.environ.get('USE_NEW_TRANSCRIPTION_ARCHITECTURE', 'true').lower() == 'true'
-    ENABLE_AUTO_DELETION = bool(SystemSetting.get_setting('enable_auto_deletion', os.environ.get('ENABLE_AUTO_DELETION', 'false').lower() == 'true'))
-    ENABLE_INTERNAL_SHARING = bool(SystemSetting.get_setting('enable_internal_sharing', os.environ.get('ENABLE_INTERNAL_SHARING', 'false').lower() == 'true'))
+    from src.utils import system_settings
+    ENABLE_AUTO_DELETION = bool(system_settings.get('enable_auto_deletion'))
+    ENABLE_INTERNAL_SHARING = bool(system_settings.get('enable_internal_sharing'))
     ASR_RETURN_SPEAKER_EMBEDDINGS = os.environ.get('ASR_RETURN_SPEAKER_EMBEDDINGS', 'false').lower() == 'true'
     ENABLE_AUTO_EXPORT = os.environ.get('ENABLE_AUTO_EXPORT', 'false').lower() == 'true'
 
-    # Get connector capabilities (new architecture)
-    connector_supports_diarization = USE_ASR_ENDPOINT  # Default to USE_ASR_ENDPOINT for backwards compat
-    connector_supports_hotwords = USE_ASR_ENDPOINT
-    connector_supports_initial_prompt = USE_ASR_ENDPOINT
-    connector_supports_speaker_embeddings = ASR_RETURN_SPEAKER_EMBEDDINGS
+    # The capabilities of the default connector: the default model saved in
+    # System settings, else the environment. Without a connector every
+    # capability is off. The deprecated flags decide only with
+    # USE_NEW_TRANSCRIPTION_ARCHITECTURE=false.
+    legacy_asr = USE_ASR_ENDPOINT and not USE_NEW_TRANSCRIPTION_ARCHITECTURE
+    connector_supports_diarization = legacy_asr
+    connector_supports_hotwords = legacy_asr
+    connector_supports_initial_prompt = legacy_asr
+    connector_supports_language = legacy_asr
+    connector_supports_speaker_embeddings = legacy_asr and ASR_RETURN_SPEAKER_EMBEDDINGS
+    local_voice_vectors = False
     if USE_NEW_TRANSCRIPTION_ARCHITECTURE:
         try:
-            from src.services.transcription import get_registry
+            from src.services import asr_config
             from src.services.transcription.base import TranscriptionCapability
-            registry = get_registry()
-            connector = registry.get_active_connector()
+            connector = asr_config.default_connector()
             if connector:
                 connector_supports_diarization = connector.supports_diarization
                 connector_supports_hotwords = connector.supports_hotwords
                 connector_supports_initial_prompt = connector.supports_initial_prompt
+                connector_supports_language = connector.supports_language_selection
                 # Query the live instance: the asr_endpoint connector adds the
                 # SPEAKER_EMBEDDINGS capability conditionally (only when its env
                 # flag is on), so the class-level set would be wrong.
                 connector_supports_speaker_embeddings = connector.supports(
                     TranscriptionCapability.SPEAKER_EMBEDDINGS
                 )
+                if connector_supports_diarization and not connector_supports_speaker_embeddings:
+                    # Vectors computed on this server: the voice threshold
+                    # applies, as with vectors of the service.
+                    from src.services import local_voice_embeddings
+                    local_voice_vectors = local_voice_embeddings.active()
+                    connector_supports_speaker_embeddings = local_voice_vectors
         except Exception as e:
             current_app.logger.warning(f"Could not get connector capabilities: {e}")
 
@@ -1114,6 +1458,9 @@ def account():
     # contextual LLM match; the toggle should still be offered in that case (the
     # threshold does not apply). Surfacing both lets the account page show the
     # toggle for embedding-less connectors, where it used to be hidden.
+    # With vectors computed on this server (local_voice_vectors) both run for
+    # one recording: the voice match first, then the contextual match for the
+    # speakers it left unnamed. The page says so in its own sentence.
     contextual_labelling_available = (
         connector_supports_diarization and not connector_supports_speaker_embeddings
     )
@@ -1146,9 +1493,6 @@ def account():
     # Check if admin has globally disabled auto-summarization or auto-translation
     admin_disabled_auto_summarization = _admin_disabled_setting('disable_auto_summarization', False)
     auto_translation_available = not _admin_disabled_setting('disable_auto_translation', True)
-    from src.models import SystemSetting as _SS
-    r=_SS.query.filter_by(key='disable_auto_translation').first()
-    from src.models.system import _SYSTEM_SETTING_CACHE_GENERATION
 
     # Get user's UI language preference
     user_language = current_user.ui_language if current_user.ui_language else 'en'
@@ -1166,6 +1510,7 @@ def account():
                            connector_supports_diarization=connector_supports_diarization,
                            connector_supports_hotwords=connector_supports_hotwords,
                            connector_supports_initial_prompt=connector_supports_initial_prompt,
+                           connector_supports_language=connector_supports_language,
                            enable_auto_deletion=ENABLE_AUTO_DELETION,
                            enable_internal_sharing=ENABLE_INTERNAL_SHARING,
                            user_admin_groups=user_admin_groups,
@@ -1175,19 +1520,27 @@ def account():
                            sso_linked=sso_linked,
                            sso_subject=current_user.sso_subject,
                            has_password=bool(current_user.password),
+                           ldap_managed=ldap_signin.is_ldap_managed(current_user),
+                           voice_identify_available=_voice_identify_available(current_user),
+                           meeting_calendar_available=_meeting_calendar_available(current_user),
                            password_login_disabled=password_login_disabled,
+                           sign_out_everywhere=signs_out_everywhere(current_user),
+                           sign_out_everywhere_forced=sign_out_everywhere_forced(),
                            speaker_embeddings_enabled=connector_supports_speaker_embeddings,
+                           local_voice_vectors=local_voice_vectors,
                            email_notifications_available=_email_notifications_available(current_user),
                            contextual_labelling_available=contextual_labelling_available,
                            auto_speaker_labelling=current_user.auto_speaker_labelling,
                            auto_speaker_labelling_threshold=current_user.auto_speaker_labelling_threshold or 'medium',
                            admin_disabled_auto_summarization=admin_disabled_auto_summarization,
                            auto_translation_available=auto_translation_available,
+                           attachments_enabled=bool(system_settings.get('enable_attachments')),
                            auto_summarization=current_user.auto_summarization if current_user.auto_summarization is not None else True,
                            inquire_allow_summaries=_inquire_availability['summaries'],
                            inquire_allow_notes=_inquire_availability['notes'],
                            user_language=user_language,
                            enable_auto_export=ENABLE_AUTO_EXPORT,
+                           transcript_corrections_enabled=bool(system_settings.get('transcript_corrections')),
                            enable_auto_processing=os.environ.get('ENABLE_AUTO_PROCESSING', 'false').lower() == 'true')
 
 
@@ -1195,14 +1548,18 @@ def account():
 @login_required
 def update_auto_speaker_labelling():
     """Update user's auto speaker labelling settings."""
-    data = request.get_json()
-
-    if data is None:
-        return jsonify({'success': False, **api_error('invalid_json')}), 400
+    from src.utils.request_body import flag_fields, json_object_body
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
+    # "false" is false: a flag is parsed, never cast (#665)
+    flags, flag_error = flag_fields(data, ('enabled',))
+    if flag_error:
+        return flag_error
 
     # Update enabled state
-    if 'enabled' in data:
-        current_user.auto_speaker_labelling = bool(data['enabled'])
+    if 'enabled' in flags:
+        current_user.auto_speaker_labelling = flags['enabled']
 
     # Update threshold (validate value)
     if 'threshold' in data:
@@ -1225,13 +1582,16 @@ def update_auto_speaker_labelling():
 @login_required
 def update_auto_summarization():
     """Update user's auto summarization setting."""
-    data = request.get_json()
+    from src.utils.request_body import flag_fields, json_object_body
+    data, body_error = json_object_body()
+    if body_error:
+        return body_error
+    flags, flag_error = flag_fields(data, ('enabled',))
+    if flag_error:
+        return flag_error
 
-    if data is None:
-        return jsonify({'success': False, **api_error('invalid_json')}), 400
-
-    if 'enabled' in data:
-        current_user.auto_summarization = bool(data['enabled'])
+    if 'enabled' in flags:
+        current_user.auto_summarization = flags['enabled']
         db.session.commit()
 
     return jsonify({
@@ -1244,11 +1604,20 @@ def update_auto_summarization():
 @login_required
 @rate_limit("10 per minute")
 def change_password():
+    refusal = browser_session_refusal()
+    if refusal:
+        return refusal
     # Check if password management is disabled for non-admins
     sso_config = get_sso_config()
     password_login_disabled = is_sso_enabled() and sso_config.get('disable_password_login', False)
     if password_login_disabled and not current_user.is_admin:
         flash(translate('server.flash.passwordManagementDisabled'), 'warning')
+        return redirect(url_for('auth.account'))
+
+    # The password of an account of the LDAP directory is changed in the
+    # directory; a local one would be a way in that bypasses it.
+    if ldap_signin.is_ldap_managed(current_user):
+        flash(translate('server.flash.passwordManagedByDirectory'), 'warning')
         return redirect(url_for('auth.account'))
 
     current_password = request.form.get('current_password')
@@ -1296,7 +1665,7 @@ def change_password():
 
     # Verify current password only if user has one
     if has_existing_password:
-        if not bcrypt.check_password_hash(current_user.password, current_password):
+        if not bcrypt.check_password_hash(current_user.password, bcrypt_input(current_password)):
             flash(translate('server.flash.currentPasswordIncorrect'), 'danger')
             return redirect(url_for('auth.account'))
 
@@ -1311,6 +1680,8 @@ def change_password():
     # in again with the new login id.
     remembered = current_app.config.get('REMEMBER_COOKIE_NAME', 'remember_token') in request.cookies
     current_user.end_all_sessions()
+    if request.form.get('revoke_tokens'):
+        revoke_api_tokens(current_user)
     audit.record_in_tx('auth.password.changed')
     db.session.commit()
     # The real object, not the proxy: login_user stores what it is given as

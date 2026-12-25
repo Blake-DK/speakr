@@ -14,10 +14,28 @@ from src.database import db
 
 def public_sharing_enabled():
     """The enable_public_sharing system setting (ENABLE_PUBLIC_SHARING in .env)."""
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS['enable_public_sharing'][:2]
-    return bool(SystemSetting.get_setting('enable_public_sharing', env_fallback(env_var, default)))
+    from src.utils import system_settings
+    return bool(system_settings.get('enable_public_sharing'))
+
+
+def public_attachments_enabled():
+    """The administrator's policy, checked on every page and file request."""
+    from src.utils import system_settings
+    return system_settings.get('enable_attachments') and system_settings.get('allow_public_attachments')
+
+
+def link_includes_attachments(share):
+    """Called only after active_share_or_404 has checked the link itself."""
+    return bool(share.share_attachments and public_attachments_enabled())
+
+
+def user_can_share_publicly(user, sharing_enabled=None):
+    """Whether the user may create a public link now: public sharing is on and
+    the user has the permission (#685). The web app, its share dialog and API
+    v1 read it here, so they agree."""
+    if sharing_enabled is None:
+        sharing_enabled = public_sharing_enabled()
+    return bool(sharing_enabled and user is not None and getattr(user, 'can_share_publicly', True))
 
 
 def link_is_active(share, sharing_enabled=None):
@@ -59,14 +77,13 @@ def _audit(event, share):
     from src.services import audit
     details = {'share_id': share.id}
     if event != 'share.public.revoked':
-        details.update(share_summary=bool(share.share_summary), share_notes=bool(share.share_notes),
-                       expires=share.expires_at is not None)
+        details.update(share.content_flags(), expires=share.expires_at is not None)
     audit.record_in_tx(event, recording_id=share.recording_id, recording_owner_id=share.user_id,
                        details=details)
 
 
 def get_or_create(recording, user, share_summary, share_notes, force_new=False,
-                  update_existing=False, expires_in_days=None):
+                  update_existing=False, expires_in_days=None, share_attachments=False):
     """Returns (share, created, flags_differ). Commits."""
     from src.models import Share
     existing = None
@@ -74,17 +91,19 @@ def get_or_create(recording, user, share_summary, share_notes, force_new=False,
         existing = (Share.query.filter_by(recording_id=recording.id, user_id=user.id)
                     .order_by(Share.created_at.desc(), Share.id.desc()).first())
     if existing is not None:
-        differ = existing.share_summary != share_summary or existing.share_notes != share_notes
+        differ = (existing.share_summary != share_summary or existing.share_notes != share_notes
+                  or existing.share_attachments != share_attachments)
         if differ and update_existing:
             existing.share_summary = share_summary
             existing.share_notes = share_notes
+            existing.share_attachments = share_attachments
             _audit('share.public.changed', existing)
             db.session.commit()
             differ = False
         return existing, False, differ
 
     share = Share(recording_id=recording.id, user_id=user.id, share_summary=share_summary,
-                  share_notes=share_notes)
+                  share_notes=share_notes, share_attachments=share_attachments)
     if expires_in_days:
         share.expires_at = datetime.utcnow() + timedelta(days=expires_in_days)
     db.session.add(share)
@@ -109,8 +128,7 @@ def revoke(share):
 
 
 def _data(share):
-    return {'recording_id': share.recording_id, 'share_id': share.id,
-            'share_summary': bool(share.share_summary), 'share_notes': bool(share.share_notes)}
+    return {'recording_id': share.recording_id, 'share_id': share.id, **share.content_flags()}
 
 
 def _emit(event_type, share):
@@ -153,6 +171,6 @@ def link_is_https():
 
 def share_dict(share):
     z = lambda v: v.strftime('%Y-%m-%dT%H:%M:%S.%fZ') if v else None
-    return {'id': share.id, 'share_summary': bool(share.share_summary), 'share_notes': bool(share.share_notes),
+    return {'id': share.id, **share.content_flags(),
             'created_at': z(share.created_at), 'expires_at': z(share.expires_at),
             'active': link_is_active(share)}

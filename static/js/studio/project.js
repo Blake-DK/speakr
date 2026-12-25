@@ -15,7 +15,9 @@
     const page = window.__STUDIO_PAGE || {};
     const api = window.studioApi;
     const projectId = page.projectId;
-    const DONE = ['COMPLETED', 'FAILED'];
+    // Finished, well or not (SETTLED_STATUSES of src/models/recording_status.py).
+    const SETTLED = page.settledStatuses || [];
+    const isSettled = (rec) => SETTLED.includes(rec.status);
     const POLL_MS = 10000;
 
     async function start() {
@@ -148,7 +150,7 @@
                 function schedulePoll() {
                     if (pollTimer) clearTimeout(pollTimer);
                     pollTimer = null;
-                    const busy = recordings.value.some(r => !DONE.includes(r.status))
+                    const busy = recordings.value.some(r => !isSettled(r))
                         || uploads.value.some(u => u.state === 'uploading' || u.state === 'processing');
                     if (busy) pollTimer = setTimeout(loadRecordings, POLL_MS);
                 }

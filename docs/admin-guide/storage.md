@@ -7,6 +7,8 @@ Speakr stores recording audio on one of two backends, selected with a single env
 
 The backend is set with `FILE_STORAGE_BACKEND`. Local remains the default, so an existing deployment is unaffected until it opts in.
 
+[Recording attachments](system-settings.md#recording-attachments) use the selected backend too. Include them in your backups. Speakr checks access on each download and serves the file itself, using temporary disk space for S3 downloads. Removing the audio keeps the attachments. Full recording deletion removes them from storage.
+
 ## When to use object storage
 
 Object storage is worth adopting when one or more of the following applies:
@@ -30,6 +32,7 @@ All settings are read from the environment. Only `FILE_STORAGE_BACKEND` is requi
 | `S3_BUCKET_NAME` | (none) | Target bucket. Required when the backend is `s3`. |
 | `S3_REGION` | (none) | Region for the bucket. Required by most providers. |
 | `S3_ENDPOINT_URL` | (none) | Service endpoint. Leave unset for AWS S3; set it for MinIO and other S3-compatible providers. |
+| `S3_INTRANET_ENDPOINT_URL` | (none) | Endpoint for presigned URLs handed to an external transcription service, such as the FunASR staging URL. Leave unset to sign those URLs with `S3_ENDPOINT_URL`. |
 | `S3_ACCESS_KEY_ID` | (none) | Access key. |
 | `S3_SECRET_ACCESS_KEY` | (none) | Secret key. |
 | `S3_SESSION_TOKEN` | (none) | Optional session token for temporary credentials. |
@@ -125,7 +128,7 @@ The timeline of the segment editor shows a waveform of the recording. The wavefo
 - **Mixed storage.** Speakr reads from both backends at once. After switching to `s3`, existing local recordings continue to be served from local storage and only new uploads go to the bucket. This allows a gradual transition.
 - **Reprocessing and transcription.** Workers materialize an object to a temporary local file for transcription, then remove the temporary file. Large files therefore incur a download on each processing run.
 - **Retention and deletion.** Retention policies and manual deletion remove the underlying object from the bucket, the same as they remove local files.
-- **Backups.** With `local`, back up the `uploads` directory along with the database and `.env`. With `s3`, audio durability is handled by your provider and the `uploads` directory no longer holds recording audio. The database and `.env` still require backup. The `_peaks` folder inside `uploads` can be left out with either backend (see [Waveform cache](#waveform-cache)).
+- **Backups.** With `local`, back up the `uploads` directory along with the database and `.env`. With `s3`, the bucket holds the audio and the `uploads` directory no longer does, but the bucket is not a backup by itself: enable versioning and object retention, or copy it to independent storage, because provider durability does not protect against deletion, a mistaken lifecycle rule, ransomware or an application-level mistake. The database and `.env` still require backup, with SQLite's online backup API while the instance is running (see [Backup Strategy](../getting-started/installation.md#backup-strategy)). The `_peaks` folder inside `uploads` can be left out with either backend (see [Waveform cache](#waveform-cache)).
 
 ## Migrating existing recordings
 

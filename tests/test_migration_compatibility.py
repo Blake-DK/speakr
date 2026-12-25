@@ -5,7 +5,7 @@ These tests scan the init_db.py file for patterns that would break on PostgreSQL
 such as SQLite-only boolean defaults (0/1 instead of FALSE/TRUE) and unquoted
 reserved keywords.
 
-Run with: python tests/test_migration_compatibility.py
+Run with: python -m pytest tests/test_migration_compatibility.py
 """
 
 import re
@@ -79,7 +79,6 @@ class TestMigrationCompatibility(unittest.TestCase):
         ]
 
         # Find raw SQL in text() calls
-        sql_pattern = r"text\s*\(\s*['\"\"]\"\"(.*?)['\"\"]\"\"?\s*\)"
         # Simpler: find lines with known boolean column = 0 or = 1
         problematic = []
         for col in boolean_columns:
@@ -143,8 +142,10 @@ class TestMigrationCompatibility(unittest.TestCase):
         direct_pattern = r"conn\.execute\s*\(\s*text\s*\(['\"][^'\"]*ALTER\s+TABLE[^'\"]*ADD\s+COLUMN"
         direct_matches = re.findall(direct_pattern, self.content, re.IGNORECASE)
 
-        # Count uses of add_column_if_not_exists
-        utility_pattern = r"add_column_if_not_exists\s*\("
+        # Count uses of the column-adding helper. In the migrations the
+        # engine and the application logger are bound once, so the call sites
+        # read add_column(...); both spellings count as utility usage.
+        utility_pattern = r"add_column(?:_if_not_exists)?\s*\("
         utility_matches = re.findall(utility_pattern, self.content)
 
         # We expect most ADD COLUMN operations to use the utility
@@ -184,7 +185,7 @@ class TestMigrationCompatibility(unittest.TestCase):
         # Verify that add_column_if_not_exists calls using these types exist
         # (confirming they go through the utility which handles conversion)
         for sql_type in incompatible_types:
-            pattern = rf"add_column_if_not_exists\s*\([^)]*['\"]({sql_type})['\"]"
+            pattern = rf"add_column(?:_if_not_exists)?\s*\([^)]*['\"]({sql_type})['\"]"
             matches = re.findall(pattern, self.content, re.IGNORECASE)
             # Just informational - these are fine because the utility converts them
 
@@ -223,7 +224,6 @@ class TestMigrationCompatibility(unittest.TestCase):
         Using create_index_if_not_exists() handles this automatically.
         """
         # Find all index creation on user table
-        pattern = r"CREATE\s+(?:UNIQUE\s+)?INDEX[^;]*ON\s+[\"'`]?user[\"'`]?\s*\("
 
         # Count raw index creation on user table in text() calls
         raw_pattern = r"conn\.execute\s*\(\s*text\s*\(['\"][^'\"]*CREATE\s+(?:UNIQUE\s+)?INDEX[^'\"]*ON\s+[\"'`]?user"

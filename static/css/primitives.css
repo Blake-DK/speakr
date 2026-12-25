@@ -317,6 +317,12 @@ html.dark {
     color: var(--text-muted);
 }
 
+/* The number of files beside the word count of the Notes tab. */
+.tab__files > i {
+    margin-inline-end: 3px;
+    font-size: 0.85em;
+}
+
 .tab__dot {
     width: 6px;
     height: 6px;
@@ -676,10 +682,22 @@ html.dark {
     opacity: 0.55;
     cursor: not-allowed;
 }
+/* A field whose value was refused: set aria-invalid="true" on it and put the
+   reason in a line below it (role="alert", color var(--text-danger)). The
+   themes draw their own field borders, some none at all, so the mark is a
+   border and a ring that no theme rule replaces. */
+.field[aria-invalid="true"] {
+    border-color: var(--text-danger) !important;
+    box-shadow: inset 0 0 0 1px var(--text-danger) !important;
+}
 .field--sm {
     padding: var(--sp-1) var(--sp-2);
     font-size: var(--fs-meta);
     min-height: 28px;
+}
+.field--role {
+    width: 15rem;
+    max-width: 100%;
 }
 
 /* When .field is applied to a <select>, the global `select` rule in
@@ -699,6 +717,137 @@ select.field {
 }
 html.dark select.field {
     background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='%23cbd5e1' d='M4.5 5.5L8 9l3.5-3.5L10.75 4.75 8 7.5 5.25 4.75z'/%3E%3C/svg%3E");
+}
+
+
+/* ---- Rule rows (an editable list of pairs) ----------------------------------
+   Rows of two fields with an arrow between them and a remove button, as in
+   Account > Prompt options > Automatic transcript corrections:
+
+       <div class="rule-rows">
+           <p class="rule-rows__empty">No rules yet. ...</p>
+           <div class="rule-rows__head" aria-hidden="true">
+               <span>Left</span><span></span><span>Right</span><span></span>
+           </div>
+           <div class="rule-rows__list">
+               <div class="rule-row">
+                   <div class="rule-row__fields">
+                       <label class="rule-row__label rule-row__label--original" for="a">Left</label>
+                       <input id="a" class="field rule-row__input--original">
+                       <i class="fas fa-arrow-right rule-row__arrow" aria-hidden="true"></i>
+                       <label class="rule-row__label rule-row__label--replacement" for="b">Right</label>
+                       <input id="b" class="field rule-row__input--replacement">
+                       <button type="button" class="btn btn--icon btn--sm rule-row__remove" aria-label="Remove"></button>
+                   </div>
+                   <p class="rule-row__error" role="alert" hidden></p>
+               </div>
+           </div>
+           <div class="rule-rows__foot"><button class="btn btn--ghost btn--sm">Add</button><span>3 of 100</span></div>
+       </div>
+
+   From 640px the column titles of __head name the fields and the labels are
+   for screen readers only. Below 640px the two fields of a row are stacked,
+   each under its own label, and the arrow points down. The columns follow
+   the direction of the page, and the arrow is mirrored in a right-to-left
+   page. */
+
+.rule-rows {
+    --rule-row-arrow: var(--sp-4);
+    --rule-row-action: var(--sp-6);
+}
+.rule-rows__head,
+.rule-row__fields {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--rule-row-arrow) minmax(0, 1fr) var(--rule-row-action);
+    column-gap: var(--sp-2);
+    align-items: center;
+}
+.rule-rows__head { margin-bottom: var(--sp-1); }
+.rule-rows__head[hidden],
+.rule-rows__empty[hidden],
+.rule-rows__error[hidden],
+.rule-row__error[hidden] { display: none; }
+/* The Calendar tab of Account settings hides its parts with the hidden
+   attribute, which wins over a display class such as inline-flex here. */
+#content-calendar [hidden] { display: none !important; }
+.rule-rows__list {
+    display: grid;
+    gap: var(--sp-2);
+}
+.rule-rows__empty {
+    padding: var(--sp-3) var(--sp-4);
+    border: var(--border-hairline) dashed var(--border-primary);
+    border-radius: var(--radius-md);
+    color: var(--text-muted);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-snug);
+}
+.rule-rows__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-4);
+    margin-top: var(--sp-3);
+}
+.rule-rows__error { margin-top: var(--sp-2); }
+.rule-row__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+.rule-row__arrow {
+    justify-self: center;
+    color: var(--text-muted);
+    font-size: var(--fs-label);
+}
+[dir="rtl"] .rule-row__arrow { transform: scaleX(-1); }
+.rule-row__remove { justify-self: end; }
+.rule-row__error {
+    margin-top: var(--sp-1);
+    color: var(--text-danger);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-snug);
+}
+@media (max-width: 639px) {
+    .rule-rows__head { display: none; }
+    .rule-rows__list { gap: 0; }
+    .rule-row { padding: var(--sp-3) 0; border-top: var(--border-hairline) solid var(--border-secondary); }
+    .rule-row:last-child { border-bottom: var(--border-hairline) solid var(--border-secondary); }
+    .rule-row__fields {
+        grid-template-columns: var(--rule-row-arrow) minmax(0, 1fr) var(--rule-row-action);
+        grid-template-areas:
+            "original-label original-label remove"
+            "original original original"
+            "arrow replacement-label replacement-label"
+            "replacement replacement replacement";
+        row-gap: var(--sp-1);
+    }
+    .rule-row__label {
+        position: static;
+        width: auto;
+        height: auto;
+        margin: 0;
+        overflow: visible;
+        clip: auto;
+        white-space: normal;
+        color: var(--text-muted);
+        font-size: var(--fs-meta);
+        font-weight: 500;
+    }
+    .rule-row__label--original { grid-area: original-label; }
+    .rule-row__label--replacement { grid-area: replacement-label; margin-top: var(--sp-1); }
+    .rule-row__input--original { grid-area: original; }
+    .rule-row__input--replacement { grid-area: replacement; }
+    .rule-row__arrow { grid-area: arrow; justify-self: start; margin-top: var(--sp-1); transform: rotate(90deg); }
+    [dir="rtl"] .rule-row__arrow { transform: rotate(90deg); }
+    .rule-row__remove { grid-area: remove; }
 }
 
 
@@ -893,6 +1042,22 @@ html.dark select.field {
 .chip-meta--clickable:hover {
     opacity: 0.8;
 }
+
+/* The metadata row above a recording stays on one line (meta-row-fit.js):
+   facts that do not fit are hidden and listed under the "More" chip. Only
+   when the row is still too long are the participants and the folder and
+   tag chips shortened. */
+[data-meta-row] > * { flex-shrink: 0; }
+[data-meta-row] .meta-fact--hidden { display: none !important; }
+/* The "More" chip has an icon and no text: the icon takes the line height of
+   a label so the chip is as tall as its neighbours. */
+[data-meta-more] > .chip-meta > i { line-height: inherit; }
+/* The list of hidden facts is as wide as its longest fact, up to 24rem, so a
+   file name wraps only when it has to (app.modular.js narrows it further to
+   the row). */
+[data-meta-more] > .meta-more-popover { width: max-content; max-width: min(24rem, 80vw); }
+[data-meta-row].meta-row--tight > [data-meta-shrink] { flex-shrink: 1; min-width: 3rem; }
+[data-meta-row].meta-row--tight > .meta-chips { overflow: hidden; }
 
 /* Warning variant for the duplicate-files indicator. */
 .chip-meta--warn {
@@ -1223,7 +1388,16 @@ html.dark .modal-overlay {
     overflow-wrap: anywhere;
 }
 .app-dialog__input { margin-top: var(--sp-3); }
-.app-dialog .modal-footer .btn { min-width: 5rem; justify-content: center; }
+.app-dialog__warning {
+    margin: var(--sp-3) 0 0;
+    color: var(--text-danger-strong, var(--text-danger));
+    font-weight: 600;
+    line-height: 1.5;
+}
+/* Three long labels (a confirmation with a second answer, in Russian or
+   French) take a second row; a label is never cut. */
+.app-dialog .modal-footer { flex-wrap: wrap; }
+.app-dialog .modal-footer .btn { min-width: 5rem; justify-content: center; flex-shrink: 0; max-width: 100%; }
 @media (max-width: 640px) {
     .app-dialog .modal-footer .btn { flex: 1 1 0; min-height: 44px; }
 }
@@ -1548,6 +1722,330 @@ html.dark .modal-overlay {
     background: var(--bg-tertiary);
 }
 
+
+/* ---- A reading pane with a docked fold ------------------------------------
+ *
+ * The Summary and the Notes pane are a column of two regions. The text
+ * (its empty state, its editor) takes the height that is left and scrolls
+ * on its own. A fold is docked at the bottom edge of the pane, or at the
+ * top edge: the speaker stats, the files of a recording. The fold is at
+ * the same place whatever the length of the text. Closed, it is one title
+ * row, drawn as .option-group draws its title; open, it grows to its
+ * content up to a part of the pane and scrolls inside itself, and the text
+ * region gets smaller.
+ *
+ *   <div class="pane-split">
+ *     <div class="pane-split__main"> text </div>
+ *     <details class="option-group pane-dock"> at the bottom
+ *     <details class="option-group pane-dock pane-dock--top"> at the top
+ *       <summary> chevron, title, count or <span class="pane-dock__note">,
+ *                 <button class="pane-dock__tool"> </summary>
+ *       <div class="pane-dock__body"> … </div>
+ * --------------------------------------------------------------------- */
+
+.pane-split {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    /* The open fold is capped at a part of this height (cqh below). */
+    container-type: size;
+}
+.pane-split__main {
+    flex: 1 1 0;
+    min-height: 0;
+}
+.pane-dock {
+    --dock-pad: var(--sp-4);
+    position: relative;
+    flex: none;
+    min-width: 0;
+    padding: 0 var(--dock-pad);
+    border-top: var(--border-hairline) solid var(--border-primary);
+    font-size: var(--fs-body);
+    line-height: var(--lh-snug);
+}
+.pane-dock--top {
+    order: -1;
+    border-top: 0;
+    border-bottom: var(--border-hairline) solid var(--border-primary);
+}
+.pane-dock > summary {
+    min-height: 36px;
+    user-select: none;
+}
+/* The border of the dock is the rule of the title row. */
+.option-group.pane-dock > summary::after { background: none; }
+.pane-dock > summary .tab__count { font-weight: 500; }
+.pane-dock__mark {
+    font-size: 11px;
+    color: var(--text-muted);
+}
+/* A button at the end of the title row, after the filler (summary::after) */
+.pane-dock > summary > .pane-dock__tool { order: 1; flex: none; }
+.pane-dock__body {
+    max-height: 40vh;
+    max-height: 45cqh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: var(--sp-3);
+    container-type: inline-size;
+}
+/* The button of the assistant floats over the bottom right corner of the
+   recording: the title row of a closed fold ends before it, and the last
+   rows of an open one stay above it. */
+#rightMainColumn .pane-dock:not(.pane-dock--top):not([open]) > summary { margin-inline-end: 64px; }
+#rightMainColumn .pane-dock:not(.pane-dock--top) > .pane-dock__body { padding-bottom: var(--dock-fab-clear, 80px); }
+
+/* Muted text after the title of a fold, shown while the fold is closed (the
+   key figures of the speaker stats). One line: it is cut with an ellipsis
+   and never makes the title row higher. */
+.pane-dock > summary > .pane-dock__title { flex: none; }
+.pane-dock > summary > .pane-dock__note {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 400;
+    letter-spacing: 0;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.pane-dock[open] > summary > .pane-dock__note { display: none; }
+
+/* ---- Speaker stats (desktop-stats-tab.html, mobile-stats-panel.html) -----
+ *
+ * No boxes: a row of four figures, each a small label over its number, then
+ * the speakers between hairlines. All numbers are in the UI font with
+ * tabular figures.
+ *
+ *   <div class="stats-body">
+ *     <div class="stats-figs"> <div class="stats-fig"> label, value </div> ×4
+ *     <div class="stats-speakers"> <table class="stats-table">     desktop
+ *     <div class="stats-list"> <div class="stats-list__row">       phone
+ * --------------------------------------------------------------------- */
+
+.stats-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding-top: var(--sp-1);
+    font-variant-numeric: tabular-nums;
+    container-type: inline-size;
+}
+/* One row of four. A label is never broken: the columns are as wide as
+   their text, and in a pane too narrow for four they are two by two. */
+/* One row while the four figures fit. A figure whose label is long in a
+   language (German "Sprecherwechsel") goes to a second row whole; no label
+   is broken or cut. */
+.stats-figs {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    column-gap: clamp(12px, calc(10cqw - 22px), 40px);
+    row-gap: var(--sp-3);
+}
+@container (max-width: 360px) {
+    .stats-figs { display: grid; grid-template-columns: repeat(2, minmax(0, auto)); justify-content: start; column-gap: var(--sp-6, 24px); }
+}
+.stats-fig { flex: none; min-width: 0; max-width: 100%; }
+.stats-fig__label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--fs-label);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: var(--tracking-wide);
+    line-height: var(--lh-tight);
+    color: var(--text-muted);
+}
+.stats-fig__value {
+    margin-top: 2px;
+    font-size: var(--fs-heading);
+    font-weight: 600;
+    line-height: var(--lh-tight);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    color: var(--text-primary);
+}
+
+/* The lesser columns drop out as the pane narrows, so the table does not
+   scroll sideways. */
+.stats-speakers { container-type: inline-size; outline-offset: 2px; }
+@container (max-width: 440px) {
+    .stats-col-extra { display: none; }
+}
+@container (max-width: 250px) {
+    .stats-col-pct { display: none; }
+}
+/* The scope outranks the table rules of the prose surfaces and of the themes. */
+html body table.stats-table {
+    width: 100%;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: var(--fs-body);
+    font-family: inherit;
+    font-variant-numeric: tabular-nums;
+}
+html body table.stats-table th,
+html body table.stats-table td {
+    padding: 6px 0 6px var(--sp-4);
+    border: 0;
+    background: none;
+    text-align: right;
+    white-space: nowrap;
+    vertical-align: middle;
+    font-family: inherit;
+    color: var(--text-primary);
+}
+html body table.stats-table thead th {
+    padding-top: 0;
+    background: none;
+    font-size: var(--fs-label);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: var(--tracking-wide);
+    line-height: var(--lh-tight);
+    color: var(--text-muted);
+}
+html body table.stats-table tbody tr { border-top: var(--border-hairline) solid var(--border-primary); }
+/* The speaker column takes the width the numbers leave; a long name is cut. */
+html body table.stats-table .stats-table__who {
+    width: 100%;
+    max-width: 0;
+    padding-left: 0;
+    text-align: left;
+}
+html body table.stats-table td.stats-table__none,
+html body table.stats-table .stats-table__silence td { color: var(--text-muted); }
+
+/* A speaker and the bar of the speaker's share: on one line where the
+   column is wide enough, with the bars of all rows in one column; else the
+   bar is under the name, as wide as the column. */
+.stats-who { container-type: inline-size; }
+.stats-who__row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+}
+.stats-who__row > .stats-bar { width: 100%; }
+@container (min-width: 230px) {
+    .stats-who__row { flex-direction: row; align-items: center; gap: var(--sp-3); }
+    .stats-who__row > .stats-bar { flex: none; width: 64px; margin-left: auto; }
+}
+@container (min-width: 300px) {
+    .stats-who__row > .stats-bar { width: 88px; }
+}
+/* The scope outranks the margins and sizes the transcript gives its chips. */
+html body .speaker-tablet.stats-chip {
+    display: inline-block;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin: 0;
+    padding: 1px 8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    line-height: 1.5;
+    vertical-align: middle;
+}
+.stats-silence {
+    font-size: var(--fs-meta);
+    font-style: italic;
+    color: var(--text-muted);
+}
+.stats-bar {
+    display: block;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--bg-tertiary);
+    overflow: hidden;
+}
+.stats-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--text-accent);
+}
+.stats-bar--muted > span { background: var(--text-muted); }
+
+/* On a phone: one block per speaker between hairlines. */
+.stats-list__row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 0;
+    border-top: var(--border-hairline) solid var(--border-primary);
+}
+.stats-list__head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-width: 0;
+}
+.stats-list__head > .stats-list__num { margin-left: auto; }
+.stats-list__head > .stats-list__pct { margin-left: 0; }
+.stats-list__num {
+    flex: none;
+    font-size: var(--fs-body);
+    color: var(--text-primary);
+}
+.stats-list__pct { min-width: 3.5em; text-align: right; }
+.stats-list__row .stats-silence ~ .stats-list__num { color: var(--text-muted); }
+.stats-list__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px var(--sp-4);
+    font-size: var(--fs-meta);
+    color: var(--text-muted);
+}
+.stats-list__meta b { font-weight: 500; color: var(--text-secondary); }
+
+/* The rows of the files of a recording (attachment-list.html). */
+.files__list {
+    display: flex;
+    flex-direction: column;
+}
+.file-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-width: 0;
+    min-height: 32px;
+}
+.file-row__icon {
+    flex: none;
+    width: 1rem;
+    text-align: center;
+    color: var(--text-muted);
+}
+.file-row .file-row__name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+    text-decoration: none;
+}
+.file-row .file-row__name:hover,
+.file-row .file-row__name:focus-visible {
+    text-decoration: underline;
+}
+.file-row__size {
+    flex: none;
+    font-size: var(--fs-meta);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: var(--text-muted);
+}
+.file-row > .btn--icon { flex: none; }
 
 /* ---- Prose surfaces (flush) --------------------------------------------
  *
@@ -2155,37 +2653,7 @@ textarea:focus-visible {
 }
 
 
-/* ---- Upload modal: progressive-disclosure Options group ------------------
-   The .upload-options-group <details> wraps Folder / Tags / Prompt vars /
-   Advanced ASR. The chevron-down icon inside flips up when the group is
-   expanded so users have a clear visual indicator. */
-.upload-options-group[open] .upload-options-chevron {
-    transform: rotate(180deg);
-}
-
-/* When expanded, the whole group reads as ONE contained card: the
-   summary becomes the card header (connected to the body, no gap) and
-   the body sits visibly INSIDE the bordered box. Closed, it's just the
-   summary chip. The card border/background + radius are declared (and
-   transitioned) in the Expand/collapse animation section below, shared
-   with .disclosure-card. */
-
-/* Summary as the card header: square off its bottom corners and add a
-   divider so it reads as attached to the body below. Specificity
-   (class + [attr] + element) beats the inline Tailwind rounded-md. */
-.upload-options-group[open] > summary {
-    border-radius: var(--radius-md) var(--radius-md) 0 0;
-    border-bottom: 1px solid var(--border-secondary);
-}
-
-/* Body padded inside the card; first section loses its top margin so
-   it doesn't double up with the card padding. */
-.upload-options-group[open] > .upload-options-body {
-    padding: var(--sp-2) var(--sp-4) var(--sp-4);
-}
-.upload-options-group[open] > .upload-options-body > div:first-child {
-    margin-top: 0;
-}
+/* ---- Nested disclosures ------------------------------------------------ */
 
 /* Nested disclosure (Advanced ASR / Prompt variables) inside the
    Options card: connect each trigger to its panel so the pair reads as
@@ -2258,7 +2726,7 @@ input[type="checkbox"].checkbox:disabled {
 
 
 /* ---- Generic <details> disclosure card ---------------------------------
-   Same idea as .upload-options-group but reusable on any <details>:
+   Reusable on any <details>:
    when open the whole element is one bordered card with the summary as
    its header and the body padded inside. Put .disclosure-card on the
    <details> and .disclosure-card-body on the body wrapper. The card
@@ -2284,7 +2752,7 @@ details.disclosure-card[open] > .disclosure-card-body > *:first-child {
  * automatically, so the whole panel resize looks smooth without animating
  * the modal itself.
  *
- * (A) Native <details> (.upload-options-group, .disclosure-card):
+ * (A) Native <details> (.disclosure-card):
  *     animate the ::details-content box. interpolate-size lets height
  *     transition to/from the `auto` keyword; content-visibility with
  *     allow-discrete keeps the content painted through the collapse.
@@ -2302,18 +2770,15 @@ details.disclosure-card[open] > .disclosure-card-body > *:first-child {
  */
 /* Scoped to the disclosure elements (not :root) so enabling keyword
    interpolation doesn't affect height transitions elsewhere. */
-.upload-options-group,
 details.disclosure-card {
     interpolate-size: allow-keywords;
 }
 
-.upload-options-group::details-content,
 details.disclosure-card::details-content {
     block-size: 0;
     overflow: clip;
     transition: block-size 0.25s ease, content-visibility 0.25s allow-discrete;
 }
-.upload-options-group[open]::details-content,
 details.disclosure-card[open]::details-content {
     block-size: auto;
 }
@@ -2321,13 +2786,11 @@ details.disclosure-card[open]::details-content {
 /* Transition the card chrome so it fades with the height rather than
    snapping when [open] toggles. Resting border is transparent (keeps the
    closed chip the same size; no layout shift). */
-.upload-options-group,
 details.disclosure-card {
     border: 1px solid transparent;
     border-radius: var(--radius-md);
     transition: border-color 0.25s ease, background-color 0.25s ease;
 }
-.upload-options-group[open],
 details.disclosure-card[open] {
     border-color: var(--border-secondary);
     background: var(--bg-secondary);
@@ -2349,9 +2812,7 @@ details.disclosure-card[open] {
 
 /* Respect users who ask for reduced motion: snap instead of animate. */
 @media (prefers-reduced-motion: reduce) {
-    .upload-options-group::details-content,
     details.disclosure-card::details-content,
-    .upload-options-group,
     details.disclosure-card,
     .disclosure-anim {
         transition: none !important;
@@ -2482,3 +2943,1109 @@ select option:hover {
    page. Where a variable is unset, the folder's own colour is used. */
 :root { --folder-mark-pale: #aab0ba; }
 html.dark { --folder-mark-pale: initial; --folder-mark-dark: #8a909a; }
+
+
+/* ---- Sortable column headers (admin user list) --------------------------
+   The header of a sortable column is a button in the <th>. The <th> of the
+   sorted column has aria-sort and an arrow in the accent colour. The other
+   headers show a neutral arrow on hover and on keyboard focus. A touch
+   screen has no hover, so the neutral arrow is shown there at all times.
+   The arrow is placed in the right padding of the button, which a negative
+   margin takes back from the padding of the <th>: the column is as wide as
+   its label, and nothing moves when an arrow appears. */
+.sort-header {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    margin: -0.25rem -1.125rem -0.25rem -0.375rem;
+    padding: 0.25rem 1.125rem 0.25rem 0.375rem;
+    border-radius: 4px;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    color: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.sort-header:hover,
+th[aria-sort] > .sort-header { color: var(--text-primary); }
+.sort-header:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 1px;
+}
+.sort-header__icon {
+    position: absolute;
+    right: 0.375rem;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 10px;
+    opacity: 0;
+    transition: opacity 0.12s linear;
+}
+@media (hover: none) {
+    .sort-header__icon { opacity: 0.4; }
+}
+.sort-header:hover .sort-header__icon,
+.sort-header:focus-visible .sort-header__icon { opacity: 0.55; }
+th[aria-sort] > .sort-header .sort-header__icon {
+    opacity: 1;
+    color: var(--text-accent);
+}
+
+/* The rows of the previous page stay in place while the next page is
+   requested. They are dimmed after a short delay, so a fast response does
+   not flicker. */
+.user-table .user-row { transition: opacity 0.15s linear; }
+.user-table[aria-busy="true"] .user-row {
+    opacity: 0.5;
+    transition-delay: 0.12s;
+}
+@media (prefers-reduced-motion: reduce) {
+    .sort-header__icon,
+    .user-table .user-row { transition: none; }
+}
+
+/* Below this width the user table is scrolled sideways; the sort is then
+   also offered above the table. */
+.user-sort-compact { display: none; }
+@media (max-width: 1023px) {
+    .user-sort-compact {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 0.75rem;
+    }
+}
+
+
+/* ---- Option form: flat field grid ----------------------------------------
+   Used by the new-recording dialog and the recording view's Upload
+   settings (shared partials folder-tag-picker.html and asr-options.html).
+   Fields flow into two columns where the container is wide enough and one
+   column otherwise; no field has a box of its own. */
+.option-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    gap: var(--sp-3) var(--sp-4);
+}
+.option-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    min-width: 0;
+}
+.option-field--wide { grid-column: 1 / -1; }
+.option-label {
+    font-size: var(--fs-meta);
+    font-weight: 500;
+    color: var(--text-secondary);
+}
+/* Speakers: the switch and the number fields share one row height and
+   fill the column, so the row ends where the field above it ends. */
+.speaker-row {
+    display: flex;
+    align-items: stretch;
+    gap: var(--sp-2);
+}
+.speaker-row > .seg { flex: 0 0 auto; }
+.speaker-row > .seg > .seg__item { min-height: 0; padding-block: 0; }
+.speaker-row > input.field.option-number { flex: 1 1 0; width: auto; min-width: 3.5rem; }
+.speaker-row__dash { align-self: center; color: var(--text-muted); }
+.option-label-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-3);
+}
+.option-link {
+    appearance: none;
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: var(--fs-meta);
+    font-family: inherit;
+    color: var(--text-accent);
+    text-decoration: underline;
+    cursor: pointer;
+}
+/* A row that the current choice does not use: kept in place, so the
+   layout does not move, and dimmed. */
+.is-disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}
+.option-notes {
+    gap: 2px;
+    font-size: 11px;
+    line-height: var(--lh-snug);
+    color: var(--text-muted);
+}
+select.field.option-folder-select { padding-left: 2rem !important; }
+.option-folder-icon {
+    position: absolute;
+    left: 0.625rem;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 12px;
+    pointer-events: none;
+}
+
+/* ---- Segmented control ---------------------------------------------------
+     <div class="seg" role="radiogroup">
+       <button class="seg__item is-active" role="radio">A</button>
+       <button class="seg__item" role="radio">B</button>
+     </div> */
+.seg {
+    display: inline-flex;
+    border: var(--border-hairline) solid var(--border-secondary, var(--border-primary));
+    border-radius: var(--radius-md);
+    background: transparent;
+    overflow: hidden;
+}
+.seg__item {
+    appearance: none;
+    background: transparent;
+    border: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    min-height: 36px;
+    padding: var(--sp-2) var(--sp-3);
+    font-size: var(--fs-body);
+    font-family: inherit;
+    color: var(--text-muted);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+.seg__item + .seg__item {
+    border-left: var(--border-hairline) solid var(--border-secondary, var(--border-primary));
+}
+.seg__item:hover:not(:disabled):not(.is-active) {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+}
+.seg__item.is-active {
+    background: var(--bg-accent);
+    color: var(--text-accent);
+    font-weight: 600;
+}
+.seg__item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.seg__item:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: -2px;
+}
+.seg--sm .seg__item {
+    min-height: 28px;
+    padding: 2px var(--sp-2);
+    font-size: var(--fs-meta);
+}
+.seg--block { display: flex; }
+.seg--block .seg__item { flex: 1 1 0; min-width: 0; }
+@media (max-width: 480px) {
+    .seg--block { flex-direction: column; }
+    .seg--block .seg__item + .seg__item {
+        border-left: none;
+        border-top: var(--border-hairline) solid var(--border-secondary, var(--border-primary));
+    }
+}
+
+/* ---- Tag combobox --------------------------------------------------------
+   Selected tags are chips inside the field; the text input filters the
+   list beneath, whose last row creates a tag. */
+/* The field takes the height of its grid row, so it matches a select
+   beside it in every theme. */
+.tag-combo { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; }
+.tag-combo > .tag-combo__field { flex: 1 1 auto; }
+.tag-combo__field {
+    /* Also has .field, so each theme's input look applies. */
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    cursor: text;
+}
+.tag-combo__field:focus-within {
+    border-color: var(--border-focus);
+    box-shadow: 0 0 0 3px var(--ring-focus);
+}
+.tag-combo__chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.5;
+}
+.tag-combo input.tag-combo__input,
+.dark .tag-combo input.tag-combo__input {
+    flex: 1 1 80px;
+    min-width: 60px;
+    min-height: 0;
+    padding: 1px 0;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 0 !important;
+    outline: none !important;
+    box-shadow: none !important;
+    font-size: var(--fs-meta);
+    color: var(--text-primary);
+}
+.tag-combo__menu {
+    /* Teleported to <body>; left, width, top or bottom and max-height
+       come from placeUploadTagMenu(). */
+    position: fixed;
+    z-index: 300;
+    overflow-y: auto;
+    padding: 4px;
+    background: var(--bg-secondary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-md);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+.tag-combo__option {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    padding: 6px var(--sp-2);
+    background: transparent;
+    border: none;
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-meta);
+    font-family: inherit;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+}
+.tag-combo__option:hover,
+.tag-combo__option:focus-visible {
+    background: var(--bg-tertiary);
+    outline: none;
+}
+.tag-combo__option--create { color: var(--text-accent); }
+.tag-combo__empty {
+    padding: 6px var(--sp-2);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+/* ---- New-recording dialog ------------------------------------------------
+   Header without its rule (the tab bar beneath has one), the tab bar, the
+   options section of the Upload tab and the Record tab. */
+.modal-header--tabs {
+    border-bottom: none;
+    padding-bottom: var(--sp-1);
+}
+.upload-tabs {
+    flex: 0 0 auto;
+    padding: 0 var(--sp-5);
+}
+/* Three tabs on a phone: closer together, and the bar scrolls sideways
+   rather than the dialog when a translation is long. */
+@media (max-width: 480px) {
+    .upload-tabs {
+        gap: 0;
+        padding: 0 var(--sp-3);
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+    .upload-tabs::-webkit-scrollbar { display: none; }
+    .upload-tabs > .tab { padding-inline: var(--sp-2); }
+}
+.upload-options {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-5);
+    margin-top: var(--sp-5);
+}
+.upload-options__note {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: 0 0 calc(var(--sp-2) * -1);
+    font-size: var(--fs-meta);
+    color: var(--text-muted);
+}
+
+/* A titled section of an option form: the title, a rule to the edge,
+   then the fields. */
+.option-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    min-width: 0;
+}
+.option-section__title {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin: 0;
+    font-size: var(--fs-meta);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-secondary);
+}
+.option-section__title::after {
+    content: "";
+    flex: 1 1 auto;
+    height: var(--border-hairline);
+    background: var(--border-primary);
+}
+.option-help {
+    margin: 0;
+    font-size: 11px;
+    line-height: var(--lh-snug);
+    color: var(--text-muted);
+}
+
+/* A group of fields that belong together, behind a disclosure. The rule
+   at the left of the body ties the fields to the title. */
+.option-group > summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-meta);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+.option-group > summary::-webkit-details-marker { display: none; }
+.option-group > summary::after {
+    content: "";
+    flex: 1 1 auto;
+    height: var(--border-hairline);
+    background: var(--border-primary);
+    margin-left: var(--sp-1);
+}
+.option-group > summary:hover { color: var(--text-primary); }
+.option-group > summary:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+}
+.option-group > summary > .fa-chevron-right {
+    width: 0.75rem;
+    font-size: 9px;
+    color: var(--text-muted);
+    transition: transform var(--t-fast) ease;
+}
+.option-group[open] > summary > .fa-chevron-right { transform: rotate(90deg); }
+/* A dot beside the title while one of the fields has a value. */
+.option-group__state {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--text-accent);
+}
+.option-group__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    margin: var(--sp-3) 0 0 0.3125rem;
+    padding: var(--sp-1) 0 var(--sp-1) var(--sp-4);
+    border-left: 2px solid var(--border-secondary, var(--border-primary));
+}
+/* The first row of a group: a control that acts on the fields below. */
+.option-group__tool {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-3);
+    color: var(--text-muted);
+}
+.option-group__tool > select.field { flex: 0 1 18rem; width: auto; min-width: 12rem; }
+.option-group__tool > .option-help { flex: 1 1 12rem; }
+.modal-panel.upload-dialog { max-height: 92vh; }
+/* Each tab has the height of its own content, with a floor so a short
+   tab is not a sliver. The panel of the other tab is not rendered. */
+.modal-body.upload-panels { min-height: 16rem; }
+.upload-panels > .upload-panel.is-inactive { display: none; }
+.record-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+}
+.record-hint {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-1);
+    margin: 0;
+    font-size: 11px;
+    line-height: var(--lh-snug);
+    color: var(--text-muted);
+}
+.record-hint--warn { color: var(--text-warning, #b45309); }
+.record-check {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    font-size: var(--fs-meta);
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+.record-check > .checkbox { margin-top: 2px; flex: none; }
+.record-check__help {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.btn .record-dot { font-size: 8px !important; }
+/* Record a meeting (composables/meeting-bot.js): the same rows as the Record
+   tab, and the platform the link belongs to beside the label of the link. */
+.meeting-panel__form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+}
+.meeting-platform {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    padding: 1px var(--sp-2);
+    border-radius: 999px;
+    background: var(--bg-accent);
+    color: var(--text-accent);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.meeting-panel .record-hint > i { flex: none; }
+.meeting-panel .banner { margin: 0; }
+
+/* ---- Bulk actions (selection mode) ---------------------------------------
+   A vertical bar that floats to the right of the sidebar: the count, then
+   groups of icon buttons with hairline separators. Colors come from the
+   theme tokens only; Delete is the one action in the danger color. */
+.bulk-bar {
+    left: var(--bulk-bar-left, 20rem);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 6px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-left: none;
+    border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+    box-shadow: var(--shadow-lg, 0 10px 28px rgba(0, 0, 0, 0.28));
+}
+.bulk-bar__count {
+    min-width: 28px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--bg-accent);
+    color: var(--text-accent);
+    font-size: 12px;
+    font-weight: 700;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+.bulk-bar__sep {
+    align-self: stretch;
+    height: var(--border-hairline);
+    margin: 4px 4px;
+    background: var(--border-primary);
+}
+.bulk-act {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    background: transparent;
+    border: var(--border-hairline) solid transparent;
+    border-radius: var(--radius-md);
+    color: var(--text-secondary);
+    font-size: 14px;
+    cursor: pointer;
+    transition: background var(--t-fast) ease, color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+.bulk-act:hover:not(:disabled) {
+    background: var(--bg-tertiary);
+    border-color: var(--border-secondary, var(--border-primary));
+    color: var(--text-accent);
+}
+.bulk-act:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: -2px;
+}
+.bulk-act:disabled { opacity: 0.35; cursor: not-allowed; }
+.bulk-act--danger { color: var(--text-danger, #dc2626); }
+.bulk-act--danger:hover:not(:disabled) {
+    color: var(--text-danger, #dc2626);
+    border-color: var(--border-danger, var(--text-danger, #dc2626));
+}
+.bulk-act--quiet { color: var(--text-muted); }
+.bulk-act--quiet:hover:not(:disabled) { color: var(--text-primary); }
+
+/* Recordings filter: a date that is not applied (#631) */
+.date-filter-note {
+    margin: 4px 0 0;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--text-danger, #dc2626);
+}
+input[type="date"]:invalid { border-color: var(--text-danger, #dc2626) !important; }
+
+
+/* ---- Admin: Jobs tab ------------------------------------------------------
+   templates/admin.html (data-admin-jobs), static/js/modules/admin/jobs.js.
+   Colors come from the theme tokens and the status tints, so the tab follows
+   the light and dark themes like the other admin tabs. */
+.jobs-tab-badge {
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: #dc2626;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 18px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+.jobs-tab-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--tint-warn-fg);
+    box-shadow: 0 0 0 2px var(--tint-warn);
+}
+.jobs-danger-text { color: var(--text-danger-strong, var(--text-danger)) !important; }
+.jobs-link {
+    appearance: none;
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--text-accent);
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+.jobs-link:hover { text-decoration: underline; }
+.jobs-link:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; border-radius: 2px; }
+.jobs-mono { font-variant-numeric: tabular-nums; }
+
+/* Totals and queue cards */
+.jobs-totals {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.75rem;
+}
+.jobs-total {
+    appearance: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0.625rem 0.875rem;
+    background: var(--bg-tertiary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-lg);
+    color: var(--text-primary);
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+    transition: border-color var(--t-fast) ease;
+}
+.jobs-total:hover:not(.jobs-total--static) { border-color: var(--border-focus); }
+.jobs-total:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.jobs-total--static { cursor: default; }
+.jobs-total__label { font-size: var(--fs-meta); color: var(--text-muted); font-weight: 500; }
+.jobs-total__value { font-size: 1.375rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.jobs-total--danger .jobs-total__value { color: var(--text-danger-strong, var(--text-danger)); }
+
+.jobs-queues {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.75rem;
+}
+.jobs-queue {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--bg-tertiary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-sm);
+    overflow: hidden;
+    transition: border-color var(--t-fast) ease, box-shadow var(--t-fast) ease;
+}
+.jobs-queue:hover { border-color: var(--border-secondary, var(--border-primary)); }
+.jobs-queue.is-selected { border-color: var(--text-accent); box-shadow: 0 0 0 1px var(--text-accent); }
+.jobs-queue__main {
+    appearance: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+    padding: 0.75rem 0.875rem 0.5rem;
+    background: none;
+    border: none;
+    color: var(--text-primary);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    min-width: 0;
+}
+.jobs-queue__main:focus-visible, .jobs-queue__failed:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+.jobs-queue__head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-width: 0; }
+.jobs-queue__name {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-weight: 600;
+    font-size: var(--fs-body);
+    min-width: 0;
+}
+.jobs-queue__name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jobs-queue__name > i { color: var(--text-accent); width: 1rem; text-align: center; }
+.jobs-queue__line { font-size: var(--fs-meta); color: var(--text-secondary); }
+.jobs-queue__warn { color: var(--tint-warn-fg); font-weight: 600; }
+.jobs-queue__failed {
+    appearance: none;
+    margin-top: auto;
+    padding: 0.4rem 0.875rem;
+    background: none;
+    border: none;
+    border-top: var(--border-hairline) solid var(--border-primary);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: var(--fs-meta);
+    text-align: left;
+    cursor: pointer;
+}
+.jobs-queue__failed.has-failures { color: var(--text-danger-strong, var(--text-danger)); font-weight: 600; }
+.jobs-queue__failed.has-failures:hover { background: var(--tint-danger); }
+.jobs-queue__failed:disabled { cursor: default; }
+.jobs-slots { display: flex; gap: 3px; flex-wrap: wrap; }
+.jobs-slot {
+    width: 18px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--border-primary);
+}
+.jobs-slot--busy { background: var(--tint-processing-fg); }
+
+/* Skeletons */
+.jobs-skeleton { padding: 0.875rem; gap: 0.5rem; min-height: 7rem; }
+.jobs-skeleton__bar {
+    display: block;
+    height: 0.625rem;
+    border-radius: 4px;
+    background: linear-gradient(90deg, var(--bg-secondary) 0%, var(--border-primary) 50%, var(--bg-secondary) 100%);
+    background-size: 200% 100%;
+    animation: jobsShimmer 1.2s ease-in-out infinite;
+}
+.jobs-skeleton-row .jobs-skeleton__bar { width: 70%; }
+@keyframes jobsShimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* Status chips */
+.jobs-chips { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.jobs-chip {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    height: 30px;
+    padding: 0 0.75rem;
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: var(--fs-meta);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--t-fast) ease, color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+.jobs-chip:hover { background: var(--bg-tertiary); color: var(--text-primary); }
+.jobs-chip:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.jobs-chip.is-active { background: var(--bg-accent); border-color: var(--text-accent); color: var(--text-accent); font-weight: 600; }
+.jobs-chip__count {
+    min-width: 1.25rem;
+    padding: 0 0.35rem;
+    border-radius: var(--radius-pill);
+    background: var(--bg-tertiary);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+.jobs-chip.is-active .jobs-chip__count { background: var(--bg-secondary); color: var(--text-accent); }
+.jobs-filters-button { display: none; }
+
+/* The other filters: a row on a wide screen, a sheet on a phone */
+.jobs-filter-overlay { display: contents; }
+.jobs-filters { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.75rem; }
+.jobs-filters__sheet-head, .jobs-filters__done { display: none; }
+.jobs-filters__end { display: flex; align-items: center; gap: 0.5rem; padding-top: 1.25rem; }
+.jobs-field { display: flex; flex-direction: column; gap: 0.25rem; font-size: var(--fs-meta); color: var(--text-muted); min-width: 0; }
+.jobs-field--user { width: 12rem; }
+.jobs-field--search { width: 13rem; }
+.jobs-field__help { font-size: 11px; color: var(--text-muted); }
+.jobs-field__help.is-error { color: var(--text-danger-strong, var(--text-danger)); }
+.jobs-input {
+    height: 2.25rem;
+    width: 100%;
+    padding: 0 0.625rem;
+    border: var(--border-hairline) solid var(--border-secondary, var(--border-primary));
+    border-radius: var(--radius-md);
+    /* The color only: the arrow of a select is the page's background image */
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--fs-body);
+}
+select.jobs-input { min-width: 9rem; }
+.jobs-input--sm { height: 2rem; min-width: 4.5rem !important; }
+.jobs-input:focus { outline: none; box-shadow: 0 0 0 2px var(--border-focus); }
+.jobs-input[aria-invalid="true"] { border-color: var(--border-danger, var(--text-danger)); }
+.jobs-suggest {
+    position: absolute;
+    z-index: 30;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    background: var(--bg-secondary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
+}
+.jobs-suggest__item {
+    appearance: none;
+    padding: 0.4rem 0.5rem;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--fs-body);
+    text-align: left;
+    cursor: pointer;
+}
+.jobs-suggest__item:hover, .jobs-suggest__item:focus-visible { background: var(--bg-tertiary); outline: none; }
+
+/* The table */
+.jobs-table-wrap { border: var(--border-hairline) solid var(--border-primary); border-radius: var(--radius-lg); }
+.jobs-table-wrap.is-refreshing tbody { opacity: 0.75; transition: opacity var(--t-fast) ease; }
+.jobs-th {
+    padding: 0.625rem 0.75rem;
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+}
+.jobs-th--check, .jobs-td--check { width: 2.25rem; padding-right: 0; }
+.jobs-th--actions { width: 1%; }
+.jobs-td { padding: 0.625rem 0.75rem; font-size: var(--fs-body); color: var(--text-secondary); vertical-align: middle; }
+.jobs-row { cursor: pointer; transition: background var(--t-fast) ease; }
+.jobs-row:hover { background: var(--bg-tertiary); }
+.jobs-row:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+.jobs-row.is-selected { background: var(--bg-accent); }
+.jobs-row.is-open { box-shadow: inset 3px 0 0 var(--text-accent); }
+.jobs-check { width: 1rem; height: 1rem; accent-color: var(--text-accent); cursor: pointer; }
+.jobs-td--progress { min-width: 12rem; max-width: 18rem; }
+.jobs-progress__text { display: block; font-size: var(--fs-meta); color: var(--text-secondary); }
+.jobs-td--error { max-width: 20rem; }
+.jobs-error-line {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--fs-meta);
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.jobs-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+.jobs-tag {
+    display: inline-block;
+    margin-left: 0.375rem;
+    padding: 0 0.375rem;
+    border-radius: var(--radius-sm);
+    background: var(--tint-info);
+    color: var(--tint-info-fg);
+    font-size: 11px;
+    font-weight: 600;
+    vertical-align: 1px;
+}
+.jobs-kind {
+    display: inline-block;
+    text-transform: none;
+    letter-spacing: normal;
+    padding: 0 0.375rem;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    font-weight: 600;
+}
+.jobs-kind--temporary { background: var(--tint-warn); color: var(--tint-warn-fg); }
+.jobs-kind--permanent { background: var(--tint-danger); color: var(--tint-danger-fg); }
+.jobs-stuck { color: var(--tint-warn-fg); font-weight: 600; }
+.jobs-bar {
+    display: block;
+    height: 4px;
+    margin-top: 4px;
+    border-radius: 2px;
+    background: var(--border-primary);
+    overflow: hidden;
+}
+.jobs-bar__fill { display: block; height: 100%; background: var(--tint-processing-fg); border-radius: 2px; transition: width 0.4s ease; }
+.jobs-state > i { font-size: 0.8em; }
+.jobs-state--running > i { animation: spinnerSpin 1.4s linear infinite; }
+.jobs-state--stuck { background: var(--tint-warn); color: var(--tint-warn-fg); border-color: var(--tint-warn-border); }
+@media (prefers-reduced-motion: reduce) {
+    .jobs-state--running > i, .jobs-skeleton__bar { animation: none; }
+}
+.jobs-menu {
+    position: absolute;
+    z-index: 30;
+    right: 0;
+    top: calc(100% + 4px);
+    display: flex;
+    flex-direction: column;
+    min-width: 13rem;
+    padding: 4px;
+    background: var(--bg-secondary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-lg);
+}
+.jobs-menu__item {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.45rem 0.625rem;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--fs-body);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.jobs-menu__item > i { width: 1rem; color: var(--text-muted); text-align: center; }
+.jobs-menu__item:hover, .jobs-menu__item:focus-visible { background: var(--bg-tertiary); outline: none; }
+
+/* The bulk bar */
+.jobs-bulk {
+    position: sticky;
+    bottom: 0.75rem;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+    width: fit-content;
+    max-width: 100%;
+    margin: 1rem auto 0;
+    padding: 0.375rem 0.5rem;
+    background: var(--bg-secondary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+}
+.jobs-bulk__count {
+    padding: 0.125rem 0.625rem;
+    margin-right: 0.25rem;
+    border-radius: var(--radius-pill);
+    background: var(--bg-accent);
+    color: var(--text-accent);
+    font-size: var(--fs-meta);
+    font-weight: 700;
+}
+.jobs-bulk__n {
+    margin-left: 0.375rem;
+    padding: 0 0.35rem;
+    border-radius: var(--radius-pill);
+    background: var(--bg-tertiary);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+/* The details drawer */
+.jobs-drawer-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    justify-content: flex-end;
+    background: rgba(0, 0, 0, 0.32);
+    animation: modalFadeIn 140ms ease-out;
+}
+html.dark .jobs-drawer-overlay { background: rgba(0, 0, 0, 0.55); }
+.jobs-drawer {
+    display: flex;
+    flex-direction: column;
+    width: min(30rem, 100%);
+    height: 100%;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border-left: var(--border-hairline) solid var(--border-primary);
+    box-shadow: var(--shadow-lg);
+    animation: jobsDrawerIn 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes jobsDrawerIn { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+.jobs-drawer__head {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75rem;
+    padding: 1rem 1.25rem;
+    border-bottom: var(--border-hairline) solid var(--border-primary);
+}
+.jobs-drawer__head > div { flex: 1; }
+.jobs-drawer__title { margin: 0; font-size: var(--fs-subhead, 1.0625rem); font-weight: 600; }
+.jobs-drawer__head .pill-status { margin-top: 2px; }
+.jobs-drawer__body { flex: 1; overflow-y: auto; padding: 1rem 1.25rem; }
+.jobs-drawer__foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    padding: 0.75rem 1.25rem;
+    border-top: var(--border-hairline) solid var(--border-primary);
+    background: var(--bg-tertiary);
+}
+.jobs-dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.5rem 1rem; margin: 0; font-size: var(--fs-body); }
+.jobs-dl dt { color: var(--text-muted); }
+.jobs-dl dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.jobs-drawer__section { margin-top: 1.25rem; padding-top: 1rem; border-top: var(--border-hairline) solid var(--border-primary); }
+.jobs-drawer__heading { margin: 0 0 0.5rem; font-size: var(--fs-meta); font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.jobs-error {
+    margin: 0;
+    padding: 0.625rem 0.75rem;
+    max-height: 12rem;
+    overflow: auto;
+    background: var(--tint-danger);
+    border: var(--border-hairline) solid var(--tint-danger-border);
+    border-radius: var(--radius-md);
+    color: var(--text-primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.jobs-timeline { list-style: none; margin: 0; padding: 0 0 0 1rem; border-left: 2px solid var(--border-primary); }
+.jobs-timeline__step { position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 0.75rem; padding: 0 0 0.75rem 0.25rem; font-size: var(--fs-body); }
+.jobs-timeline__step::before {
+    content: '';
+    position: absolute;
+    left: calc(-1rem - 6px);
+    top: 0.35rem;
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-secondary);
+    border: 2px solid var(--border-secondary, var(--border-primary));
+}
+.jobs-timeline__step--started::before, .jobs-timeline__step--completed::before { border-color: var(--tint-success-fg); }
+.jobs-timeline__step--failed::before, .jobs-timeline__step--attempts_failed::before { border-color: var(--tint-danger-fg); }
+.jobs-timeline__step--cancel_requested::before, .jobs-timeline__step--next_attempt::before { border-color: var(--tint-warn-fg); }
+.jobs-timeline__time { color: var(--text-muted); font-size: var(--fs-meta); }
+.jobs-others { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.25rem; }
+.jobs-others__item {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: 100%;
+    padding: 0.375rem 0.5rem;
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-md);
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--fs-body);
+    text-align: left;
+    cursor: pointer;
+}
+.jobs-others__item:hover { background: var(--bg-tertiary); }
+
+/* Phone cards */
+.jobs-cards { display: flex; flex-direction: column; gap: 0.625rem; }
+.jobs-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.75rem 0.875rem;
+    background: var(--bg-tertiary);
+    border: var(--border-hairline) solid var(--border-primary);
+    border-radius: var(--radius-lg);
+}
+.jobs-card.is-selected { border-color: var(--text-accent); }
+.jobs-card__head { display: flex; align-items: center; gap: 0.5rem; }
+.jobs-card__time { margin-left: auto; font-size: var(--fs-meta); color: var(--text-muted); }
+.jobs-card__title { margin: 0.125rem 0 0; font-weight: 600; color: var(--text-primary); }
+.jobs-card__meta { margin: 0; font-size: var(--fs-meta); color: var(--text-secondary); }
+.jobs-card__error { margin: 0.25rem 0 0; font-size: var(--fs-meta); color: var(--text-muted); overflow-wrap: anywhere; }
+.jobs-card__actions { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.25rem; }
+.jobs-card__actions:empty { display: none; }
+
+@media (max-width: 1023px) {
+    .jobs-queues { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 639px) {
+    .jobs-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; }
+    .jobs-queues { gap: 0.5rem; }
+    .jobs-queue__main { padding: 0.625rem 0.75rem 0.5rem; }
+    .jobs-queue__head { flex-direction: column; align-items: flex-start; gap: 0.25rem; }
+    .jobs-queue__name > span { white-space: normal; }
+    .jobs-total { padding: 0.5rem 0.75rem; }
+    .jobs-total__value { font-size: 1.125rem; }
+    .jobs-queue__failed { padding: 0.375rem 0.75rem; }
+    .jobs-filters-button { display: inline-flex; }
+    .jobs-filter-overlay { display: none; }
+    .jobs-filter-overlay.is-open {
+        display: flex;
+        position: fixed;
+        inset: 0;
+        z-index: 60;
+        align-items: flex-end;
+        background: rgba(0, 0, 0, 0.45);
+    }
+    .jobs-filter-overlay.is-open .jobs-filters {
+        flex-direction: column;
+        align-items: stretch;
+        width: 100%;
+        max-height: 85vh;
+        margin: 0;
+        overflow-y: auto;
+        padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
+        background: var(--bg-secondary);
+        border-top-left-radius: var(--radius-lg);
+        border-top-right-radius: var(--radius-lg);
+        box-shadow: var(--shadow-lg);
+    }
+    .jobs-filters__sheet-head { display: flex; align-items: center; justify-content: space-between; color: var(--text-primary); }
+    .jobs-field--user, .jobs-field--search { width: 100%; }
+    .jobs-filters__end { justify-content: space-between; padding-top: 0.25rem; }
+    .jobs-filters__done { display: inline-flex; }
+    .jobs-drawer { width: 100%; height: auto; max-height: 92vh; margin-top: auto; border-left: none; border-top-left-radius: var(--radius-lg); border-top-right-radius: var(--radius-lg); }
+    .jobs-drawer-overlay { align-items: flex-end; }
+    @keyframes jobsDrawerIn { from { transform: translateY(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+    .jobs-bulk { bottom: calc(0.5rem + env(safe-area-inset-bottom, 0px)); }
+}

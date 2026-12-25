@@ -22,7 +22,8 @@ export function useBulkOperations({
     fetchRecordingsPage,
     searchQuery,
     showArchivedRecordings,
-    onRecordingsDeleted
+    onRecordingsDeleted,
+    canDeleteRecordings
 }) {
     const _t = (k, fallback) => (typeof t === 'function' ? t(k) : (fallback || k));
     // Modal state
@@ -41,6 +42,24 @@ export function useBulkOperations({
     // What happens to the sources after a merge: 'keep', 'remove_audio' (keep
     // them without their audio, which frees the space, #413) or 'delete'.
     const mergeOriginals = ref('keep');
+    // Deleting the originals or removing their audio is a deletion: the server
+    // refuses both to a user who may not delete recordings (403), so only
+    // 'keep' is offered then.
+    const mayDeleteOriginals = () => !canDeleteRecordings || canDeleteRecordings.value !== false;
+    const mergeOriginalsOptions = computed(() => (mayDeleteOriginals() ? ['keep', 'remove_audio', 'delete'] : ['keep']));
+    // A merge that deletes the originals moves their files to the merged
+    // recording (docs/user-guide/transcripts.md, "Removing files"); the dialog
+    // says so before the merge is confirmed, when an original has a file.
+    // List dicts have `attachment_count`; an opened recording has the list
+    // itself, which also counts a file added since the list was loaded. The
+    // recorded clip is new and has no files.
+    const _entryFileCount = (r) => {
+        if (!r || r.__self__) return 0;
+        if (Array.isArray(r.attachments)) return r.attachments.length;
+        return Number(r.attachment_count) || 0;
+    };
+    const mergeMovesFiles = computed(() => mergeOriginals.value === 'delete'
+        && mergeOrderedList.value.some(r => _entryFileCount(r) > 0));
     // Set when the server refused to keep a second copy for the storage quota.
     const mergeStorageNotice = ref('');
     const mergeInProgress = ref(false);
@@ -292,9 +311,18 @@ export function useBulkOperations({
                 }
             }
 
-            const count = data.affected_ids?.length || ids.length;
+            // The server names in skipped each recording it left out (gone,
+            // not visible, or not one the user may change this tag on)
+            const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+            const count = Array.isArray(data.affected_ids) ? data.affected_ids.length : ids.length - skipped.length;
             const tagToastKey = action === 'add' ? 'messages.tagAddedToRecordings' : 'messages.tagRemovedFromRecordings';
-            showToast(t(count === 1 ? tagToastKey : `${tagToastKey}Plural`, { count }), 'fa-tags', 3000, 'success');
+            if (count > 0) {
+                showToast(t(count === 1 ? tagToastKey : `${tagToastKey}Plural`, { count }), 'fa-tags', 3000, 'success');
+            }
+            if (skipped.length > 0) {
+                const n = skipped.length;
+                showToast(t(n === 1 ? 'messages.recordingsSkippedInTagUpdate' : 'messages.recordingsSkippedInTagUpdatePlural', { count: n }), 'fa-exclamation-triangle', 5000, 'warning');
+            }
         } catch (error) {
             console.error('Bulk tag error:', error);
             setGlobalError(action === 'add' ? t('errors.addTagFailedDetail', { error: error.message }) : t('errors.removeTagFailedDetail', { error: error.message }));
@@ -342,8 +370,11 @@ export function useBulkOperations({
                 throw new Error(data.error || t('errors.queueReprocessingFailed'));
             }
 
-            // Update status for queued recordings
-            const queuedIds = new Set(data.queued_ids || ids);
+            // The server skips a recording it refuses (processing, view only,
+            // nothing to reprocess) and names it in skipped: only the others are queued.
+            const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+            const skippedIds = new Set(skipped.map(s => s.id));
+            const queuedIds = new Set(data.queued_ids || ids.filter(id => !skippedIds.has(id)));
             const newStatus = bulkReprocessType.value === 'transcription' ? 'PROCESSING' : 'SUMMARIZING';
 
             recordings.value.forEach(recording => {
@@ -365,7 +396,11 @@ export function useBulkOperations({
                 ? 'bulkReprocessModal.queuedSummaryToast'
                 : 'bulkReprocessModal.queuedTranscriptionToast';
             const toastKey = count === 1 ? baseKey : `${baseKey}Plural`;
-            showToast(t(toastKey, { count }), 'fa-sync-alt', 3000, 'success');
+            if (count > 0) showToast(t(toastKey, { count }), 'fa-sync-alt', 3000, 'success');
+            if (skipped.length > 0) {
+                const n = skipped.length;
+                showToast(t(n === 1 ? 'messages.recordingsSkippedInReprocess' : 'messages.recordingsSkippedInReprocessPlural', { count: n }), 'fa-exclamation-triangle', 5000, 'warning');
+            }
         } catch (error) {
             console.error('Bulk reprocess error:', error);
             setGlobalError(t('errors.queueReprocessingFailedDetail', { error: error.message }));
@@ -405,7 +440,7 @@ export function useBulkOperations({
             notes: clipNotes || '',
         }];
         mergeTitle.value = '';
-        mergeOriginals.value = 'delete';
+        mergeOriginals.value = mayDeleteOriginals() ? 'delete' : 'keep';
         mergeStorageNotice.value = '';
         mergeNotesSourceId.value = null;
         mergeAddPickerOpen.value = false;
@@ -426,7 +461,7 @@ export function useBulkOperations({
         mergeMode.value = 'bulk';
         mergeOrderedList.value = (seedRecordings || []).slice();
         mergeTitle.value = title || '';
-        mergeOriginals.value = deleteOriginals ? 'delete' : 'keep';
+        mergeOriginals.value = deleteOriginals && mayDeleteOriginals() ? 'delete' : 'keep';
         mergeStorageNotice.value = '';
         mergeNotesSourceId.value = null;
         mergeAddPickerOpen.value = false;
@@ -525,7 +560,10 @@ export function useBulkOperations({
 
             // Not enough room to keep a second copy (#413): keep the dialog
             // open, explain, and preselect keeping the originals without audio.
-            if (response.status === 507 && data.code === 'storage_quota_exceeded') {
+            // A merge that deletes the originals or removes their audio can be
+            // refused too (the merged audio can be larger than what is freed);
+            // that answer has no merge_options and is shown as an error.
+            if (response.status === 507 && data.code === 'storage_quota_exceeded' && Array.isArray(data.merge_options)) {
                 mergeStorageNotice.value = _t('mergeRecordings.storageNotice', 'There is not enough storage to keep the originals with their audio. Keep them without their audio, or delete them.');
                 mergeOriginals.value = 'remove_audio';
                 return;
@@ -742,17 +780,23 @@ export function useBulkOperations({
                 throw new Error(data.error || t('errors.updateFoldersFailed'));
             }
 
+            // The server skips a recording that is gone or that the user can
+            // only view, and names it in skipped: only the others moved.
+            const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+            const skippedIds = new Set(skipped.map(s => s.id));
+            const movedIds = ids.filter(id => !skippedIds.has(id));
+
             // Update local state
             const folder = folderId ? availableFolders.value.find(f => f.id === folderId) : null;
             recordings.value.forEach(recording => {
-                if (ids.includes(recording.id)) {
+                if (movedIds.includes(recording.id)) {
                     recording.folder_id = folderId;
                     recording.folder = folder;
                 }
             });
 
             // Update selected recording if affected
-            if (selectedRecording.value && ids.includes(selectedRecording.value.id)) {
+            if (selectedRecording.value && movedIds.includes(selectedRecording.value.id)) {
                 selectedRecording.value.folder_id = folderId;
                 selectedRecording.value.folder = folder;
             }
@@ -765,11 +809,15 @@ export function useBulkOperations({
                 });
             }
 
-            const count = data.updated_count || ids.length;
-            if (folderId) {
+            const count = data.updated_count ?? movedIds.length;
+            if (count > 0 && folderId) {
                 showToast(t(count === 1 ? 'messages.recordingsMovedToFolder' : 'messages.recordingsMovedToFolderPlural', { count, name: folder?.name || t('form.folder') }), 'fa-folder', 3000, 'success');
-            } else {
+            } else if (count > 0) {
                 showToast(t(count === 1 ? 'messages.recordingsRemovedFromFolder' : 'messages.recordingsRemovedFromFolderPlural', { count }), 'fa-folder-minus', 3000, 'success');
+            }
+            if (skipped.length > 0) {
+                const n = skipped.length;
+                showToast(t(n === 1 ? 'messages.recordingsSkippedInFolderMove' : 'messages.recordingsSkippedInFolderMovePlural', { count: n }), 'fa-exclamation-triangle', 5000, 'warning');
             }
         } catch (error) {
             console.error('Bulk folder assignment error:', error);
@@ -792,6 +840,8 @@ export function useBulkOperations({
         mergeOrderedList,
         mergeTitle,
         mergeOriginals,
+        mergeOriginalsOptions,
+        mergeMovesFiles,
         mergeStorageNotice,
         mergeInProgress,
         mergeAddPickerOpen,

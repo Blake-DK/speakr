@@ -10,7 +10,8 @@ The upstream files it does touch, each in one marked block:
   creates the add-on's tables.
 - templates/components/header-controls.html: the Projects button in the top bar.
 - templates/index.html: one line that includes templates/studio/main_page.html,
-  the studio's scripts on Speakr's main page.
+  the studio's texts and stylesheet on Speakr's main page; static/js/app.modular.js
+  imports its scripts.
 """
 
 __all__ = ['studio_bp']

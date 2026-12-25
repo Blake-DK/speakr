@@ -39,6 +39,7 @@ and its audit log see the same thing as if an admin had done it by hand.
 from datetime import datetime
 
 from src.database import db
+from src.services import recording_access
 from src.studio import access
 
 FOLDER_NAME_MAX = 50   # Folder.name is String(50)
@@ -179,9 +180,10 @@ def _ensure_group(project):
 def _move_out(folder, query_filter):
     """Take the recordings matching query_filter out of the folder; returns their ids. No commit."""
     from src.models import Recording
+    from src.services.folder_assign import assign_folder
     moved = []
     for recording in Recording.query.filter(Recording.folder_id == folder.id, query_filter).all():
-        recording.folder_id = None
+        assign_folder(recording, None)  # Speakr's one way out of a folder: its shares end with it
         moved.append(recording.id)
     if moved:
         db.session.flush()
@@ -197,13 +199,13 @@ def _link_folder(project, folder, group):
     first: they are there from an earlier sharing that an admin ended in
     Speakr's screens, and their owners never agreed to share them again.
     """
-    from src.models import Folder, Recording
+    from src.models import Folder
     from src.services.auto_shares import drop_stale_auto_shares, sharing_state, sync_source_shares
     if Folder.query.filter_by(parent_id=folder.id).first() is not None:
         raise SharingError('studio.errors.folderHasSubfolders', 409)
     if folder.group_id == group.id and folder.auto_share_on_apply:
         return
-    moved = _move_out(folder, Recording.user_id != project.owner_id)
+    moved = _move_out(folder, recording_access.not_owned_condition(project.owner_id))
     before = sharing_state(folder)
     folder.group_id = group.id
     folder.parent_id = None  # a group folder cannot sit in a personal folder (#585)
@@ -211,7 +213,7 @@ def _link_folder(project, folder, group):
     folder.share_with_group_lead = True
     folder.updated_at = datetime.utcnow()
     db.session.flush()
-    sync_source_shares(folder, before, sharing_enabled=True)
+    sync_source_shares(folder, before, sharing_enabled=True, user=project.owner_id)
     if moved:
         drop_stale_auto_shares(recording_ids=moved)
 
@@ -234,7 +236,7 @@ def _add_person(project, folder, group, user_id):
 
 
 def _remove_person(project, folder, group_id, user_id):
-    from src.models import GroupMembership, Recording
+    from src.models import GroupMembership
     from src.services.auto_shares import drop_stale_auto_shares
     from src.studio.models import StudioProjectMember
     StudioProjectMember.query.filter_by(project_id=project.id, user_id=user_id).delete()
@@ -243,24 +245,40 @@ def _remove_person(project, folder, group_id, user_id):
         if membership is not None:
             db.session.delete(membership)
             _audit('group.member.removed', group_id=group_id, target_user_id=user_id)
-    moved = _move_out(folder, Recording.user_id == user_id) if folder is not None else []
+    moved = _move_out(folder, recording_access.owned_condition(user_id)) if folder is not None else []
     drop_stale_auto_shares(user_ids=[user_id])
     if moved:
         drop_stale_auto_shares(recording_ids=moved)
 
 
+def _folder_to_personal(project, folder):
+    """The project's group folder is its owner's own again, and its shares end. No commit."""
+    from src.services.auto_shares import sharing_state, sync_source_shares
+    if folder is None or project.group_id is None or folder.group_id != project.group_id:
+        return
+    before = sharing_state(folder)
+    folder.group_id = None
+    folder.updated_at = datetime.utcnow()
+    db.session.flush()
+    sync_source_shares(folder, before, sharing_enabled=True, user=project.owner_id)
+
+
+def keep_folders_of(group):
+    """Before a group is deleted in Speakr's screens, which deletes its folders too: a project's folder
+    goes back to its owner first, so the project becomes private and keeps its recordings. No commit."""
+    from src.studio.models import StudioProject
+    for project in StudioProject.query.filter_by(group_id=group.id).all():
+        _folder_to_personal(project, access.project_folder(project))
+    db.session.expire(group, ['folders'])
+
+
 def _end_group(project, folder):
     """Folder back to personal, group deleted, its shares ended. No commit."""
     from src.models import GroupMembership
-    from src.services.auto_shares import drop_stale_auto_shares, sharing_state, sync_source_shares
+    from src.services.auto_shares import drop_stale_auto_shares
     from src.studio.models import StudioProjectMember
     group = access.project_group(project)
-    if folder is not None and project.group_id is not None and folder.group_id == project.group_id:
-        before = sharing_state(folder)
-        folder.group_id = None
-        folder.updated_at = datetime.utcnow()
-        db.session.flush()
-        sync_source_shares(folder, before, sharing_enabled=True)
+    _folder_to_personal(project, folder)
     if group is not None:
         user_ids = [m.user_id for m in GroupMembership.query.filter_by(group_id=group.id).all()]
         group_id = group.id

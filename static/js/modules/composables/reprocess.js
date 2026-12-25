@@ -5,7 +5,8 @@
 
 import * as IncognitoStorage from '../db/incognito-storage.js';
 import { readJsonResponse } from '../utils/response.js';
-import { buildRegenerateBody, normalizePrompt } from '../utils/regenerate-summary.js';
+import { isTranscriptionPendingStatus, isTranscriptStoredStatus } from '../utils/recording-status.js';
+import { buildRegenerateBody, normalizePrompt, openingBase } from '../utils/regenerate-summary.js';
 
 export function useReprocess(state, utils) {
     const { nextTick } = Vue;
@@ -238,20 +239,16 @@ export function useReprocess(state, utils) {
     // =========================================
 
     // Show a prompt description from GET /recording/<id>/summary_prompt.
-    // fill: put its resolved prompt in the textarea as the starting point.
+    // fill: put the opening prompt in the textarea: the viewer's custom prompt
+    // of the current summary when there is one, else the resolved prompt.
     const applySummaryPromptInfo = (data, fill) => {
         regenSummary.resolvedPrompt = data.prompt || '';
         regenSummary.isOwner = !!data.is_owner;
         regenSummary.startFrom = Array.isArray(data.start_from) ? data.start_from : [];
+        regenSummary.used = data.used || null;
         if (fill) {
-            regenSummary.prompt = data.prompt || '';
-            regenSummary.base = {
-                key: data.source_key,
-                kind: data.source_key === 'tags' ? 'tags' : data.source,
-                name: data.source_name || '',
-                prompt: data.prompt || '',
-                save_target: data.save_target || null,
-            };
+            regenSummary.base = openingBase(data);
+            regenSummary.prompt = regenSummary.base.prompt || '';
         }
     };
 
@@ -271,6 +268,7 @@ export function useReprocess(state, utils) {
             instructions: '',
             isOwner: false,
             base: null,
+            used: null,
             startFrom: [],
             startFromOpen: false,
             variablesOpen: false,
@@ -448,14 +446,20 @@ export function useReprocess(state, utils) {
         // Stop existing poll if any
         stopReprocessingPoll(recordingId);
 
-        // Track if we've already fetched full data for SUMMARIZING status
-        let hasFetchedForSummarizing = false;
+        // The full recording is fetched when processing ends (COMPLETED or
+        // FAILED), and once at SUMMARIZING when this run made a new transcript:
+        // the transcript panel then shows it while the summary is written. A
+        // run that only writes the summary starts at SUMMARIZING with the
+        // transcript already loaded, so it fetches nothing until the end (#728).
+        const known = recordings.value.find(r => r.id === recordingId)
+            || (selectedRecording.value?.id === recordingId ? selectedRecording.value : null);
+        let transcriptPending = known?.status !== 'SUMMARIZING';
         // Fire options.onAudioReady exactly once, when the recording's audio
         // first becomes playable (used by merge to remove deleted originals and
         // enable the play button — see bulk-operations.js).
         let audioReadyFired = false;
 
-        const pollInterval = setInterval(async () => {
+        const pollOnce = async () => {
             try {
                 // Use lightweight status-only endpoint
                 const response = await fetch(`/recording/${recordingId}/status`);
@@ -472,7 +476,10 @@ export function useReprocess(state, utils) {
                     recordings.value[index] = {
                         ...recordings.value[index],
                         status: statusData.status,
-                        ...(statusData.audio_ready !== undefined ? { audio_ready: statusData.audio_ready } : {})
+                        ...(statusData.audio_ready !== undefined ? { audio_ready: statusData.audio_ready } : {}),
+                        // A new stored file (the legacy video extraction of a
+                        // reprocess): the players load it (#707)
+                        ...(statusData.audio_revision !== undefined ? { audio_revision: statusData.audio_revision } : {})
                     };
                 }
 
@@ -481,7 +488,10 @@ export function useReprocess(state, utils) {
                     selectedRecording.value = {
                         ...selectedRecording.value,
                         status: statusData.status,
-                        ...(statusData.audio_ready !== undefined ? { audio_ready: statusData.audio_ready } : {})
+                        ...(statusData.audio_ready !== undefined ? { audio_ready: statusData.audio_ready } : {}),
+                        // A new stored file (the legacy video extraction of a
+                        // reprocess): the players load it (#707)
+                        ...(statusData.audio_revision !== undefined ? { audio_revision: statusData.audio_revision } : {})
                     };
                 }
 
@@ -493,16 +503,19 @@ export function useReprocess(state, utils) {
                     }
                 }
 
+                if (isTranscriptionPendingStatus(statusData.status)) {
+                    transcriptPending = true;
+                }
+
                 // Check if summarization has started (fetch transcript) or processing is complete
-                if (statusData.status === 'SUMMARIZING' || statusData.status === 'COMPLETED') {
-                    // Only fetch once when status first becomes SUMMARIZING
-                    const shouldFetch = (statusData.status === 'SUMMARIZING' && !hasFetchedForSummarizing) ||
+                if (isTranscriptStoredStatus(statusData.status)) {
+                    // At SUMMARIZING, fetch only the new transcript of this run, once
+                    const shouldFetch = (statusData.status === 'SUMMARIZING' && transcriptPending) ||
                                       statusData.status === 'COMPLETED';
 
                     if (shouldFetch) {
-                        // Mark that we've fetched for SUMMARIZING
                         if (statusData.status === 'SUMMARIZING') {
-                            hasFetchedForSummarizing = true;
+                            transcriptPending = false;
                         }
 
                         // Only stop polling if COMPLETED, keep polling during SUMMARIZING
@@ -575,14 +588,33 @@ export function useReprocess(state, utils) {
                 console.error('Polling error:', error);
                 stopReprocessingPoll(recordingId);
             }
+        };
+
+        const pollInterval = setInterval(() => {
+            if (typeof document !== 'undefined' && document.hidden) return;
+            pollOnce();
         }, 3000);
 
-        reprocessingPolls.set(recordingId, pollInterval);
+        let visHandler = null;
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            visHandler = () => {
+                if (!document.hidden && reprocessingPolls.has(recordingId)) {
+                    pollOnce();
+                }
+            };
+            document.addEventListener('visibilitychange', visHandler);
+        }
+
+        reprocessingPolls.set(recordingId, { timer: pollInterval, visHandler });
     };
 
     const stopReprocessingPoll = (recordingId) => {
         if (reprocessingPolls.has(recordingId)) {
-            clearInterval(reprocessingPolls.get(recordingId));
+            const entry = reprocessingPolls.get(recordingId);
+            clearInterval(entry.timer ?? entry);
+            if (entry.visHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+                document.removeEventListener('visibilitychange', entry.visHandler);
+            }
             reprocessingPolls.delete(recordingId);
         }
     };

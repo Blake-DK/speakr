@@ -1,0 +1,20 @@
+{# The rows of the files of a recording, shared by the recording page and the
+   public share page (public_link: download only). #}
+<div class="files__list" role="list">
+    <div v-for="item in attachments" :key="item.id" class="file-row" role="listitem">
+        <i class="far file-row__icon" :class="attachmentIcon(item.filename)" aria-hidden="true"></i>
+        <a class="file-row__name" :href="attachmentUrl(item)" download
+           :aria-label="t('common.download') + ' ' + item.filename" :title="item.filename"><bdi v-text="item.filename"></bdi></a>
+        <span class="file-row__size" v-text="formatFileSize(item.file_size)"></span>
+        <!-- The name is the link a keyboard and a screen reader use; this is the same link as an icon -->
+        <a class="btn btn--icon btn--sm" :href="attachmentUrl(item)" download tabindex="-1" aria-hidden="true"
+           :title="t('common.download')"><i class="fas fa-download" aria-hidden="true"></i></a>
+        {% if not public_link %}
+        <button v-if="canManageAttachments" type="button" class="btn btn--icon btn--sm"
+                :aria-label="t('common.delete') + ' ' + item.filename" :title="t('common.delete')"
+                :disabled="attachmentsBusy" @click="deleteAttachment(item)">
+            <i class="fas fa-trash-alt" aria-hidden="true"></i>
+        </button>
+        {% endif %}
+    </div>
+</div>

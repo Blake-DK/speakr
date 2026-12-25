@@ -9,9 +9,10 @@ served by a process that runs no workers.
 The recording after a cancel (``settle_recording``):
 
 - A transcript is stored: the recording is COMPLETED. This covers a cancel
-  during the title or the summary of a transcription (the transcript of
-  that run is complete and is kept), and a canceled summary of a recording
-  that has a transcript.
+  during the title of a transcription or of the summary job that follows
+  it (the transcript of that run is complete and is kept; the steps after
+  COMPLETED run, the LLM steps do not), and a canceled summary of a
+  recording that has a transcript.
 - No transcript, and the job was a reprocess: the transcript, summary,
   events and status the reprocess cleared are put back
   (``ProcessingJob.restore_state``), so the recording is as it was.
@@ -29,6 +30,8 @@ from datetime import datetime
 from types import SimpleNamespace
 
 from src.database import db
+from src.models.recording_status import JOB_HELD_STATUSES, SETTLED_STATUSES
+from src.services.recording_outcome import mark_completed, mark_failed, restore_status
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +53,15 @@ _CANCELED_CARD = {
 _TRANSCRIPTION_SIDE = ('convert', 'transcribe', 'reprocess_transcription')
 _DEPENDENT_TYPES = ('summarize', 'reprocess_summary', 'translate_transcription')
 
+# The stored prompt of the summary is cleared and restored with it (#584).
+_SUMMARY_PROMPT_FIELDS = ('summary_prompt_used', 'summary_prompt_source',
+                          'summary_prompt_source_name', 'summary_prompt_user_id')
 _SNAPSHOT_FIELDS = {
     'transcription': ('transcription', 'summary', 'status', 'error_message',
-                      'transcription_requested_language', 'resolved_hotwords', 'resolved_initial_prompt'),
-    'summary': ('summary', 'status', 'error_message'),
+                      'transcription_requested_language', 'resolved_hotwords', 'resolved_initial_prompt',
+                      'transcript_corrections_applied')
+                     + _SUMMARY_PROMPT_FIELDS,
+    'summary': ('summary', 'status', 'error_message') + _SUMMARY_PROMPT_FIELDS,
 }
 
 
@@ -106,9 +114,11 @@ def _restore_snapshot(recording, state):
             continue
         setattr(recording, field, state.get(field))
     status = state.get('status')
-    if status not in ('COMPLETED', 'FAILED'):
+    if status not in SETTLED_STATUSES:
         status = 'COMPLETED' if _has_transcript(recording) else 'FAILED'
-    recording.status = status
+    # Exactly as saved: the error message came back with the snapshot, and
+    # completed_at was never cleared.
+    restore_status(recording, status)
 
     Event.query.filter_by(recording_id=recording.id).delete()
     for row in state.get('events') or []:
@@ -133,6 +143,20 @@ def _has_transcript(recording):
     return bool(_has_transcript_content(text) and not is_transcription_error(text))
 
 
+def _settle_by_transcript(recording, this_run):
+    """COMPLETED when a transcript is stored, else FAILED as canceled.
+
+    this_run: the transcript was made by the canceled run, which completes
+    now. An earlier transcript keeps the completed_at it was made at.
+    """
+    if not _has_transcript(recording):
+        mark_failed(recording, CANCELED_MESSAGE)
+    elif this_run:
+        mark_completed(recording)
+    else:
+        restore_status(recording, 'COMPLETED')
+
+
 def settle_recording(recording, job, ran):
     """Put the recording in its state after the cancel of ``job``.
 
@@ -144,6 +168,9 @@ def settle_recording(recording, job, ran):
 
     if is_background(job.job_type):
         return 'unchanged'
+    # A canceled run drops the summary an edit deferred.
+    from src.services.reprocessing import clear_deferred_follow_up_summary
+    clear_deferred_follow_up_summary(recording)
     state = _load_snapshot(job.restore_state)
 
     if job.job_type not in _TRANSCRIPTION_SIDE and state is not None:
@@ -153,22 +180,23 @@ def settle_recording(recording, job, ran):
 
     if _has_transcript(recording):
         if recording.status != 'COMPLETED':
-            if ran and job.job_type in _TRANSCRIPTION_SIDE:
+            if (ran and job.job_type in _TRANSCRIPTION_SIDE) or _is_auto_summary(job):
                 # The transcript of this run is complete: the steps that
                 # follow COMPLETED run (shares, export, Inquire chunks), the
-                # LLM steps do not.
+                # LLM steps do not. The summary after a transcript is the
+                # last step of that run, waiting or running (D#663).
                 from src.tasks.processing import finish_processing
                 finish_processing(recording.id, extract_events=False)
             else:
-                recording.status = 'COMPLETED'
+                # An earlier transcript: its completed_at stays.
+                restore_status(recording, 'COMPLETED')
         return 'kept'
 
     if state is not None:
         _restore_snapshot(recording, state)
         return 'restored'
 
-    recording.status = 'FAILED'
-    recording.error_message = CANCELED_MESSAGE
+    mark_failed(recording, CANCELED_MESSAGE)
     recording.transcription = 'ERROR_JSON:' + json.dumps(_CANCELED_CARD, ensure_ascii=False)
     return 'canceled'
 
@@ -177,7 +205,16 @@ def _view(job):
     """The fields of a job that outlive its row."""
     return SimpleNamespace(id=job.id, job_type=job.job_type, recording_id=job.recording_id,
                            user_id=job.user_id, restore_state=job.restore_state,
-                           provider_task=job.provider_task)
+                           provider_task=job.provider_task, params=job.params)
+
+
+def _is_auto_summary(job):
+    from src.services.job_queue import is_auto_summary
+    try:
+        params = json.loads(job.params) if getattr(job, 'params', None) else {}
+    except (TypeError, ValueError):
+        params = {}
+    return is_auto_summary(job.job_type, params)
 
 
 def _cancel_dependents(parent):
@@ -290,7 +327,12 @@ def cancel_job(job_id):
 
 # --- the worker side ------------------------------------------------------------
 
-def finish_canceled_job(job_id, recording_id, loaded_created_at=None):
+def _another_job(job, recording_id, created_at):
+    """The row has the id of the canceled job but is a later job (#675)."""
+    return job.recording_id != recording_id or (created_at is not None and job.created_at != created_at)
+
+
+def finish_canceled_job(job_id, recording_id, loaded_created_at=None, job_created_at=None):
     """Remove a running job that stopped for a cancel and settle its recording.
 
     Called by the job queue in the worker thread, after the job's code has
@@ -306,7 +348,7 @@ def finish_canceled_job(job_id, recording_id, loaded_created_at=None):
     # The job's code wrote the recording from its own session.
     db.session.expire_all()
     job = db.session.get(ProcessingJob, job_id)
-    if job is None:
+    if job is None or _another_job(job, recording_id, job_created_at):
         return
     view = _view(job)
     # The WhisperX connector removes its job at the poll that sees the
@@ -330,14 +372,16 @@ def finish_canceled_job(job_id, recording_id, loaded_created_at=None):
             logger.error(f"Could not settle recording {recording_id} after the cancel of job {job_id}: "
                          f"{type(e).__name__}")
             recording = db.session.get(Recording, recording_id)
-            if recording is not None and recording.status in ('QUEUED', 'PROCESSING', 'SUMMARIZING'):
-                recording.status = 'COMPLETED' if _has_transcript(recording) else 'FAILED'
-                if recording.status == 'FAILED':
-                    recording.error_message = CANCELED_MESSAGE
+            if recording is not None and recording.status in JOB_HELD_STATUSES:
+                _settle_by_transcript(recording, this_run=(view.job_type in _TRANSCRIPTION_SIDE
+                                                           or _is_auto_summary(view)))
+            if recording is not None:
+                from src.services.reprocessing import clear_deferred_follow_up_summary
+                clear_deferred_follow_up_summary(recording)
         _cancel_dependents(view)
 
     job = db.session.get(ProcessingJob, job_id)
-    if job is not None:
+    if job is not None and not _another_job(job, recording_id, job_created_at):
         db.session.delete(job)
     db.session.commit()
     logger.info(f"Job {job_id} canceled while it ran; recording {recording_id}: {outcome}")

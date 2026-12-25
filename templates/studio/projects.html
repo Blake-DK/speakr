@@ -25,21 +25,6 @@
         [v-cloak] { display: none !important; }
     </style>
     <script>
-        // Light or dark mode and the colour scheme, before the first paint (as group-admin.html).
-        (function applyTheme() {
-            if (!document.documentElement) return;
-            const savedMode = localStorage.getItem('darkMode');
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            document.documentElement.classList.toggle('dark', savedMode === 'true' || (savedMode === null && prefersDark));
-            const savedScheme = localStorage.getItem('colorScheme') || (window.speakrThemeDefaults || {}).colorScheme || 'blue';
-            const prefix = document.documentElement.classList.contains('dark') ? 'theme-dark-' : 'theme-light-';
-            ['blue', 'emerald', 'purple', 'rose', 'amber', 'teal'].forEach(scheme => {
-                document.documentElement.classList.remove(`theme-light-${scheme}`, `theme-dark-${scheme}`);
-            });
-            if (savedScheme !== 'blue') document.documentElement.classList.add(prefix + savedScheme);
-        })();
-    </script>
-    <script>
         window.__STUDIO_I18N = {{ studio_strings|tojson }};
         window.__STUDIO_PAGE = {
             userLanguage: {{ user_language|tojson }},

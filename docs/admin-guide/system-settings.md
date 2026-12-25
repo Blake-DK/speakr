@@ -22,8 +22,8 @@ The sweet spot depends on your use case. For typical meetings under an hour, 50,
 
 Two separate caps apply depending on file type:
 
-- **`max_file_size_mb`** (default 300 MB) — applies to audio uploads. Protects storage from runaway audio.
-- **`max_audio_only_video_size_mb`** (default 4 × `max_file_size_mb`, ≈ 1200 MB) — applies to **any** video file regardless of whether the video stream will be kept. Video files are typically much larger than the audio they contain, so they get their own (larger) ceiling.
+- **`max_file_size_mb`** (default 250 MB) — applies to audio uploads. Protects storage from runaway audio.
+- **`max_audio_only_video_size_mb`** (default 4 × `max_file_size_mb`, ≈ 1000 MB) — applies to **any** video file regardless of whether the video stream will be kept. Video files are typically much larger than the audio they contain, so they get their own (larger) ceiling.
 
 When chunking is enabled (`ENABLE_CHUNKING=true`, the default), the upload route lets files through above these caps and chunks them on the server for the ASR call. An upload larger than the higher of the two caps is refused in either case. When chunking is off, the caps are enforced strictly. Files whose **extracted audio** still exceeds `max_file_size_mb` are rejected with a clear error when chunking is off; with chunking on, the chunking pipeline handles them.
 
@@ -32,6 +32,24 @@ The "Keep audio only" toggle on the upload form determines whether the video str
 Raising these limits allows longer recordings but requires careful consideration. Larger files take longer to upload, consume more storage, and might timeout during processing. Your server needs enough memory to handle these files, and your storage must accommodate them. Network timeouts, browser limitations, and user patience all factor into what's practical.
 
 If users frequently hit the limit, consider whether they really need single recordings that long. Often, splitting long sessions into logical segments produces better results - easier to review, faster to process, and more focused summaries.
+
+## Recording attachments
+
+Owners can attach files, such as slides or an agenda, to their recordings. The files are listed in the Notes tab of a recording (see [Files](../user-guide/transcripts.md#files)). Attachments are off on a new installation. To turn them on, open **Admin → System Settings**, edit `enable_attachments` and save it as on, or set `ENABLE_ATTACHMENTS=true` in `.env`.
+
+These settings take effect without a restart. The environment variable sets the default until an override is saved in System Settings.
+
+| Setting | Environment variable | Default | Effect |
+|---|---|---|---|
+| `enable_attachments` | `ENABLE_ATTACHMENTS` | `false` | Owners can attach files to recordings, and everyone with access to a recording inside Speakr can download them. While this setting is off, the recording page has no file controls, existing files are kept and hidden, and uploads and downloads are blocked. An owner can still delete a stored file through the API. |
+| `max_attachment_size_mb` | `MAX_ATTACHMENT_SIZE_MB` | `10` | Positive whole MB per file (1 MB = 1,048,576 bytes). A lower limit applies to new uploads only. Allow room for multipart form data in the request limit of the reverse proxy. |
+| `max_attachments_per_recording` | `MAX_ATTACHMENTS_PER_RECORDING` | `20` | Positive whole number of files on one recording. An upload past the limit is refused with `409` and the code `too_many_attachments`. Files already attached are kept when the limit is lowered. |
+| `allowed_attachment_extensions` | `ALLOWED_ATTACHMENT_EXTENSIONS` | empty | Extensions a new file may have, such as `doc, docx, txt`. Commas, spaces, semicolons and new lines separate the entries, and empty pieces such as a trailing comma are ignored: `pdf docx`, `pdf; docx` and `.pdf, .docx,` are all saved as `pdf,docx`. Each entry is 1 to 16 letters or digits, with or without a leading dot, in any case. Empty allows every extension, including a file with no extension. A value of separators only is empty. A file is judged by the final extension of its cleaned name, ignoring case: `notes.PDF` matches `pdf`, and `report.pdf.exe` matches `exe`. Only the name is checked, not the content of the file. An entry that is not an extension, such as `*.pdf`, `tar.gz` or `../pdf`, is never dropped. In System Settings the save is refused and the error names the invalid entries. In `.env` such a value is not empty: every new upload is refused until it is corrected, a warning in the log at startup names the invalid entries, and System Settings still shows that text. A list saved in System Settings applies in place of the `.env` value. Files already attached stay downloadable and deletable when the list changes. Merging recordings moves those files without checking the list again. |
+| `allow_public_attachments` | `ALLOW_PUBLIC_ATTACHMENTS` | `true` | Owners may include files on individual [public links](../user-guide/sharing.md#creating-a-share-link). New links and links from before the upgrade exclude files by default. A link that includes files also includes files attached later. This setting has an effect only while `enable_attachments` is on. |
+
+While `enable_attachments` or `allow_public_attachments` is off, file downloads on existing public links are blocked. The choice saved on each link applies again when the setting is turned back on. Stored files still count toward the [storage quota](user-management.md) of the owner while attachments are off.
+
+When recordings are merged and the originals are deleted, the files of the originals are moved to the merged recording.
 
 ## ASR Timeout Settings
 
@@ -60,6 +78,18 @@ To find out which path a transcription took, see [WhisperX Asynchronous Jobs](..
 - The stage reported by the service is part of the job queue status. A progress fraction is stored on the processing job, as `progress_done` out of a `progress_total` of 100, only when the service does not mark it as estimated (`fraction_estimated`). An estimated fraction is written to the log and is not shown. See [Progress and Stage](../advanced/job-queue-system.md#6-progress-and-stage).
 - When a running transcription is canceled in the processing queue, the remote job is deleted from the service.
 
+## Automatic Transcript Corrections
+
+Each user can keep a list of replacement rules under **Account > Prompt options > Automatic transcript corrections**. The rules of the recording owner are applied to a transcript after transcription and before the transcript is saved. The [user guide](../user-guide/settings.md#automatic-transcript-corrections) describes the rules.
+
+The `transcript_corrections` setting is on by default. Its variable in `.env` is `TRANSCRIPT_CORRECTIONS`. With the setting off:
+
+- The section is not shown on the account page.
+- The saved rules of every account are kept and are not applied.
+- A rule list sent with the account form is ignored.
+
+Turning the setting off does not change a transcript that was corrected earlier.
+
 ## Login Lock
 
 Wrong passwords on the sign-in page are counted for each account and client address. After `login_max_failed_attempts` wrong passwords (default `5`) from one address for one account, password sign-in for that account from that address is refused for `login_lockout_minutes` (default `15`), even with the correct password. Sign-ins from other addresses are not affected: the owner can still sign in from elsewhere, and an account cannot be locked for everyone by repeated guesses from one address. To turn the lock off, set `login_max_failed_attempts` to `0`.
@@ -70,7 +100,7 @@ Behind a reverse proxy, the client address is read from the proxy's `X-Forwarded
 
 ## Default Timezone
 
-Dates in generated titles (naming-template dates and default titles), in exported files and in the dates given to the AI are written in each user's timezone. A user's timezone is reported by their browser or chosen in Account → Preferences. The default timezone is used for users without one, for example accounts that only use the API or the watch folder. On a new installation it is UTC; if the `TIMEZONE` variable from earlier versions is set, its value is used as the initial default. Stored dates and API responses are always UTC.
+Dates in generated titles (naming-template dates and default titles), in exported files and in the dates given to the AI are written in each user's timezone. A user's timezone is reported by their browser or chosen in Account → Preferences. The default timezone is used for users without one, for example accounts that only use the API or the watch folder. It is set in the [User defaults](#user-defaults) panel. On a new installation it is UTC; if the `TIMEZONE` variable from earlier versions is set, its value is used as the initial default. Stored dates and API responses are always UTC.
 
 ## Recording Disclaimer
 
@@ -143,9 +173,41 @@ Like the disclaimers, the banner supports full markdown formatting, so you can i
 
 Leave this field empty to hide the banner completely.
 
+## User defaults
+
+The **User defaults** panel lists the settings that every new account starts with. Each one has the control of the Account page. Users can change these settings afterwards.
+
+| Default | Setting | Values | Built-in value |
+|---|---|---|---|
+| Interface theme | `default_ui_theme` | `default`, `classic`, `workspace`, `focus`, `desk`, `cards` | `cards` |
+| Color scheme | `default_color_scheme` | `blue`, `emerald`, `purple`, `rose`, `amber`, `teal` | `emerald` |
+| Player position | `default_audio_player_position` | `top`, `bottom` | `top` |
+| Interface language | `default_ui_language` | a shipped language, such as `en` or `de` | `en` |
+| Transcription language | `default_transcription_language` | `auto` or a language code | `auto` |
+| Language for summaries, chat and translations | `default_output_language` | `auto` or an English language name, such as `German` | `auto` |
+| Timezone | `default_timezone_mode` | `auto` (the zone of the user's browser), `fixed` (the default timezone) | `auto` |
+| Default timezone | `default_timezone` | an IANA zone | `UTC` |
+| Automatic summaries | `default_auto_summarization` | on, off | on |
+| Automatic speaker labelling | `default_auto_speaker_labelling` | on, off | off |
+| Event extraction | `default_extract_events` | on, off | off |
+
+The defaults are written on an account when it is created: by registration, by an administrator, by a first SSO sign-in and by the admin account from `.env`.
+
+**Existing accounts.** When you change a default and some accounts still have the previous default, their number is shown and you are asked whether to apply the change to them. With **Apply to N accounts**, only those accounts are updated. An account with any other value was changed by its user and stays as it is. The same holds for an account whose user changed the setting and later went back to the default value; such changes are recorded from this version on. With **New accounts only**, the default is saved and no account changes. With **Cancel**, the default stays as it was. Without such accounts, the default is saved without a question.
+
+An account from before a setting existed has no stored value. It counts as having the previous default only when the missing value means that default: the standard theme, the blue color scheme, the player at the bottom, English, automatic language detection, the automatic timezone, summaries on, speaker labelling off and event extraction off.
+
+**Timezone.** With `fixed`, new accounts get the default timezone as a fixed zone. With `auto`, the zone of each user's browser is saved as the user visits, and the default timezone is used only for accounts without a zone (see [Default Timezone](#default-timezone)).
+
+**Automatic summaries** has no effect while `disable_auto_summarization` is on. **Automatic speaker labelling** needs a transcription service with voice profiles or contextual labelling.
+
+Each change is recorded in the [audit log](audit-log.md) with the old and the new default and the number of accounts updated.
+
+**API.** With `POST /admin/settings`, a default is saved as before and no existing account changes. With `"apply_to_existing": true` in the body, the accounts on the previous default are updated in the same request, and the response has `users_updated`. `GET /admin/user-defaults/<setting>/accounts` returns the number of accounts on the current default.
+
 ## Default look for new accounts
 
-With the **default_ui_theme** and **default_color_scheme** settings, you choose the interface theme and the color scheme of every account created afterwards: by registration, by an administrator, by a first SSO sign-in and by the admin account from `.env`. Without a saved value, new accounts start with the **Cards** theme and the **Forest Emerald** color scheme.
+The **Interface theme** and **Color scheme** defaults (`default_ui_theme`, `default_color_scheme`) are set in the [User defaults](#user-defaults) panel. Without a saved value, new accounts start with the **Cards** theme and the **Forest Emerald** color scheme.
 
 | Setting | Values | Default |
 |---|---|---|
@@ -154,17 +216,17 @@ With the **default_ui_theme** and **default_color_scheme** settings, you choose 
 
 `default` is the standard theme, and `emerald` is the color scheme shown as Forest Emerald. A value outside the list is refused on this page. In `.env`, a value outside the list is replaced by `default` or `blue`, and a warning is written to the log.
 
-Existing accounts keep their theme and color scheme. Users who never picked a theme keep the standard theme with the blue color scheme, or the look they picked in a browser before themes were saved with the account. Users change both in Account settings.
+Existing accounts keep their theme and color scheme unless you apply a changed default to them. Users who never picked a theme keep the standard theme with the blue color scheme, or the look they picked in a browser before themes were saved with the account. Users change both in Account settings.
 
 On the sign-in, registration and password reset pages, and on recordings shared with a public link, the same defaults are shown in a browser with no theme or color scheme saved. In a browser where a theme or color scheme was picked before, that choice stays. After sign-in, the account's own theme and color scheme apply, and the defaults for new accounts are not used.
 
 ## Audio player position for new accounts
 
-With the **default_audio_player_position** setting, you choose where the audio player sits on a recording's page for every account created afterwards. The value is `top` (under the title) or `bottom` (under the transcript and summary). Without a saved value, new accounts get `top`.
+With the **Player position** default (`default_audio_player_position`) in the [User defaults](#user-defaults) panel, you choose where the audio player sits on a recording's page for every account created afterwards. The value is `top` (under the title) or `bottom` (under the transcript and summary). Without a saved value, new accounts get `top`.
 
 A value outside the list is refused on this page. In `.env`, a value outside the list is replaced by `bottom`, and a warning is written to the log.
 
-Existing accounts keep their position. Users who never picked a position keep the player at the bottom. Users change it under **Account → Preferences → Player position**.
+Existing accounts keep their position unless you apply a changed default to them. Users who never picked a position keep the player at the bottom. Users change it under **Account → Preferences → Player position**.
 
 ## Who Can Create Groups
 
@@ -195,11 +257,14 @@ The settings in this section were added for deployments with regulated data. The
 | Setting | Variable in `.env` | Default | Effect |
 |---|---|---|---|
 | `session_idle_timeout_minutes` | `SESSION_IDLE_TIMEOUT_MINUTES` | `0` | Minutes without a request after which the user of a browser session must sign in again. `0`: no idle timeout. |
-| `api_query_tokens_enabled` | `API_QUERY_TOKENS_ENABLED` | `true` | `false`: an API token in the `?token=` query parameter is refused on every method. |
+| `sign_out_everywhere` | `SIGN_OUT_EVERYWHERE` | `default_off` | Whether signing out ends the sessions of the account in every browser. `default_off`: each user chooses, off until turned on. `default_on`: each user chooses, on until turned off. `always`: on for every account. See [Signing out of all browsers](#signing-out-of-all-browsers). |
+| `api_query_tokens_enabled` | `API_QUERY_TOKENS_ENABLED` | `false` | `false`: an API token in the `?token=` query parameter is refused on every method. `true`: it is accepted on `GET` and `HEAD` requests. |
 | `webhook_delivery_retention_days` | `WEBHOOK_DELIVERY_RETENTION_DAYS` | `30` | Days after which a webhook delivery record is removed. `0`: the records are kept without limit. |
 | `webhook_omit_titles` | `WEBHOOK_OMIT_TITLES` | `false` | `true`: the recording title and the original file name are left out of webhook payloads. |
 | `auto_export_delete_with_recording` | `AUTO_EXPORT_DELETE_WITH_RECORDING` | `false` | `true`: the automatically exported file is deleted together with its recording. |
 | `incognito_temp_max_age_hours` | `INCOGNITO_TEMP_MAX_AGE_HOURS` | `6` | Hours after the last write at which a leftover temporary file of an incognito request is removed. |
+| `disable_browser_recording` | `DISABLE_BROWSER_RECORDING` | `false` | `true`: recording in the browser is disabled. The "Record" tab of the new-recording dialog is hidden, and the microphone and screen capture are blocked in the browser with `Permissions-Policy: microphone=(), display-capture=()`. New recorder sessions are refused with 403 `browser_recording_disabled`, and no upload is exempt from the storage quota as an in-app recording. A recording left unfinished before the setting was turned on can still be saved or discarded. Uploads and meeting bots are unaffected. |
+| `replay_duplicate_uploads` | `REPLAY_DUPLICATE_UPLOADS` | `false` | `true`: an upload of a file the same user already has is answered with the existing recording, and the file is not stored again. The user can still store a copy with "Upload as a new copy" in the processing queue, or with `allow_duplicate=true` through the API. An earlier recording that failed, is archived or has no audio is not reused, and neither is one made with other transcription options. `false`: the file is stored again as a new recording and marked "Duplicate file". Files from the watch folder and meeting bot recordings are always stored. See [Duplicate uploads](../user-guide/api-reference.md#upload-recording). |
 | `audit_log_enabled` | `AUDIT_LOG_ENABLED` | `true` | `false`: no event is recorded in the audit log, except changes of the audit log settings and the reading, export and pruning of the log. |
 | `audit_log_retention_days` | `AUDIT_LOG_RETENTION_DAYS` | `365` | Days after which a row of the audit log is removed. `0`: the rows are kept without limit. |
 | `audit_log_store_ip` | `AUDIT_LOG_STORE_IP` | `full` | `full`, `truncated` (the `/24` network of an IPv4 address, the `/48` network of an IPv6 address) or `off`. |
@@ -220,16 +285,56 @@ With `session_idle_timeout_minutes` above `0`, the time of the last request is k
 - The "Remember me" cookie is not accepted while a timeout is set, and it is removed at the next request.
 - No request is sent during a recording that is held in the browser (an incognito recording, or any recording with server-side chunks turned off). The value must be longer than the longest expected recording. Otherwise the upload at the end is answered with `401`, and an incognito recording, which is held in the memory of that tab only, is lost when the user signs in again in the same tab.
 
+### Signing out of all browsers
+
+By default, signing out ends the session of the current browser only, and its "Remember me" cookie is removed. The setting `sign_out_everywhere` determines whether the sessions of the account in every other browser end at the same time:
+
+| Value | Shown in System settings as | Effect |
+|---|---|---|
+| `default_off` (default) | Users choose, off by default | Each user can turn on **Sign out of all browsers when I sign out** in the account settings. |
+| `default_on` | Users choose, on by default | The switch is on until the user turns it off. |
+| `always` | Always on for everyone | The switch is shown on and cannot be changed. A choice saved earlier is kept and applies again when the setting is changed back. |
+
+The following rules apply:
+
+- A user who has never changed the switch follows the setting, also after the setting is changed.
+- Accounts that sign in with a password, through SSO or through LDAP are treated in the same way. The session at the SSO provider is not ended.
+- When all sessions end, a copy of a session cookie or of a "Remember me" cookie is no longer accepted either.
+- API tokens are not affected, and neither are the mobile app and other clients that use one. A sign-out request with an API token does not end any browser session.
+- The end of a session through the idle timeout is not a sign-out and does not end the sessions in other browsers.
+- A change of the switch is recorded in the [audit log](audit-log.md) as `auth.sign_out_everywhere.changed`.
+
+!!! note "Recordings that are running in another browser"
+    The session of the other browser ends without a question there. The recording continues in the open page, and its audio is kept in that browser until the user signs in there again with the same account.
+
+    - **The page stayed open.** After **Stop** and **Upload**, the recording is uploaded once the user has signed in again in that browser and has opened Speakr. This also applies when recordings are sent to the server in parts while they run (`ENABLE_SERVER_RECORDING_CHUNKS=true`).
+    - **The page was reloaded or closed during the recording.** The recording is offered for recovery after the sign-in. The audio since the last save is missing. A running recording is saved at the interval set by `RECORDING_CHUNK_SECONDS` (default `5`).
+    - **Incognito recording.** The audio is held in the memory of the tab only and is lost when the page is reloaded or closed.
+
+    Recordings that wait for their upload in another browser, such as those made on the offline recorder, are kept there. They are uploaded after the next sign-in with the same account, and deleted when another account signs in on that browser.
+
 ### Tokens in the query parameter
 
-The `?token=` query parameter is deprecated, because a URL with a token is recorded in proxy logs and in the browser history. By default the parameter is still accepted on `GET` and `HEAD` requests with a full-access token. With `api_query_tokens_enabled` set to `false`, a request that carries its token only in the query parameter is answered with `401` and the code `query_token_disabled`, on every method. Tokens in the `Authorization: Bearer`, `X-API-Token` and `API-Token` headers are accepted as before.
+The `?token=` query parameter is deprecated, because a URL with a token is recorded in proxy logs and in the browser history. It is off by default, also on an installation upgraded from v0.11.4 or earlier, unless a value was saved for `api_query_tokens_enabled` on this page. A request that carries its token only in the query parameter is answered with `401` and the code `query_token_disabled`, on every method. Tokens in the `Authorization: Bearer`, `X-API-Token` and `API-Token` headers are accepted as before.
+
+With `api_query_tokens_enabled` set to `true`, the parameter is accepted on `GET` and `HEAD` requests with a full-access token, and each response has the header `Deprecation: true`. The setting is meant for the time needed to change older clients.
 
 Requests that cannot carry a header are affected as follows:
 
 - The web interface is not affected. Its audio and video players are authenticated by the session cookie.
 - Public links are not affected. The page and the audio of a public link are addressed by the id of the link.
 - The ASR Voice Recorder integration is not affected. Its token is sent in the `secret` field of the upload form.
-- A client that plays `GET /api/v1/recordings/{id}/audio?token=...` in a media element must be changed before the setting is turned off. The audio is then requested with a header, for example with `fetch`, and played from the downloaded data, or a player with support for request headers is used.
+- A client that plays `GET /api/v1/recordings/{id}/audio?token=...` in a media element must be changed, or the setting must be turned on until it is changed. The audio is then requested with a header, for example with `fetch`, and played from the downloaded data, or a player with support for request headers is used.
+
+### Voice identification through the API
+
+`enable_voice_identify` (`ENABLE_VOICE_IDENTIFY`) is off by default. While it is on, an API client can send voice embeddings to `POST /api/v1/speakers/identify` and receives, for each embedding, the name of the saved speaker whose voice profile matches (see [Identify Voices](../user-guide/api-reference.md#identify-voices)). Voice profiles are biometric data, so three things are required together:
+
+- this setting is on;
+- the account has the permission **Can identify voices through the API** in its user edit dialog (see [User Management](user-management.md)), which is off for every account by default;
+- the API token names the `voice` scope. A full-access token does not include it, no existing token gains it, and an SSO access token never has it.
+
+Turning the setting or the permission off stops the tokens that already exist. Voice profiles are never returned by an endpoint, and the answer has no similarity score. Only the speakers of the account that owns the token are compared. Submitted embeddings are not stored or logged; each request is recorded in the [audit log](audit-log.md) as `voice.identified` with the id of the token and the number of embeddings. Each token may send 20 requests per minute (`API_TOKEN_RATE_LIMIT_VOICE`), each with at most 16 embeddings.
 
 ### Webhook delivery records
 
@@ -245,7 +350,7 @@ Each incognito request has a folder of its own under `INCOGNITO_TEMP_DIR` (a var
 
 ## What's New After Updates
 
-After an update, each user sees a short list of the release's new features once, the next time they open Speakr. The list is closed with **Got it** and is not shown again on any of the user's devices. Accounts created after the update do not see it for that release.
+After an update, each user sees a short list of the release's new features once, the next time they open Speakr. The list is closed with **Got it** and is not shown again on any of the user's devices. Accounts created after the update do not see it for that release. Changes for administrators and for the API are described only in the [release notes](https://github.com/murtaza-nasir/speakr/releases).
 
 A user who missed several updates sees the lists of all releases since their last visit, newest first, up to five releases.
 
@@ -273,46 +378,85 @@ The settings below can be set on this page or in `.env`. Until an admin saves a 
 
 | Setting | Variable in `.env` |
 |---|---|
+| `allow_public_attachments` | `ALLOW_PUBLIC_ATTACHMENTS` |
 | `allow_registration` | `ALLOW_REGISTRATION` |
+| `allowed_attachment_extensions` | `ALLOWED_ATTACHMENT_EXTENSIONS` |
 | `api_query_tokens_enabled` | `API_QUERY_TOKENS_ENABLED` |
 | `asr_async_jobs` | `ASR_ASYNC_JOBS` |
+| `asr_timeout_seconds` | `ASR_TIMEOUT` |
 | `audit_log_enabled` | `AUDIT_LOG_ENABLED` |
 | `audit_log_record_views` | `AUDIT_LOG_RECORD_VIEWS` |
 | `audit_log_retention_days` | `AUDIT_LOG_RETENTION_DAYS` |
 | `audit_log_store_ip` | `AUDIT_LOG_STORE_IP` |
 | `auto_export_delete_with_recording` | `AUTO_EXPORT_DELETE_WITH_RECORDING` |
 | `default_audio_player_position` | `DEFAULT_AUDIO_PLAYER_POSITION` |
+| `default_auto_speaker_labelling` | `DEFAULT_AUTO_SPEAKER_LABELLING` |
+| `default_auto_summarization` | `DEFAULT_AUTO_SUMMARIZATION` |
 | `default_color_scheme` | `DEFAULT_COLOR_SCHEME` |
+| `default_extract_events` | `DEFAULT_EXTRACT_EVENTS` |
+| `default_output_language` | `DEFAULT_OUTPUT_LANGUAGE` |
+| `default_timezone_mode` | `DEFAULT_TIMEZONE_MODE` |
+| `default_transcription_language` | `DEFAULT_TRANSCRIPTION_LANGUAGE` |
+| `default_ui_language` | `DEFAULT_UI_LANGUAGE` |
 | `default_ui_theme` | `DEFAULT_UI_THEME` |
 | `deletion_mode` | `DELETION_MODE` |
+| `disable_browser_recording` | `DISABLE_BROWSER_RECORDING` |
+| `enable_attachments` | `ENABLE_ATTACHMENTS` |
 | `enable_auto_deletion` | `ENABLE_AUTO_DELETION` |
 | `enable_email_verification` | `ENABLE_EMAIL_VERIFICATION` |
 | `enable_incognito_mode` | `ENABLE_INCOGNITO_MODE` |
 | `enable_internal_sharing` | `ENABLE_INTERNAL_SHARING` |
 | `enable_public_sharing` | `ENABLE_PUBLIC_SHARING` |
+| `enable_stream_options` | `ENABLE_STREAM_OPTIONS` |
+| `enable_voice_identify` | `ENABLE_VOICE_IDENTIFY` |
+| `firefox_direct_pages` | `FIREFOX_DIRECT_PAGES` |
+| `fold_system_messages` | `FOLD_SYSTEM_MESSAGES` |
 | `global_retention_days` | `GLOBAL_RETENTION_DAYS` |
 | `help_center_label` | `HELP_CENTER_LABEL` |
 | `help_center_url` | `HELP_CENTER_URL` |
 | `incognito_mode_default` | `INCOGNITO_MODE_DEFAULT` |
 | `incognito_temp_max_age_hours` | `INCOGNITO_TEMP_MAX_AGE_HOURS` |
+| `job_failed_retention_hours` | `JOB_FAILED_RETENTION_HOURS` |
+| `llm_connect_timeout` | `LLM_CONNECT_TIMEOUT` |
+| `llm_max_retries` | `LLM_MAX_RETRIES` |
+| `llm_request_timeout` | `LLM_REQUEST_TIMEOUT` |
+| `llm_write_timeout` | `LLM_WRITE_TIMEOUT` |
+| `local_speaker_embeddings` | `LOCAL_SPEAKER_EMBEDDINGS` |
+| `match_speakers_across_chunks` | `MATCH_SPEAKERS_ACROSS_CHUNKS` |
+| `max_attachment_size_mb` | `MAX_ATTACHMENT_SIZE_MB` |
+| `max_attachments_per_recording` | `MAX_ATTACHMENTS_PER_RECORDING` |
 | `max_concurrent_uploads` | `MAX_CONCURRENT_UPLOADS` |
+| `meeting_bot_default_name` | `MEETING_BOT_DEFAULT_NAME` |
+| `meeting_bot_image` | `MEETING_BOT_IMAGE` |
+| `meeting_bot_max_concurrent` | `MEETING_BOT_MAX_CONCURRENT` |
+| `meeting_bot_max_minutes` | `MEETING_BOT_MAX_MINUTES` |
+| `meeting_bot_max_per_user` | `MEETING_BOT_MAX_PER_USER` |
+| `meeting_bot_shared_recording` | `MEETING_BOT_SHARED_RECORDING` |
+| `prefix_cache_optimized_prompts` | `PREFIX_CACHE_OPTIMIZED_PROMPTS` |
 | `recording_tombstone_days` | `RECORDING_TOMBSTONE_DAYS` |
 | `registration_allowed_domains` | `REGISTRATION_ALLOWED_DOMAINS` |
+| `replay_duplicate_uploads` | `REPLAY_DUPLICATE_UPLOADS` |
 | `require_email_verification` | `REQUIRE_EMAIL_VERIFICATION` |
 | `session_idle_timeout_minutes` | `SESSION_IDLE_TIMEOUT_MINUTES` |
 | `show_usernames_in_ui` | `SHOW_USERNAMES_IN_UI` |
+| `sign_out_everywhere` | `SIGN_OUT_EVERYWHERE` |
 | `sso_api_allowed_clients` | `SSO_API_ALLOWED_CLIENTS` |
 | `sso_api_client_names` | `SSO_API_CLIENT_NAMES` |
 | `sso_api_client_scopes` | `SSO_API_CLIENT_SCOPES` |
 | `sso_api_exchange_clients` | `SSO_API_EXCHANGE_CLIENTS` |
 | `sso_api_scopes` | `SSO_API_SCOPES` |
+| `sso_api_subject_claim` | `SSO_API_SUBJECT_CLAIM` |
 | `sso_api_tokens_enabled` | `SSO_API_TOKENS_ENABLED` |
+| `text_model_cache_breakpoints` | `TEXT_MODEL_CACHE_BREAKPOINTS` |
+| `transcript_corrections` | `TRANSCRIPT_CORRECTIONS` |
 | `user_search_scope` | `USER_SEARCH_SCOPE` |
 | `users_can_delete` | `USERS_CAN_DELETE` |
 | `video_passthrough_asr` | `VIDEO_PASSTHROUGH_ASR` |
 | `video_retention` | `VIDEO_RETENTION` |
 | `webhook_delivery_retention_days` | `WEBHOOK_DELIVERY_RETENTION_DAYS` |
 | `webhook_omit_titles` | `WEBHOOK_OMIT_TITLES` |
+
+A switch reads `true`, `1` or `yes` in any case as on, in `.env` and on this page alike. Any other value is off, an empty one included: `ALLOW_REGISTRATION=` keeps registration closed. A variable that is not in `.env` at all gives the built-in default.
 
 ## Environment Variable Configuration
 
@@ -330,11 +474,13 @@ Beyond the UI-configurable settings above, several environment variables in your
 
 **DEFAULT_AUDIO_PLAYER_POSITION**: Audio player position on a recording's page for new accounts. One of `top` or `bottom`. Default: `top`. See [Audio player position for new accounts](#audio-player-position-for-new-accounts).
 
+**DEFAULT_UI_LANGUAGE**, **DEFAULT_TRANSCRIPTION_LANGUAGE**, **DEFAULT_OUTPUT_LANGUAGE**, **DEFAULT_TIMEZONE_MODE**, **DEFAULT_AUTO_SUMMARIZATION**, **DEFAULT_AUTO_SPEAKER_LABELLING**, **DEFAULT_EXTRACT_EVENTS**: The other defaults for new accounts, with the values listed under [User defaults](#user-defaults). The switches take `true` or `false`. A value outside the list is replaced by the built-in value, and a warning is written to the log.
+
 ### Collaboration & Sharing
 
 **ENABLE_INTERNAL_SHARING**: Controls user-to-user sharing capabilities. Set to `true` to enable internal sharing features, allowing users to share recordings with specific colleagues. Required for group functionality. Default: `false`.
 
-**SHOW_USERNAMES_IN_UI**: Controls whether the owner's username is displayed on recordings shared with a user. Default: `false`. While `USER_SEARCH_SCOPE` is not set, it also sets who users can find when sharing: `everyone` when `true`, `exact` when `false`.
+**SHOW_USERNAMES_IN_UI**: Controls whether the owner's username is displayed on recordings shared with a user. While the value is `false`, a recipient also cannot see the usernames of the other recipients. The owner of a recording always sees the usernames of its recipients, and a person who shares a recording onward always sees the usernames of the people they added. Default: `false`. While `USER_SEARCH_SCOPE` is not set, it also sets who users can find when sharing: `everyone` when `true`, `exact` when `false`.
 
 **USER_SEARCH_SCOPE**: Who a user can find in the share window by typing part of a username. One of `everyone`, `groups` (only people in one of the user's groups) or `exact` (the full username or the full email address is needed). Default: follows `SHOW_USERNAMES_IN_UI`. See [Who Users Can Find](#who-users-can-find).
 
@@ -348,9 +494,9 @@ Beyond the UI-configurable settings above, several environment variables in your
 
 **ENABLE_AUTO_DELETION**: Enables the automated retention system. When `true`, recordings older than the retention period are automatically processed for deletion. Default: `false`.
 
-**DEFAULT_RETENTION_DAYS**: Global retention period in days for recordings without tag-specific retention. Set to `0` to disable auto-deletion. Tag-level retention policies can override this default. Default: `0` (disabled).
+**GLOBAL_RETENTION_DAYS**: Global retention period in days for recordings without tag-specific retention. Set to `0` to disable auto-deletion. Tag-level retention policies can override this default. Default: `0` (disabled).
 
-**DELETION_MODE**: Controls what gets deleted: `audio_only` removes audio files but preserves transcriptions and metadata, while `full_recording` removes everything. Audio-only mode maintains searchable records while saving storage space. Default: `audio_only`.
+**DELETION_MODE**: Controls what gets deleted. The default, `full_recording`, removes everything. `audio_only` removes audio files but preserves transcriptions and metadata, so a searchable record remains while storage space is saved.
 
 For detailed retention configuration, see the [Retention & Auto-Deletion](retention.md) guide.
 
@@ -368,7 +514,17 @@ Speakr uses separate job queues for transcription and summarization to prevent s
 
 **JOB_MAX_RETRIES**: How many times a failed job will be retried before being marked as failed. Default: `3`.
 
+**DB_POOL_SIZE**, **DB_MAX_OVERFLOW**, **DB_POOL_TIMEOUT**: The database connection pool of each gunicorn worker process. Each request thread and each job worker thread holds a connection while it works, and the process that owns the job queue runs both. `DB_POOL_SIZE` connections are kept open, up to `DB_MAX_OVERFLOW` more are opened when needed, and a thread that finds none free waits `DB_POOL_TIMEOUT` seconds before its request fails. The defaults are `10` kept open, an overflow that brings the total to the 8 request threads plus the job workers plus 6 (at least `10`; `11` with the default workers), and `30` seconds. Raise them when the log shows `QueuePool limit ... reached`. With PostgreSQL, the total over all processes (three in the image) must stay below the server's `max_connections`.
+
+**DISABLE_TRANSCRIPT_UNICODE_REWRITE**: Set to `true` to skip the one-time rewrite that stores older transcripts without `\u` escapes, so non-Latin words are found by search. Default: `false`.
+
+**TRANSCRIPT_UNICODE_REWRITE_DELAY_SECONDS**: Seconds after startup before that rewrite starts. Default: `30`.
+
 In each queue, users take turns: every user with a waiting job gets one job started before anyone gets a second, whatever order the files were uploaded in.
+
+**job_failed_retention_hours** (`JOB_FAILED_RETENTION_HOURS`): Hours a failed job is kept for the [Jobs](jobs.md) tab after it ended. Default: `168` (seven days). Completed jobs are kept for seven days. With `0`, failed jobs are kept until they are cleared. The cleanup is run once a day. The value can be changed on the settings page while Speakr runs.
+
+The queues, their workers and every waiting, running or failed job can be watched on the [Jobs](jobs.md) tab of the admin page.
 
 Jobs are persisted to the database and survive application restarts. If Speakr restarts while jobs are processing, they automatically resume from where they left off.
 
@@ -380,15 +536,33 @@ If the process that owns the background work is recycled or killed, the replacem
 
 ### Folders Feature
 
-**ENABLE_FOLDERS**: Enable the folders organization feature. When `true`, users can create folders to organize recordings with per-folder custom prompts and ASR settings. Default: `false`.
+**`enable_folders`** (System Settings): Enable the folders organization feature. When `true` in System Settings, users can create folders to organize recordings with per-folder custom prompts and ASR settings. Default: `false`.
 
 ### Security & Session Cookies
 
-**SESSION_COOKIE_SECURE**: When `true`, the session cookie is sent only over HTTPS. Set this to `true` for any production deployment behind TLS (Nginx Proxy Manager, Caddy, Traefik with a real certificate). Default: `false`, so http://localhost and bare-LAN deployments keep working out of the box. If you turn this on and reach the instance over plain HTTP, the browser will silently drop the cookie and you'll be unable to log in.
+**SESSION_COOKIE_SECURE**: When `true`, the session cookie is sent only over HTTPS. Set this to `true` for any production deployment behind TLS (Nginx Proxy Manager, Caddy, Traefik with a real certificate). Default: `true` when `APP_BASE_URL` is an https address, otherwise `false`, so that sign-in is possible on http://localhost and in a LAN without TLS. With `true`, sign-in over plain HTTP is not possible.
 
 **REMEMBER_COOKIE_DAYS**: How long a sign-in with "Remember me" lasts, in days from the sign-in. The option is on the sign-in page for password and SSO sign-ins; without it, the sign-in ends when the browser is closed. The cookie follows `SESSION_COOKIE_SECURE` and is `SameSite=Lax`. Default: `30`.
 
-When a password is changed, reset by email, or set by an administrator, the account is signed out of every browser. The browser in which the password was changed stays signed in. Sign-ins made before v0.10.15 remain valid until the account's password is next set.
+When a password is changed, reset by email, or set by an administrator, the account is signed out of every browser. The browser in which the password was changed stays signed in. API tokens are also revoked when a password is reset by email or set by an administrator for another account; for a normal password change, select **Also revoke all API tokens**. Webhooks are not changed. Sign-ins made before v0.10.15 remain valid until the account's password is next set.
+
+### Response compression
+
+**RESPONSE_COMPRESSION**: When `true`, text responses (HTML, CSS, JavaScript, JSON, SVG) of 500 bytes or more are compressed with gzip by the app for browsers that accept gzip. Set it to `false` behind a reverse proxy that compresses with brotli or zstd, or that rewrites response bodies; see [Using a Reverse Proxy for SSL](../getting-started/installation.md#using-a-reverse-proxy-for-ssl). Read at startup. Default: `true`.
+
+### Static file caching
+
+**STATIC_IMMUTABLE_CACHE**: When `true`, a static file that is requested with the running release in its address (`?v=<version>`) is answered with `Cache-Control: public, max-age=2592000, immutable`, so it is not requested again for 30 days. The header is set only in a built release (the JavaScript bundle is present and in use, the version is known, and the app is not in debug mode); a source checkout keeps revalidating every file. The service worker file, `manifest.json` and the offline recorder page are always revalidated. Set it to `false` when static files are patched or mounted without a version change. Read at startup. Default: `true`.
+
+### Firefox and private addresses
+
+**FIREFOX_DIRECT_PAGES** (setting `firefox_direct_pages`): When `true`, Firefox loads the pages of Speakr itself while it is online, and the service worker does not answer them. Default: `false`.
+
+Turn it on when all of the following apply: Speakr runs on a private address (a home or company network) behind HTTP/2, and its pages load incompletely in Firefox after a visit to a page on the public internet, for example the sign-in page of an SSO provider. The cause is the Local Network Access check of Firefox, which blocks these requests. The reverse proxy logs them with status 499.
+
+With this setting, the [offline recorder](../user-guide/pwa.md#service-worker) is not shown in Firefox when the device is online and only the server cannot be reached, for example away from home with a mobile connection. Leave it off when your users record in Firefox in this situation. Other browsers are not affected.
+
+A change applies in a browser after the next page load. The first page after the change can still be answered in the earlier way.
 
 ### Public Share Page Rendering
 
@@ -433,6 +607,68 @@ Default: `mp3`.
 
 **AUDIO_BITRATE**: Bitrate for lossy codecs (MP3, Opus). Common values: `64k`, `128k`, `192k`. Ignored for FLAC. Default: `128k`.
 
+### Secrets from files
+
+Each secret in the table below can be given in two ways: as the value of its variable, or as the path of a file in a second variable with the suffix `_FILE`. The file form is intended for Docker and Kubernetes secrets, which are mounted into the container as files, so that no key is written in `.env` or in the compose file.
+
+| Secret | File variable | Used for |
+|--------|---------------|----------|
+| `ADMIN_PASSWORD` | `ADMIN_PASSWORD_FILE` | Password of the first Site admin |
+| `TEXT_MODEL_API_KEY` | `TEXT_MODEL_API_KEY_FILE` | Text model |
+| `CHAT_MODEL_API_KEY` | `CHAT_MODEL_API_KEY_FILE` | Chat model |
+| `TRANSLATION_MODEL_API_KEY` | `TRANSLATION_MODEL_API_KEY_FILE` | Translation model |
+| `TRANSCRIPTION_API_KEY` | `TRANSCRIPTION_API_KEY_FILE` | Shared key of the transcription connectors |
+| `ASR_API_KEY` | `ASR_API_KEY_FILE` | Transcription service at `ASR_BASE_URL` (WhisperX and other ASR endpoints, FunASR) |
+| `TENCENT_SECRET_KEY` | `TENCENT_SECRET_KEY_FILE` | Tencent Cloud ASR |
+| `EMBEDDING_API_KEY` | `EMBEDDING_API_KEY_FILE` | Embedding endpoint |
+| `SMTP_PASSWORD` | `SMTP_PASSWORD_FILE` | Outgoing mail |
+| `SSO_CLIENT_SECRET` | `SSO_CLIENT_SECRET_FILE` | OIDC client |
+| `LDAP_BIND_PASSWORD` | `LDAP_BIND_PASSWORD_FILE` | Service account of the LDAP directory |
+| `S3_ACCESS_KEY_ID` | `S3_ACCESS_KEY_ID_FILE` | S3-compatible storage |
+| `S3_SECRET_ACCESS_KEY` | `S3_SECRET_ACCESS_KEY_FILE` | S3-compatible storage |
+| `S3_SESSION_TOKEN` | `S3_SESSION_TOKEN_FILE` | S3-compatible storage |
+| `MEETING_BOT_API_KEY` | `MEETING_BOT_API_KEY_FILE` | Meeting-bot service |
+| `MEETING_BOT_WEBHOOK_SECRET` | `MEETING_BOT_WEBHOOK_SECRET_FILE` | Signature of the meeting-bot webhooks |
+| `MS_CALENDAR_CLIENT_SECRET` | `MS_CALENDAR_CLIENT_SECRET_FILE` | Microsoft app registration of the meeting calendar |
+
+The rules are the same for every row:
+
+- A non-empty `NAME` takes precedence. `NAME_FILE` is used only when `NAME` is unset or empty.
+- The file is expected in UTF-8. The secret is the first line that is neither blank nor a comment starting with `#`, without surrounding whitespace. A byte-order mark at the start of the file is ignored. A secret that begins with `#` or that needs leading or trailing spaces can only be given through `NAME`.
+- A file that is missing, unreadable, not UTF-8 or without a value at startup is a configuration error. The variable is named in the log, and the start is refused. The path and the content of the file are never written to the log.
+- A file that becomes unreadable while the app is running is reported once as a warning, and the secret is treated as unset until the file can be read again.
+- Some secrets are read once at startup (the S3 credentials, the embedding key, the OIDC client secret, the transcription connector of the environment). The container is to be recreated after a secret file is replaced.
+- A secret from a file is masked in the admin pages and in API output exactly like a secret from `.env`, and it is not copied into the database.
+
+`SECRET_KEY_FILE` is not part of this table. It is the path where the generated session key is stored, and that file is created when it is missing.
+
+A compose file with two secrets:
+
+```yaml
+services:
+  app:
+    image: learnedmachine/speakr:latest
+    env_file:
+      - .env
+    environment:
+      TEXT_MODEL_API_KEY_FILE: /run/secrets/text_model_api_key
+      TRANSCRIPTION_API_KEY_FILE: /run/secrets/transcription_api_key
+    secrets:
+      - text_model_api_key
+      - transcription_api_key
+    volumes:
+      - ./uploads:/data/uploads
+      - ./instance:/data/instance
+
+secrets:
+  text_model_api_key:
+    file: ./secrets/text_model_api_key.txt
+  transcription_api_key:
+    file: ./secrets/transcription_api_key.txt
+```
+
+With this file, `TEXT_MODEL_API_KEY` and `TRANSCRIPTION_API_KEY` are left out of `.env` or left empty. The secret files must be readable by the user of the container.
+
 ### Configuration Example
 
 ```bash
@@ -446,7 +682,7 @@ USERS_CAN_DELETE=false  # Only admins can delete
 
 # Retention policy
 ENABLE_AUTO_DELETION=true
-DEFAULT_RETENTION_DAYS=90
+GLOBAL_RETENTION_DAYS=90
 DELETION_MODE=audio_only
 
 # Audio compression (enabled by default)

@@ -2,12 +2,14 @@
 OpenAI GPT-4o Transcribe connector.
 
 Supports the newer GPT-4o based transcription models:
+- gpt-transcribe: Newer transcription model with a dedicated keywords list
 - gpt-4o-transcribe: High quality transcription
 - gpt-4o-mini-transcribe: Cost-effective transcription
 - gpt-4o-transcribe-diarize: Speaker diarization with labels A, B, C, D
 """
 
 import logging
+import re
 import httpx
 from openai import OpenAI
 from typing import Dict, Any, Set, Optional
@@ -19,10 +21,14 @@ from ..base import (
     TranscriptionResponse,
     TranscriptionSegment,
     ConnectorSpecifications,
+    PROBE_TIMEOUT_SECONDS,
+    ProbeResult,
+    probe_failure,
+    probe_result_from_response,
 )
 from ..exceptions import TranscriptionError, ConfigurationError
 
-from src.utils.error_text import describe_body, log_failure
+from src.utils.error_text import log_failure
 logger = logging.getLogger(__name__)
 
 
@@ -33,19 +39,25 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
     CAPABILITIES: Set[TranscriptionCapability] = {
         TranscriptionCapability.TIMESTAMPS,
         TranscriptionCapability.LANGUAGE_DETECTION,
+        TranscriptionCapability.LANGUAGE_SELECTION,
         # Hotwords + initial_prompt are concatenated into OpenAI's free-text
         # `prompt` parameter for non-diarize models. The diarize model
         # (gpt-4o-transcribe-diarize) silently ignores both -- handled with
         # a UI help note rather than a per-model capability split.
+        # gpt-transcribe takes hotwords as the `keywords` list instead, and the
+        # initial prompt as `prompt`.
         TranscriptionCapability.HOTWORDS,
         TranscriptionCapability.INITIAL_PROMPT,
     }
     PROVIDER_NAME = "openai_transcribe"
+    DISPLAY_NAME = "OpenAI Transcribe"
+    DESCRIPTION = "OpenAI's GPT transcription models, with diarization on the diarize model."
+    MODEL_FILTERS = ('transcribe', 'whisper')
 
     # GPT-4o Transcribe models have specific constraints
     # - 25MB file size limit (all models)
     # - Duration limits vary by model:
-    #   - gpt-4o-transcribe / gpt-4o-mini-transcribe: 1500 seconds (25 min)
+    #   - gpt-transcribe / gpt-4o-transcribe / gpt-4o-mini-transcribe: 1500 seconds (25 min)
     #   - gpt-4o-transcribe-diarize: 1400 seconds (~23 min)
     # - chunking_strategy="auto" handles files internally up to the duration limit
     # Supported formats: mp3, mp4, mpeg, mpga, m4a, wav, webm, flac, ogg, oga
@@ -64,6 +76,12 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
 
     # Models and their capabilities with duration limits
     MODELS = {
+        'gpt-transcribe': {
+            'supports_diarization': False,
+            'max_duration_seconds': 1500,  # 25 minutes
+            'recommended_chunk_seconds': 1200,  # 20 minutes
+            'description': 'Newer transcription model with a dedicated keywords list'
+        },
         'gpt-4o-transcribe': {
             'supports_diarization': False,
             'max_duration_seconds': 1500,  # 25 minutes
@@ -105,10 +123,13 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
                 - api_key: OpenAI API key (required)
                 - base_url: API base URL (default: https://api.openai.com/v1)
                 - model: Model name (required, one of MODELS)
+                - language_hints: Optional list of two-letter codes for gpt-transcribe on Auto
                 - http_client: Optional httpx.Client instance
         """
         # Store model before calling super().__init__ since _validate_config needs it
-        self.model = config.get('model', 'gpt-4o-transcribe')
+        # OpenAI's model names are lower case; 'GPT-Transcribe' is the same model
+        self.model = (config.get('model') or 'gpt-4o-transcribe').strip().lower()
+        self.language_hints = self.normalize_language_hints(config.get('language_hints', []))
 
         # Set model-specific specifications (override class defaults)
         # Use SPECIFICATIONS (uppercase) to shadow the class attribute
@@ -148,12 +169,21 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
                 TranscriptionCapability.KNOWN_SPEAKERS
             }
 
+    @staticmethod
+    def normalize_language_hints(hints):
+        """Preserve the order of the administrator's list and send each code once."""
+        if not isinstance(hints, list) or any(
+            not isinstance(code, str) or not re.fullmatch(r'[a-zA-Z]{2}', code.strip()) for code in hints
+        ):
+            raise ConfigurationError("language_hints must be a list of two-letter language codes, e.g. en, fr")
+        return list(dict.fromkeys(code.strip().lower() for code in hints))
+
     def _validate_config(self) -> None:
         """Validate required configuration."""
         if not self.config.get('api_key'):
             raise ConfigurationError("api_key is required for OpenAI Transcribe connector")
 
-        model = self.config.get('model', 'gpt-4o-transcribe')
+        model = self.model
         if model not in self.MODELS:
             raise ConfigurationError(
                 f"Unknown model: {model}. Valid models: {list(self.MODELS.keys())}"
@@ -166,7 +196,7 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
 
     def transcribe(self, request: TranscriptionRequest) -> TranscriptionResponse:
         """
-        Transcribe audio using GPT-4o Transcribe API.
+        Transcribe audio using the OpenAI Transcribe API.
 
         Args:
             request: Standardized transcription request
@@ -190,8 +220,14 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
             }
 
             if request.language:
-                params["language"] = request.language
+                if effective_model == 'gpt-transcribe':
+                    # gpt-transcribe takes a list of possible languages, not `language`
+                    params["languages"] = [request.language]
+                else:
+                    params["language"] = request.language
                 logger.info(f"Using transcription language: {request.language}")
+            elif effective_model == 'gpt-transcribe' and self.language_hints:
+                params["languages"] = self.language_hints
 
             # Handle diarization model specifics
             if effective_model == 'gpt-4o-transcribe-diarize':
@@ -223,6 +259,20 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
                             }
                             logger.info(f"Using known speaker references for {len(speaker_names)} speakers")
                             logger.debug(f"Known speaker names: {speaker_names}")
+            elif effective_model == 'gpt-transcribe':
+                # gpt-transcribe takes hotwords as a dedicated keywords list
+                # The API rejects the whole request for a keyword with <, > or a
+                # line break, so such an entry is left out and named in the log
+                keywords = [w.strip() for w in (request.hotwords or '').split(',')]
+                rejected = [w for w in keywords if w and any(c in w for c in '<>\r\n')]
+                if rejected:
+                    logger.warning(f"Left out {len(rejected)} hotword(s) that gpt-transcribe does not accept "
+                                   f"(they contain <, > or a line break): {rejected!r}")
+                keywords = list(dict.fromkeys(w for w in keywords if w and w not in rejected))
+                if keywords:
+                    params["keywords"] = keywords
+                if request.prompt:
+                    params["prompt"] = request.prompt
             else:
                 # Non-diarization models - combine initial prompt and hotwords
                 prompt_parts = []
@@ -233,7 +283,7 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
                 if prompt_parts:
                     params["prompt"] = ". ".join(prompt_parts)
 
-            logger.info(f"Sending request to GPT-4o Transcribe API with model: {effective_model}")
+            logger.info(f"Sending request to OpenAI Transcribe API with model: {effective_model}")
             response = self.client.audio.transcriptions.create(**params)
 
             # Parse response based on format
@@ -283,12 +333,12 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
         for seg in raw_segments:
             # Handle both dict and object segments
             if isinstance(seg, dict):
-                speaker = seg.get('speaker', 'Unknown')
+                speaker = seg.get('speaker') or 'Unknown'
                 text = seg.get('text', '')
                 start = seg.get('start')
                 end = seg.get('end')
             else:
-                speaker = getattr(seg, 'speaker', 'Unknown')
+                speaker = getattr(seg, 'speaker', None) or 'Unknown'
                 text = getattr(seg, 'text', '')
                 start = getattr(seg, 'start', None)
                 end = getattr(seg, 'end', None)
@@ -348,6 +398,19 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
         """Check if the connector is properly configured."""
         return bool(self.config.get('api_key'))
 
+    def probe(self) -> ProbeResult:
+        base_url = (self.config.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
+        headers = {'Authorization': f"Bearer {self.config.get('api_key', '')}"}
+        try:
+            response = httpx.get(
+                f'{base_url}/models',
+                headers=headers,
+                timeout=PROBE_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as error:
+            return probe_failure(error)
+        return probe_result_from_response(response)
+
     @classmethod
     def get_config_schema(cls) -> Dict[str, Any]:
         """Return JSON schema for configuration."""
@@ -357,6 +420,7 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
             "properties": {
                 "api_key": {
                     "type": "string",
+                    "writeOnly": True,
                     "description": "OpenAI API key"
                 },
                 "base_url": {
@@ -369,6 +433,13 @@ class OpenAITranscribeConnector(BaseTranscriptionConnector):
                     "enum": list(cls.MODELS.keys()),
                     "default": "gpt-4o-transcribe",
                     "description": "GPT-4o transcription model to use"
+                },
+                "language_hints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "For gpt-transcribe on Auto, enter expected languages as two-letter codes "
+                                   "separated by commas (for example, zh, en). Leave empty for no hints."
                 }
             }
         }

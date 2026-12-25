@@ -119,6 +119,30 @@ def test_sign_out_with_only_a_same_site_referer_signs_out(client):
     assert not _signed_in(client)
 
 
+def test_sign_out_with_an_expired_token_also_revokes_the_copied_cookie(client):
+    # The sign-out the CSRF handler performs on this browser's behalf ends
+    # every session too, not only this browser's, when the user has turned
+    # "Sign out of all browsers when I sign out" on.
+    from flask import g
+    with client.session_transaction() as sess:
+        user_id = int(str(sess['_user_id']).partition(':')[0])
+    db.session.get(User, user_id).sign_out_everywhere = True
+    db.session.commit()
+    captured = client.get_cookie(app.config.get('SESSION_COOKIE_NAME', 'session'))
+    assert captured is not None
+    r = _form(client, '/logout', {'Origin': 'http://localhost'})
+    assert r.status_code == 302 and r.headers['Location'].endswith('/login')
+    replay = app.test_client()
+    replay.set_cookie(app.config.get('SESSION_COOKIE_NAME', 'session'), captured.value)
+    try:
+        g.pop('_login_user', None)
+    except RuntimeError:
+        pass
+    assert replay.get('/api/recordings').status_code == 401
+    resp = replay.get('/account')
+    assert resp.status_code == 302 and '/login' in resp.headers['Location']
+
+
 @pytest.mark.parametrize('headers', [
     {'Origin': 'https://attacker.example'},
     {'Origin': 'null'},

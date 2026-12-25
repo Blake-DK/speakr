@@ -18,8 +18,10 @@ from .user import User, Speaker
 from .voice import VoiceEmbeddingSpace, SpeakerVoiceSample
 from .api_token import APIToken
 from .login_failure import LoginFailure
+from .pending_login_failure import PendingLoginFailure
 from .speaker_snippet import SpeakerSnippet
 from .recording import Recording, RecordingTombstone, TranscriptChunk
+from .attachment import RecordingAttachment
 from .external_ref import RecordingExternalRef
 from .sharing import Share, InternalShare, SharedRecordingState
 from .organization import Group, GroupMembership, Tag, RecordingTag, Folder
@@ -39,6 +41,8 @@ from .notification import (
     KIND_VOICE_EMBEDDING_CHANGED,
 )
 from .processing_job import ProcessingJob
+from .meeting_bot import MeetingBot, MeetingBotRequest
+from .meeting_calendar import CalendarConnection, CalendarMeeting, CalendarSeries
 from .recording_session import RecordingSession, RECORDING_SESSION_KINDS, RECORDING_SESSION_STATUSES
 from .upload_join import UploadJoinPart
 from .client_upload import ClientUpload
@@ -63,9 +67,11 @@ __all__ = [
     'SpeakerVoiceSample',
     'APIToken',
     'LoginFailure',
+    'PendingLoginFailure',
     'SpeakerSnippet',
     # Recording models
     'Recording',
+    'RecordingAttachment',
     'TranscriptChunk', 'RecordingTombstone', 'RecordingExternalRef',
     # Sharing models
     'Share',
@@ -93,6 +99,11 @@ __all__ = [
     'NOTIFICATION_LEVELS',
     'KIND_VOICE_EMBEDDING_CHANGED',
     'ProcessingJob',
+    'MeetingBot',
+    'MeetingBotRequest',
+    'CalendarConnection',
+    'CalendarMeeting',
+    'CalendarSeries',
     'RecordingSession',
     'UploadJoinPart',
     'ClientUpload',
@@ -106,6 +117,9 @@ __all__ = [
     'WEBHOOK_DELIVERY_STATUSES',
     'generate_webhook_secret',
 ]
+
+# Registers the listener that lists the settings changed on an account (#584).
+from src.services import user_defaults as _user_defaults  # noqa: E402,F401
 
 # --- studio add-on (this fork only): its tables, for db.create_all() ---
 from src.studio import models as _studio_models  # noqa: E402,F401

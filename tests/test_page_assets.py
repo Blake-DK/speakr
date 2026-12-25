@@ -19,12 +19,13 @@ import uuid
 from unittest.mock import patch
 
 import pytest
-from flask import g
-from flask.testing import FlaskClient
+
+from tests.support import LoginClient as _Client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from src.api.shares import SHARE_PAGE_I18N_NAMESPACES
 from src.app import app, db
 from src.models import User
 from src.utils.i18n_bootstrap import i18n_bootstrap
@@ -84,18 +85,9 @@ def test_no_code_references_the_play_cdn_build():
         target = os.path.join(ROOT, top)
         paths = [target] if os.path.isfile(target) else [
             os.path.join(d, f) for d, _, fs in os.walk(target) for f in fs if f.endswith((".html", ".js"))]
+        assert paths, top
         for path in paths:
             assert "tailwind.min.js" not in open(path, encoding="utf-8").read(), path
-
-
-def test_the_service_worker_fetches_nothing_at_install():
-    """The worker has no list of files to fetch at install: static files are
-    cached as pages ask for them, under the URLs the templates link, and the
-    offline page is part of the worker file. No page is ever in a cache."""
-    text = open(os.path.join(ROOT, "static", "sw.js"), encoding="utf-8").read()
-    assert "addAll" not in text and "cache.add(" not in text
-    assert "ASSETS_TO_CACHE" not in text and "offline.html" not in text
-    assert not os.path.exists(os.path.join(ROOT, "static", "offline.html"))
 
 
 def test_compiled_stylesheet_has_the_template_classes():
@@ -108,23 +100,6 @@ def test_compiled_stylesheet_has_the_template_classes():
         assert cls in css, cls
 
 
-def test_the_transcription_error_card_takes_its_colours_from_the_notice_level():
-    """One level (danger) for every cause of an error; no colour per error
-    type. A transcription canceled in the processing queue is no error: where
-    the stored card is read it gets the level info, the only other level."""
-    card = open(os.path.join(ROOT, "templates", "components", "detail", "_transcription-error.html"),
-                encoding="utf-8").read()
-    assert """:class="'notice--' + (processedTranscription.error.level || 'danger')\"""" in card
-    assert "error.type" not in card
-    app = open(os.path.join(ROOT, "static", "js", "app.modular.js"), encoding="utf-8").read()
-    assert re.findall(r"\blevel: '(\w+)'", app) == ["info"]
-    assert "if (data.y === 'canceled')" in app
-    assert not re.search(r"(bg|text|border)-(red|amber|orange|yellow|blue|purple|pink|indigo|gray)-[0-9]", card)
-    css = open(os.path.join(ROOT, "static", "css", "primitives.css"), encoding="utf-8").read()
-    for level in ("danger", "warn", "info", "success"):
-        assert f".notice--{level}" in css
-
-
 def test_pages_with_primitive_classes_link_primitives_css():
     """A page that uses the dialog, button or field primitives links primitives.css.
 
@@ -132,12 +107,15 @@ def test_pages_with_primitive_classes_link_primitives_css():
     below the page footer (found by tests/e2e/test_group_permission_ui.py).
     """
     uses = re.compile(r'modal-overlay|btn--|class="field')
+    checked = 0
     for name in sorted(os.listdir(os.path.join(ROOT, "templates"))):
         if not name.endswith(".html"):
             continue
         page = open(os.path.join(ROOT, "templates", name), encoding="utf-8").read()
         if "<html" in page and uses.search(page):
+            checked += 1
             assert "css/primitives.css" in page, f"templates/{name} uses primitives without primitives.css"
+    assert checked >= 3, checked
 
 
 # --- i18n_bootstrap() --------------------------------------------------------
@@ -205,19 +183,39 @@ def test_bootstrap_for_an_unknown_or_invalid_locale_is_english_only(locale):
     assert list(data["translations"]) == ["en"]
 
 
-# --- Rendered pages -----------------------------------------------------------
+def test_bootstrap_namespaces_keep_only_the_named_entries():
+    """A view may embed a part of the catalogue; the nesting is unchanged."""
+    full = i18n_bootstrap("en")["translations"]["en"]
+    data = i18n_bootstrap("en", {"sharePage", "not_a_namespace"})
+    assert data["locale"] == "en" and list(data["translations"]) == ["en"]
+    assert set(data["translations"]["en"]) == {"sharePage"}
+    assert data["translations"]["en"]["sharePage"] == full["sharePage"]
+    assert "fallback" not in data
 
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        g.pop("_login_user", None)
-        return super().open(*args, **kwargs)
+
+def test_bootstrap_namespaces_limit_the_english_fallback_table(tmp_path, monkeypatch):
+    """A key the language lacks is filled in English only from the named namespaces."""
+    import json
+    from src.utils import i18n_bootstrap as module
+    (tmp_path / "en.json").write_text(json.dumps(
+        {"nav": {"account": "Account"}, "sharePage": {"subtitle": "Shared recording"}}), encoding="utf-8")
+    (tmp_path / "de.json").write_text(json.dumps({"nav": {"account": "Konto"}}), encoding="utf-8")
+    monkeypatch.setattr(module, "_LOCALES_DIR", str(tmp_path))
+    monkeypatch.setattr(module, "_cache", {})
+    monkeypatch.setattr(module, "_gap_cache", {})
+    data = module.i18n_bootstrap("de", {"sharePage", "not_a_namespace"})
+    assert data["translations"]["de"] == {}
+    assert data["fallback"] == {"sharePage": {"subtitle": "Shared recording"}}
+
+
+# --- Rendered pages -----------------------------------------------------------
 
 
 @contextlib.contextmanager
-def _signed_in_client(language):
+def _signed_in_client(language, is_admin=True):
     with app.app_context():
         s = uuid.uuid4().hex[:8]
-        user = User(username=f"pa_{s}", email=f"pa_{s}@local.test", password="x", is_admin=True,
+        user = User(username=f"pa_{s}", email=f"pa_{s}@local.test", password="x", is_admin=is_admin,
                     ui_language=language)
         db.session.add(user)
         db.session.commit()
@@ -240,6 +238,53 @@ def german_client():
 def english_client():
     with _signed_in_client("en") as client:
         yield client
+
+
+FORMAT_DETECTION = '<meta name="format-detection" content="telephone=no, date=no, address=no, email=no">'
+THEME_ACCOUNT_INCLUDE = "{% include 'includes/theme_account.html' %}"
+
+
+def test_format_detection_is_declared_once_in_the_include_of_every_page():
+    """iPhone Safari must not rewrite digits into tel: links before Vue compiles the page (#840)."""
+    include = _read("includes/theme_account.html")
+    assert include.count(FORMAT_DETECTION) == 1
+    # Before the first script: detection is off from the start of the page.
+    assert include.index(FORMAT_DETECTION) < include.index("<script")
+    declared = []
+    for dirpath, _, files in os.walk(TEMPLATES):
+        for name in files:
+            if name.endswith(".html") and "format-detection" in open(os.path.join(dirpath, name), encoding="utf-8").read():
+                declared.append(os.path.relpath(os.path.join(dirpath, name), TEMPLATES))
+    assert declared == ["includes/theme_account.html"]
+
+
+@pytest.mark.parametrize("rel", PAGES)
+def test_each_page_template_has_the_format_detection_tag_in_head(rel):
+    text = _read(rel)
+    head = text.split("</head>", 1)[0]
+    assert head.count(THEME_ACCOUNT_INCLUDE) == 1, rel
+    assert THEME_ACCOUNT_INCLUDE not in text.split("</head>", 1)[1], rel
+
+
+def _assert_format_detection(html, path):
+    assert html.count(FORMAT_DETECTION) == 1, path
+    assert 'format-detection' in html.split("</head>", 1)[0], path
+    assert html.index(FORMAT_DETECTION) < html.index("<script"), path
+
+
+@pytest.mark.parametrize("path", ["/", "/account", "/admin", "/inquire"])
+def test_rendered_signed_in_pages_turn_format_detection_off(english_client, path):
+    with patch("src.app.ENABLE_INQUIRE_MODE", True), patch("src.api.inquire.ENABLE_INQUIRE_MODE", True):
+        response = english_client.get(path)
+    assert response.status_code == 200, path
+    _assert_format_detection(response.get_data(as_text=True), path)
+
+
+@pytest.mark.parametrize("path", ["/login"])
+def test_rendered_signed_out_pages_turn_format_detection_off(path):
+    response = app.test_client().get(path)
+    assert response.status_code == 200, path
+    _assert_format_detection(response.get_data(as_text=True), path)
 
 
 @pytest.mark.parametrize("path", ["/", "/account", "/admin", "/inquire"])
@@ -313,7 +358,9 @@ def _version_query():
     return "?v=" + quote(_app_version, safe="")
 
 
-def test_rendered_index_has_versioned_entry_asset_urls(german_client):
+def test_rendered_index_has_versioned_entry_asset_urls(german_client, monkeypatch):
+    # The source modules; the bundle of static/dist is tested in test_js_bundle.py.
+    monkeypatch.setenv("SPEAKR_JS_BUNDLE", "false")
     html = german_client.get("/").get_data(as_text=True)
     query = _version_query()
     for asset in ("js/app.modular.js", "css/styles.css", "css/tailwind.css", "js/i18n.js", "js/csrf-refresh.js",
@@ -330,35 +377,184 @@ def test_other_pages_version_the_shared_assets(german_client, path):
         assert f'/static/{asset}{query}"' in html, (path, asset)
 
 
-def test_the_worker_answers_from_its_cache_only_for_its_own_release():
-    """A static URL is answered from the cache only when its ?v= is the
-    worker's own (static/js/sw.test.js tests the function); the templates
-    version every script and stylesheet (above), so the worker of one
-    release never answers the page of another with its copies."""
-    text = open(os.path.join(ROOT, "static", "sw.js"), encoding="utf-8").read()
-    assert "const VERSION = new URLSearchParams(self.location.search).get('v') || '';" in text
-    assert "return version && v === version ? 'static-cache-first' : 'static-network-only';" in text
-    assert "const CACHE_NAME = `${CACHE_PREFIX}${VERSION || 'unversioned'}`;" in text
+def test_admin_page_loads_chart_js_on_demand():
+    text = _read("admin.html")
+    assert "chart.umd.min.js" not in text
+    assert '<meta name="app-version" content="{{ app_version }}">' in text
 
 
-SERVICE_WORKER_CLIENT = "filename='js/service-worker-client.js', v=app_version) }}\""
+def test_admin_page_does_not_preload_chart_js(english_client):
+    html = english_client.get("/admin").get_data(as_text=True)
+    assert "chart.umd.min.js" not in html
+    assert f'<meta name="app-version" content="{_app_version_value()}">' in html
 
 
-@pytest.mark.parametrize("page", ["index.html", "account.html", "admin.html", "group-admin.html", "inquire.html"])
-def test_signed_in_pages_register_the_service_worker(page):
+SCRIPT_TAG = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S)
+
+
+def test_account_and_admin_templates_carry_only_bootstrap_json_and_a_module():
+    for rel, bootstrap_id, module in (
+        ("account.html", "account-bootstrap", "account/main.js"),
+        ("admin.html", "admin-bootstrap", "admin/main.js"),
+    ):
+        text = _read(rel)
+        inline = []
+        for match in SCRIPT_TAG.finditer(text):
+            attrs, body = match.group(1), match.group(2)
+            if re.search(r"\bsrc=", attrs):
+                assert not body.strip(), (rel, match.group(0)[:120])
+                continue
+            assert 'type="application/json"' in attrs, (rel, attrs)
+            assert f'id="{bootstrap_id}"' in attrs, (rel, attrs)
+            assert "| tojson" in body, rel
+            inline.append(body)
+        assert len(inline) == 1, (rel, len(inline))
+        assert f"js_module_url('{module}')" in text, (rel, module)
+
+
+@pytest.mark.parametrize(
+    "path,bootstrap_id,module,fields",
+    [
+        ("/account", "account-bootstrap", "account/main.js",
+         ("userLanguage", "accountUrl", "urlRoot", "nowYear", "enableInternalSharing",
+          "enableAutoDeletion", "userAdminGroups")),
+        ("/admin", "admin-bootstrap", "admin/main.js",
+         ("userLanguage", "nowYear", "isGroupAdminOnly", "inquireModeEnabled",
+          "globalRetentionDays", "jobsModuleUrl")),
+    ],
+)
+def test_rendered_account_and_admin_bootstrap_json_parses(english_client, path, bootstrap_id, module, fields):
+    import json
+    html = english_client.get(path).get_data(as_text=True)
+    match = re.search(
+        rf'<script type="application/json" id="{bootstrap_id}">(.*?)</script>', html, re.S)
+    assert match, (path, bootstrap_id)
+    payload = match.group(1)
+    assert "</" not in payload
+    data = json.loads(payload)
+    for field in fields:
+        assert field in data, (path, field)
+    assert data["userLanguage"] == "en"
+    assert isinstance(data["nowYear"], int)
+    for field in fields:
+        value = data[field]
+        if isinstance(value, str):
+            assert "{{" not in value and "{%" not in value, (path, field, value)
+    module_urls = [data[k] for k in fields if k.endswith("ModuleUrl")]
+    assert all(
+        # Source modules carry ?v=<app version>; bundled entries are hashed
+        # file names. Both end in .js once the query is dropped.
+        url.startswith("/static/") and "/modules/" in url and url.split("?", 1)[0].endswith(".js")
+        for url in module_urls
+    ), (path, module_urls)
+    assert f"js_module_url('{module}')" in _read("account.html" if path == "/account" else "admin.html")
+
+
+@pytest.mark.parametrize("page, script, statement", [
+    ("account.html", "account/main.js",
+     "import { NAME_MAX_LENGTH, nameProblem, nameProblemKey } from '../modules/utils/meeting-bot.js';"),
+    ("admin.html", "admin/main.js", "import * as AsrModels from '../modules/admin/asr-models.js';"),
+])
+def test_the_page_scripts_import_their_modules_statically(page, script, statement):
+    """A module that cannot be fetched then fires "error" on the page's
+    module script element, which the startup supervisor of
+    includes/loading_overlay.html answers with a reload (#712). A dynamic
+    import that fails rejects a promise only, and the supervisor sees nothing.
+    The Jobs tab of /admin is the one dynamic import, as it was in the page."""
+    source = open(os.path.join(ROOT, "static", "js", script), encoding="utf-8").read()
+    assert statement in source, script
+    dynamic = re.findall(r"\bimport\(([^)]*)\)", source)
+    assert dynamic == (["pageData.jobsModuleUrl"] if script == "admin/main.js" else []), (script, dynamic)
+    # The relative path names a file, in the source tree and for esbuild alike.
+    target = re.search(r"from '(\.\./[^']+)'", statement).group(1)
+    assert os.path.isfile(os.path.normpath(os.path.join(ROOT, "static", "js", os.path.dirname(script), target)))
+    # The page loads the supervisor before the script, and no module URL of
+    # these two modules is left in the page data.
     text = _read(page)
-    assert text.count(SERVICE_WORKER_CLIENT + " data-register></script>") == 1, page
+    assert text.index("{% include 'includes/loading_overlay.html' %}") < text.index(f"js_module_url('{script}')")
+    assert "asrModelsModuleUrl" not in text and "meetingBotModuleUrl" not in text
+    assert "window.t =" not in source  # no script or handler of the pages reads a global t
 
 
-def test_the_sign_in_page_clears_after_a_sign_out_without_registering_a_worker():
-    text = _read("login.html")
-    assert text.count(SERVICE_WORKER_CLIENT + "></script>") == 1
-    assert "data-register" not in text
+def test_the_sso_unlink_button_sends_nothing_without_the_page_script():
+    """The confirmation of "Unlink SSO account" is in static/js/account/main.js.
+    The button is type="button" with no handler of its own, so a page whose
+    script did not load sends no unlink request; the script sends the form
+    (with its CSRF field) after the confirmation."""
+    with app.app_context():
+        s = uuid.uuid4().hex[:8]
+        user = User(username=f"pa_{s}", email=f"pa_{s}@local.test", password="x", ui_language="en",
+                    sso_provider="Keycloak", sso_subject=f"sub-{s}")
+        db.session.add(user)
+        db.session.commit()
+        try:
+            client = _Client(app, app.response_class)
+            with client.session_transaction() as sess:
+                sess["_user_id"] = str(user.id)
+                sess["_fresh"] = True
+            with patch("src.api.auth.is_sso_enabled", return_value=True), patch("src.api.auth.init_sso_client"):
+                html = client.get("/account").get_data(as_text=True)
+        finally:
+            db.session.delete(db.session.get(User, user.id))
+            db.session.commit()
+    form = re.search(r'<form method="POST" action="/auth/sso/unlink">(.*?)</form>', html, re.S)
+    assert form, "the unlink form is not in the page"
+    controls = re.findall(r"<(?:button|input)\b[^>]*>", form.group(1))
+    assert len(controls) == 2, controls
+    assert 'type="hidden"' in controls[0] and 'name="csrf_token"' in controls[0]
+    button = controls[1]
+    assert button.startswith("<button") and "data-confirm-sso-unlink" in button
+    assert 'type="button"' in button
+    # Nothing in the form sends it: no submit control, no inline handler.
+    assert not re.search(r'type="(?:submit|image)"', form.group(1))
+    assert not re.search(r"\son\w+=", form.group(1))
+    # The page script asks first and sends the button's form on "yes" only.
+    source = open(os.path.join(ROOT, "static", "js", "account", "main.js"), encoding="utf-8").read()
+    start = source.index("document.querySelectorAll('[data-confirm-sso-unlink]')")
+    handler = source[start:source.index("document.addEventListener('DOMContentLoaded'", start)]
+    assert "const form = button.form;" in handler and "confirmDialog({" in handler
+    assert ".then((ok) => { if (ok && form) form.submit(); });" in handler
+    assert handler.count("submit(") == 1
 
 
-@pytest.mark.parametrize("page", ["share.html", "register.html"])
-def test_public_pages_do_not_load_the_service_worker_script(page):
-    assert "service-worker-client.js" not in _read(page)
+WORKER_SCRIPT = re.compile(r'<script src="/static/js/service-worker-client\.js\?v=[^"]+"( data-register)?></script>')
+
+
+def _worker_scripts(html):
+    """The service worker client tags of a rendered page: True where it registers."""
+    return [bool(m.group(1)) for m in WORKER_SCRIPT.finditer(html)]
+
+
+@pytest.mark.parametrize("path", ["/", "/account", "/admin", "/inquire"])
+def test_signed_in_pages_register_the_service_worker(english_client, path):
+    with patch("src.app.ENABLE_INQUIRE_MODE", True), patch("src.api.inquire.ENABLE_INQUIRE_MODE", True):
+        response = english_client.get(path)
+    assert response.status_code == 200, path
+    assert _worker_scripts(response.get_data(as_text=True)) == [True], path
+
+
+def test_the_group_management_page_registers_the_service_worker():
+    with _signed_in_client("en", is_admin=False) as client, \
+            patch("src.api.groups.can_create_groups", return_value=True):
+        response = client.get("/group-management")
+    assert response.status_code == 200
+    assert _worker_scripts(response.get_data(as_text=True)) == [True]
+
+
+def test_the_sign_in_page_loads_the_worker_client_without_registering():
+    """The client script clears what a sign-out left behind; it registers no worker."""
+    response = app.test_client().get("/login")
+    assert response.status_code == 200
+    assert _worker_scripts(response.get_data(as_text=True)) == [False]
+
+
+def test_public_pages_do_not_load_the_service_worker_client(shared_recording):
+    with patch("src.api.auth.registration_enabled", return_value=True):
+        register = app.test_client().get("/register")
+    share = app.test_client().get(f"/share/{shared_recording[2]}")
+    for response in (register, share):
+        assert response.status_code == 200
+        assert "service-worker-client.js" not in response.get_data(as_text=True)
 
 
 def test_only_the_client_script_registers_a_worker():
@@ -376,6 +572,7 @@ def test_only_the_client_script_registers_a_worker():
 
 
 THEME_INCLUDE = "{% include 'includes/theme_bootstrap.html' %}"
+THEME_ACCOUNT_INCLUDE = "{% include 'includes/theme_account.html' %}"
 
 
 @pytest.mark.parametrize("page", PAGES)
@@ -387,47 +584,72 @@ def test_theme_is_applied_before_first_paint(page):
     """
     html = _read(page)
     head = html.split("</head>")[0]
-    applies = THEME_INCLUDE in head or re.search(r"classList\.(add|toggle)\('dark'", head)
+    applies = (THEME_INCLUDE in head or THEME_ACCOUNT_INCLUDE in head
+               or re.search(r"classList\.(add|toggle)\('dark'", head))
     assert applies, f"{page}: no theme script in <head>"
-    if THEME_INCLUDE in head:
-        first_css = head.find('rel="stylesheet"')
-        assert first_css == -1 or head.find(THEME_INCLUDE) < first_css, f"{page}: theme include after a stylesheet"
+    for include in (THEME_INCLUDE, THEME_ACCOUNT_INCLUDE):
+        if include in head:
+            first_css = head.find('rel="stylesheet"')
+            assert first_css == -1 or head.find(include) < first_css, f"{page}: {include} after a stylesheet"
 
 
-@pytest.mark.parametrize("page", ["index.html", "inquire.html"])
-def test_scripts_follow_the_stylesheets(page):
+def test_one_apply_theme_definition_is_shared_by_every_page():
+    """The page-level light/dark and colour-scheme switch is defined once.
+
+    Every page used to carry an inline copy and call it there, so the copies
+    drifted apart in comments alone. The definition lives in
+    includes/theme_account.html, which every page includes first in <head>.
+    """
+    defining = []
+    for dirpath, _, files in os.walk(TEMPLATES):
+        for name in files:
+            if not name.endswith(".html"):
+                continue
+            path = os.path.join(dirpath, name)
+            if "function applyTheme(" in open(path, encoding="utf-8").read():
+                defining.append(os.path.relpath(path, TEMPLATES))
+    assert sorted(defining) == ["includes/theme_account.html"]
+    for page in PAGES:
+        assert THEME_ACCOUNT_INCLUDE in _read(page), page
+
+
+@pytest.mark.parametrize("path", ["/", "/inquire"])
+def test_scripts_follow_the_stylesheets(english_client, path):
     """No external script blocks the parser before the stylesheets are known.
 
     While such a script was loading, some browsers painted the default white
     canvas, which showed as a white flash before a dark page.
     """
-    head = _read(page).split("</head>")[0]
+    with patch("src.app.ENABLE_INQUIRE_MODE", True), patch("src.api.inquire.ENABLE_INQUIRE_MODE", True):
+        html = english_client.get(path).get_data(as_text=True)
+    head = html.split("</head>")[0]
     last_css = max(m.start() for m in re.finditer(r'rel="stylesheet"', head))
-    # The theme includes are inline scripts and must come first (D#419).
-    early = [m.group(0) for m in re.finditer(r"<script src=[^>]*>|\{% include '[^']*' %\}", head)
-             if m.start() < last_css and not any(t in m.group(0) for t in ("theme_bootstrap", "theme_account"))]
-    assert not early, f"{page}: before the last stylesheet: {early}"
+    early = [m.group(0) for m in re.finditer(r"<script[^>]*\ssrc=[^>]*>", head) if m.start() < last_css]
+    assert not early, f"{path}: before the last stylesheet: {early}"
 
 
-def test_main_page_has_no_fixed_color_loading_screen():
-    """The main page had a second loading screen in Tailwind gray-800 (navy).
-
-    It was shown on every load until the app mounted, which showed as a blue
-    flash with any other color scheme. The theme-colored overlay in
-    includes/loading_overlay.html is the only loading screen.
-    """
-    html = _read("index.html")
+def test_main_page_has_one_loading_screen_in_the_theme_colours(english_client):
+    """The main page had a second loading screen in Tailwind gray-800 (navy),
+    shown on every load until the app mounted. The theme-coloured overlay
+    (includes/loading_overlay.html) is the only loading screen."""
+    html = english_client.get("/").get_data(as_text=True)
     assert 'id="loader"' not in html
-    assert "includes/loading_overlay.html" in html
+    assert html.count("document.documentElement.classList.add('app-loading')") == 1
 
 
 def test_loading_overlay_hides_the_page_from_the_first_paint():
-    """The hiding class is set on <html> in <head>, not by a timer on <body>."""
+    """The hiding class is set on <html> in <head>, not by a timer on <body>.
+
+    The 8 second fallback and the reload offer of an app whose script fails
+    are tested in the browser (tests/e2e/test_startup_ui.py). The first paint
+    and an app that never mounts are not observable there.
+    """
     overlay = _read("includes/loading_overlay.html")
     assert "document.documentElement.classList.add('app-loading')" in overlay
     assert "html.app-loading body > *:not(.app-loading-overlay)" in overlay
-    loader_js = open(os.path.join(ROOT, "static", "js", "loading.js"), encoding="utf-8").read()
-    assert "document.documentElement.classList.remove('app-loading')" in loader_js
+    # An app that has not mounted is not shown as raw template text.
+    assert "if (document.querySelector('[v-cloak]')) {" in overlay
+    assert "removeAttribute('v-cloak')" not in overlay
 
 
 # --- Public share page ----------------------------------------------------------
@@ -456,12 +678,16 @@ def shared_recording():
         db.session.commit()
 
 
-def _bootstrap_locale(html):
+def _bootstrap_payload(html):
     import json
     m = re.search(r"window\.__I18N_BOOTSTRAP = (\{.*?\});</script>", html, re.S)
     assert m
     assert html.index("window.__I18N_BOOTSTRAP") < html.index("/static/js/i18n.js")
-    data = json.loads(m.group(1))
+    return json.loads(m.group(1))
+
+
+def _bootstrap_locale(html):
+    data = _bootstrap_payload(html)
     return data["locale"], set(data["translations"])
 
 
@@ -480,6 +706,97 @@ def test_public_share_page_uses_a_signed_in_viewers_language(german_client, shar
     response = german_client.get(f"/share/{shared_recording[2]}", headers={"Accept-Language": "fr"})
     assert response.status_code == 200
     assert _bootstrap_locale(response.get_data(as_text=True)) == ("de", {"de"})
+
+
+def test_public_share_page_embeds_only_the_namespaces_it_uses(shared_recording):
+    """A visitor with only a link does not get the whole app catalogue."""
+    response = app.test_client().get(f"/share/{shared_recording[2]}")
+    assert response.status_code == 200
+    data = _bootstrap_payload(response.get_data(as_text=True))
+    embedded = data["translations"]["en"]
+    assert set(embedded) == set(SHARE_PAGE_I18N_NAMESPACES)
+    assert "admin" not in embedded
+    assert "inquire" not in embedded
+
+
+def test_public_share_page_keeps_the_namespaces_and_keys_it_calls(shared_recording):
+    response = app.test_client().get(f"/share/{shared_recording[2]}")
+    embedded = _bootstrap_payload(response.get_data(as_text=True))["translations"]["en"]
+    for namespace, keys in {
+        "sharePage": ("subtitle", "follow", "builtWith", "pageTitle"),
+        "tooltips": ("play", "pause", "mute", "unmute", "playbackSpeed", "followPlayerDisabled"),
+        "buttons": ("copy", "close", "toggleTheme"),
+        "findReplace": ("find", "previous", "next", "noMatches"),
+        "messages": ("transcriptionCopied", "summaryCopied", "notesCopied"),
+        "toast": ("dismiss",),
+        "help": ("audioDeletedMessage",),
+        "notes": ("title",),
+        "attachments": ("title",),
+        "common": ("download",),
+        "fileSize": ("bytes", "kilobytes", "megabytes", "gigabytes", "terabytes"),
+        "summary": ("title",),
+        "transcription": ("title",),
+        "speakerModal": ("volume",),
+    }.items():
+        assert namespace in embedded, namespace
+        missing = [key for key in keys if key not in embedded[namespace]]
+        assert not missing, (namespace, missing)
+
+
+def test_a_namespace_missing_from_the_allowlist_does_not_break_the_share_page(shared_recording):
+    with patch("src.api.shares.SHARE_PAGE_I18N_NAMESPACES", SHARE_PAGE_I18N_NAMESPACES | {"not_a_namespace"}):
+        response = app.test_client().get(f"/share/{shared_recording[2]}")
+    assert response.status_code == 200
+    embedded = _bootstrap_payload(response.get_data(as_text=True))["translations"]["en"]
+    assert "not_a_namespace" not in embedded
+    assert set(embedded) == set(SHARE_PAGE_I18N_NAMESPACES)
+
+
+def test_pages_without_a_namespace_allowlist_embed_the_full_catalogue(german_client):
+    data = _bootstrap_payload(german_client.get("/account").get_data(as_text=True))
+    assert data["locale"] == "de"
+    assert data["translations"] == {"de": i18n_bootstrap("de")["translations"]["de"]}
+    assert len(data["translations"]["de"]) == len(i18n_bootstrap("en")["translations"]["en"])
+
+
+def _share_page_sources():
+    """share.html, share-page.js and every module it imports, directly or not."""
+    seen, todo = [], [os.path.join(ROOT, "static", "js", "share-page.js")]
+    imports = re.compile(r"""(?:import|from)\s*\(?\s*['"](\.{1,2}/[^'"]+)['"]""")
+    while todo:
+        path = os.path.normpath(todo.pop())
+        if path in seen:
+            continue
+        seen.append(path)
+        source = open(path, encoding="utf-8").read()
+        todo.extend(os.path.join(os.path.dirname(path), m.group(1)) for m in imports.finditer(source))
+    return [os.path.join(ROOT, "templates", "share.html")] + seen
+
+
+def test_the_share_page_allowlist_names_every_namespace_its_keys_use():
+    """Each quoted key of en.json in the share page and its modules belongs to a
+    namespace of SHARE_PAGE_I18N_NAMESPACES, or the page would show the raw key."""
+    import json
+    english = json.load(open(os.path.join(ROOT, "static", "locales", "en.json"), encoding="utf-8"))
+
+    def is_key(path):
+        node = english
+        for part in path.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return False
+            node = node[part]
+        return isinstance(node, str)
+
+    literal = re.compile(r"""['"`]([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)['"`]""")
+    used = {}
+    for path in _share_page_sources():
+        for key in literal.findall(open(path, encoding="utf-8").read()):
+            if is_key(key):
+                used.setdefault(key.split(".")[0], set()).add(os.path.relpath(path, ROOT))
+    assert "sharePage" in used and "findReplace" in used, sorted(used)
+    missing = {namespace: sorted(files) for namespace, files in used.items()
+               if namespace not in SHARE_PAGE_I18N_NAMESPACES}
+    assert not missing, f"add these namespaces to SHARE_PAGE_I18N_NAMESPACES: {missing}"
 
 
 # --- Sign-in pages (server-side text) ----------------------------------------

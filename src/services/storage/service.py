@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import BinaryIO, Iterator, Optional
 from uuid import uuid4
 import threading
 
@@ -106,6 +106,11 @@ class StorageService:
         resolved = self._resolve_backend_for_locator(locator_value)
         return resolved.backend.delete(resolved.locator, missing_ok=missing_ok)
 
+    def save_fileobj(self, fileobj: BinaryIO, key: str, *, content_type: Optional[str] = None) -> StoredObject:
+        """Store an already spooled upload without making a second staging copy."""
+        backend = self._resolve_backend_for_locator(self.build_default_locator(key)).backend
+        return backend.save_fileobj(fileobj, key, content_type=content_type)
+
     def upload_local_file(self, local_path: str, key: str, *, content_type: Optional[str] = None, delete_source: bool = False) -> StoredObject:
         if self.settings.backend == 's3':
             if not self.s3:
@@ -127,7 +132,8 @@ class StorageService:
                     pass
 
     def get_audio_delivery(self, locator_value: str, *, download: bool = False, mime_type: Optional[str] = None,
-                           download_name: Optional[str] = None, is_public: bool = False) -> AudioDeliveryResult:
+                           download_name: Optional[str] = None, fallback_name: Optional[str] = None,
+                           is_public: bool = False) -> AudioDeliveryResult:
         resolved = self._resolve_backend_for_locator(locator_value)
         if resolved.kind == 'local':
             local_path = self.local.resolve_path(resolved.locator)
@@ -136,8 +142,11 @@ class StorageService:
         ttl = self.settings.presign_public_ttl_seconds if is_public else self.settings.presign_ttl_seconds
         disposition = None
         if download:
-            safe_name = (download_name or 'recording').replace('"', '')
-            disposition = f'attachment; filename="{safe_name}"'
+            # The same header the local branch sends: a non-ASCII name as
+            # RFC 5987 filename* beside an ASCII fallback (#755).
+            from src.utils.filenames import content_disposition, download_fallback_name
+            name = download_name or 'recording'
+            disposition = content_disposition(name, fallback_name or download_fallback_name('recording', name))
         url = self.s3.presign_get_url(
             resolved.locator,
             expires_seconds=ttl,

@@ -9,17 +9,20 @@ and reassemble the transcriptions while maintaining accuracy and speaker continu
 import os
 import json
 import subprocess
-import tempfile
 import logging
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
 from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
-from datetime import datetime
-import mimetypes
 
+from src.config import settings_spec
 from src.utils.ffmpeg_utils import convert_to_mp3, decode_ffmpeg_output, FFmpegError, FFmpegNotFoundError
 from src.utils.log_filters import loggable_error, loggable_path
+from src.utils.media_input import MEDIA_INPUT
+from src.utils.speaker_labels import is_unidentified_speaker
 
 if TYPE_CHECKING:
     from src.services.transcription.base import ConnectorSpecifications
@@ -35,6 +38,10 @@ try:
 except (TypeError, ValueError):
     _SUBPROCESS_TIMEOUT_SECONDS = 3600
 
+# Distinguishes an omitted known_duration (measure it here, as before) from an
+# explicit None (a probe found no duration for this file).
+_DURATION_NOT_GIVEN = object()
+
 
 @dataclass
 class EffectiveChunkingConfig:
@@ -44,6 +51,8 @@ class EffectiveChunkingConfig:
     limit_value: float  # MB for size, seconds for duration
     overlap_seconds: int
     source: str  # 'disabled', 'connector_internal', 'env', 'connector_default', 'app_default'
+    max_size_mb: Optional[float] = None  # Per-chunk size cap in MB (duration mode, connector with a size limit)
+    max_duration_seconds: Optional[float] = None  # The connector's own per-chunk duration limit
 
 
 def get_effective_chunking_config(
@@ -60,7 +69,8 @@ def get_effective_chunking_config(
        - Use MIN(connector_limit, user_limit) - user can go smaller but not larger
     4. If connector has no hard limits:
        - If handles_chunking_internally=True → no app chunking
-       - If ENABLE_CHUNKING=false → no chunking
+       - If ENABLE_CHUNKING is false (any case) → no chunking; unset, blank
+         or other values leave chunking on
        - Otherwise use user settings or app defaults
 
     Args:
@@ -70,7 +80,7 @@ def get_effective_chunking_config(
         EffectiveChunkingConfig with resolved settings
     """
     overlap_seconds = int(os.environ.get('CHUNK_OVERLAP_SECONDS', '3'))
-    enable_chunking_env = os.environ.get('ENABLE_CHUNKING', '').lower()
+    chunking_switched_off = settings_spec.ENABLE_CHUNKING.switched_off()
 
     # --- Step 1: Determine connector's hard limits ---
     connector_duration_limit = None
@@ -108,6 +118,13 @@ def get_effective_chunking_config(
                 user_duration_limit = float(re.sub(r'[^0-9.]', '', chunk_limit_upper)) * 60
         except ValueError:
             logger.warning(f"Invalid CHUNK_LIMIT format: {chunk_limit}")
+        # A limit of zero or less cannot be planned; it is ignored like a malformed one
+        if user_duration_limit is not None and user_duration_limit <= 0:
+            logger.warning(f"CHUNK_LIMIT={chunk_limit} is not a positive duration and is ignored")
+            user_duration_limit = None
+        if user_size_limit_mb is not None and user_size_limit_mb <= 0:
+            logger.warning(f"CHUNK_LIMIT={chunk_limit} is not a positive size and is ignored")
+            user_size_limit_mb = None
     elif chunk_size_mb_env:
         try:
             user_size_limit_mb = float(chunk_size_mb_env)
@@ -128,16 +145,32 @@ def get_effective_chunking_config(
                 source = 'connector_limit'
                 logger.info(f"Chunking: Connector requires duration limit {effective_limit}s (max_duration={connector_specs.max_duration_seconds}s)")
 
+            # The connector's size limit caps each chunk as well: an MP3 is
+            # copied at its own bitrate, so a long chunk can exceed it
             return EffectiveChunkingConfig(
                 enabled=True,
                 mode='duration',
                 limit_value=effective_limit,
                 overlap_seconds=overlap_seconds,
-                source=source
+                source=source,
+                max_size_mb=connector_size_limit_mb,
+                max_duration_seconds=connector_duration_limit
             )
 
         # Fall back to size-based if only size limit exists
         elif connector_size_limit_mb is not None:
+            # A user duration limit selects duration mode, the size limit caps each chunk
+            if user_duration_limit is not None:
+                logger.info(f"Chunking: Using user CHUNK_LIMIT={user_duration_limit}s, chunk size capped at {connector_size_limit_mb:.1f}MB")
+                return EffectiveChunkingConfig(
+                    enabled=True,
+                    mode='duration',
+                    limit_value=user_duration_limit,
+                    overlap_seconds=overlap_seconds,
+                    source='user_and_connector',
+                    max_size_mb=connector_size_limit_mb
+                )
+
             if user_size_limit_mb is not None:
                 effective_limit = min(connector_size_limit_mb, user_size_limit_mb)
                 source = 'user_and_connector'
@@ -152,7 +185,8 @@ def get_effective_chunking_config(
                 mode='size',
                 limit_value=effective_limit,
                 overlap_seconds=overlap_seconds,
-                source=source
+                source=source,
+                max_size_mb=connector_size_limit_mb
             )
 
     # --- Step 4: No hard limits - chunking is optional ---
@@ -169,7 +203,7 @@ def get_effective_chunking_config(
         )
 
     # User explicitly disabled chunking
-    if enable_chunking_env == 'false':
+    if chunking_switched_off:
         logger.info("Chunking: Disabled via ENABLE_CHUNKING=false")
         return EffectiveChunkingConfig(
             enabled=False,
@@ -245,14 +279,18 @@ class AudioChunkingService:
         self,
         file_path: str,
         use_asr_endpoint: bool = False,
-        connector_specs: Optional['ConnectorSpecifications'] = None
+        connector_specs: Optional['ConnectorSpecifications'] = None,
+        *,
+        known_duration: Any = _DURATION_NOT_GIVEN,
+        file_size: Optional[int] = None,
     ) -> bool:
         """
         Check if a file needs to be chunked based on connector specs, ENV settings, and file size.
 
         Priority order for chunking configuration:
         1. If connector handles_chunking_internally=True → no app-level chunking
-        2. If ENABLE_CHUNKING=false → no chunking
+        2. If ENABLE_CHUNKING is false (any case) → no chunking; unset, blank
+           or other values leave chunking on
         3. If CHUNK_LIMIT or CHUNK_SIZE_MB is explicitly set → use ENV settings
         4. If connector has specs → use connector defaults
         5. Fallback: 20MB size-based chunking
@@ -265,6 +303,10 @@ class AudioChunkingService:
             file_path: Path to the audio file
             use_asr_endpoint: DEPRECATED - use connector_specs instead
             connector_specs: Optional ConnectorSpecifications from the active connector
+            known_duration: Duration a probe already read for this file. An
+                explicit None is an unknown duration; omitted measures the file.
+            file_size: Size a caller read before the file could change;
+                omitted reads the file's current size.
 
         Returns:
             True if file might need chunking, False otherwise
@@ -283,7 +325,8 @@ class AudioChunkingService:
             return False
 
         try:
-            file_size = os.path.getsize(file_path)
+            if file_size is None:
+                file_size = os.path.getsize(file_path)
 
             if chunking_config.mode == 'size':
                 # For size-based limits, we can determine immediately
@@ -294,10 +337,16 @@ class AudioChunkingService:
                 return needs_it
             elif chunking_config.mode == 'duration':
                 # For duration-based limits, we need to check the actual duration
-                # Try to get duration without conversion first (fast check)
-                duration = self.get_audio_duration(file_path)
+                # Try to get duration without conversion first (fast check).
+                # A caller that already probed the file passes the duration in.
+                if known_duration is _DURATION_NOT_GIVEN:
+                    duration = self.get_audio_duration(file_path)
+                else:
+                    duration = known_duration
                 if duration:
                     needs_it = duration > chunking_config.limit_value
+                    if chunking_config.max_size_mb is not None:
+                        needs_it = needs_it or file_size > chunking_config.max_size_mb * 1024 * 1024
                     logger.info(f"Chunking check (duration, source={chunking_config.source}): "
                                f"{duration:.1f}s vs limit {chunking_config.limit_value}s - needs chunking: {needs_it}")
                     return needs_it
@@ -355,7 +404,7 @@ class AudioChunkingService:
         try:
             result = subprocess.run([
                 'ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                '-of', 'default=noprint_wrappers=1:nokey=1', file_path
+                '-of', 'default=noprint_wrappers=1:nokey=1', *MEDIA_INPUT, file_path
             ], capture_output=True, check=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as e:
             logger.error(f"Error getting audio duration for {loggable_path(file_path)}: {loggable_error(e, file_path)}")
@@ -431,10 +480,10 @@ class AudioChunkingService:
             return mp3_path, mp3_duration, mp3_size
 
         except (FFmpegError, FFmpegNotFoundError) as e:
-            logger.error(f"Error converting file to MP3: {e}")
+            logger.error(f"Error converting {loggable_path(file_path)} to MP3: {loggable_error(e, file_path)}")
             raise
         except Exception as e:
-            logger.error(f"Error converting file to MP3: {e}")
+            logger.error(f"Error converting {loggable_path(file_path)} to MP3: {loggable_error(e, file_path)}")
             raise
 
     def parse_chunk_limit(self) -> Tuple[str, float]:
@@ -506,27 +555,31 @@ class AudioChunkingService:
 
             logger.info(f"Chunking config: mode={mode}, limit={limit_value}, source={chunking_config.source}")
             
+            # Chunks are at least 5 minutes long unless the connector's own
+            # limits require shorter ones. The count is chosen so that the
+            # chunks divide the file: a longer chunk at the same count would
+            # overlap its neighbours and send the same audio twice.
+            min_seconds = 300
             if mode == 'size':
-                # Size-based chunking
                 max_size_bytes = limit_value * 1024 * 1024 * 0.95  # 95% safety factor
                 num_chunks = max(1, math.ceil(converted_size / max_size_bytes))
-                
+                if total_duration / num_chunks < min_seconds:
+                    num_chunks = max(1, math.floor(total_duration / min_seconds))
                 logger.info(f"Size-based chunking: {limit_value}MB limit")
-                logger.info(f"File size {converted_size/1024/1024:.1f}MB requires {num_chunks} chunks")
-                
             else:  # duration-based
-                # Use the limit from the connector/config directly — connectors already
-                # declare their recommended_chunk_seconds with appropriate safety margins
-                num_chunks = max(1, math.ceil(total_duration / limit_value))
-
+                # Connectors declare their recommended_chunk_seconds with a safety margin
+                num_chunks = max(1, math.ceil(total_duration / max(limit_value, min_seconds)))
                 logger.info(f"Duration-based chunking: {limit_value}s limit")
-                logger.info(f"File duration {total_duration:.1f}s requires {num_chunks} chunks")
-            
-            # Calculate chunk duration
-            chunk_duration = total_duration / num_chunks
-            
-            # Apply minimum duration (5 minutes) but don't exceed file duration
-            chunk_duration = min(max(300, chunk_duration), total_duration)
+
+            # The connector's hard limits win over the minimum and the user's choice
+            if chunking_config.max_size_mb:
+                cap_bytes = chunking_config.max_size_mb * 1024 * 1024 * 0.95
+                num_chunks = max(num_chunks, math.ceil(converted_size / cap_bytes))
+            if chunking_config.max_duration_seconds:
+                num_chunks = max(num_chunks, math.ceil(total_duration / chunking_config.max_duration_seconds))
+            logger.info(f"File of {total_duration:.1f}s and {converted_size/1024/1024:.1f}MB requires {num_chunks} chunks")
+
+            chunk_duration = min(total_duration / num_chunks, total_duration)
             
             # Log final chunking plan
             expected_chunk_size_mb = (converted_size / num_chunks) / (1024 * 1024)
@@ -627,7 +680,7 @@ class AudioChunkingService:
                 
                 # Extract chunk from the converted MP3 file (more efficient than re-converting)
                 cmd = [
-                    'ffmpeg', '-i', mp3_path,
+                    'ffmpeg', *MEDIA_INPUT, '-i', mp3_path,
                     '-ss', str(current_start),
                     '-t', str(actual_duration),
                     '-acodec', 'copy',  # Copy codec since it's already in the right format
@@ -699,7 +752,7 @@ class AudioChunkingService:
                     os.remove(wav_path)
                     logger.debug(f"Cleaned up temporary WAV file: {wav_path}")
                 except Exception as e:
-                    logger.warning(f"Error cleaning up temporary WAV file: {e}")
+                    logger.warning(f"Error cleaning up temporary WAV file: {loggable_error(e, wav_path)}")
     
     def merge_transcriptions(self, chunk_results: List[Dict[str, Any]]) -> str:
         """
@@ -838,7 +891,7 @@ class AudioChunkingService:
             # Get detailed audio information using ffprobe
             cmd = [
                 'ffprobe', '-v', 'quiet', '-print_format', 'json',
-                '-show_format', '-show_streams', chunk_path
+                '-show_format', '-show_streams', *MEDIA_INPUT, chunk_path
             ]
             
             result = subprocess.run(cmd, capture_output=True, check=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS)
@@ -873,7 +926,7 @@ class AudioChunkingService:
             return analysis
             
         except Exception as e:
-            logger.warning(f"Error analyzing chunk audio properties: {e}")
+            logger.warning(f"Error analyzing chunk audio properties: {loggable_error(e)}")
             return {'error': str(e)}
     
     def log_processing_statistics(self, chunk_results: List[Dict[str, Any]]) -> None:
@@ -1007,18 +1060,108 @@ class AudioChunkingService:
                 os.remove(temp_mp3_path)
                 logger.debug(f"Cleaned up temporary MP3 file: {temp_mp3_path}")
             except Exception as e:
-                logger.warning(f"Error cleaning up temporary MP3 file: {e}")
+                logger.warning(f"Error cleaning up temporary MP3 file: {loggable_error(e, temp_mp3_path)}")
 
 def get_audio_duration_ffprobe(file_path: str) -> Optional[float]:
     """Get actual audio duration using ffprobe."""
     try:
         result = subprocess.run([
             'ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-            '-of', 'default=noprint_wrappers=1:nokey=1', file_path
+            '-of', 'default=noprint_wrappers=1:nokey=1', *MEDIA_INPUT, file_path
         ], capture_output=True, check=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS)
         return float(decode_ffmpeg_output(result.stdout).strip())
     except Exception:
         return None
+
+
+def _reference_spans(segments):
+    """Return solo turns in time order. None marks speech that blocks a join."""
+    events = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            seg = {k: getattr(seg, k, None) for k in ('speaker', 'start_time', 'start', 'end_time', 'end')}
+        speaker = seg.get('speaker')
+        if is_unidentified_speaker(speaker):
+            speaker = None
+        try:
+            start = float(seg['start_time'] if seg.get('start_time') is not None else seg.get('start'))
+            end = float(seg['end_time'] if seg.get('end_time') is not None else seg.get('end'))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and 0 <= start < end:
+            events.extend(((start, speaker, 1), (end, speaker, -1)))
+
+    # Count overlapping segments of the same speaker as one voice. Apply all
+    # changes at a timestamp together so two turns may share an endpoint.
+    spans = []
+    active = Counter()
+    previous = 0.0
+    for time, changes in groupby(sorted(events, key=itemgetter(0)), key=itemgetter(0)):
+        if active:
+            speaker = next(iter(active)) if len(active) == 1 else None
+            if spans and spans[-1][0] == speaker and spans[-1][2] == previous:
+                spans[-1] = (speaker, spans[-1][1], time)
+            else:
+                spans.append((speaker, previous, time))
+        for _, speaker, delta in changes:
+            active[speaker] += delta
+            if not active[speaker]:
+                del active[speaker]
+        previous = time
+    return spans
+
+
+def solo_speech_runs(segments, max_pause=1.0):
+    """Per speaker, the stretches where that speaker is alone.
+
+    Built on _reference_spans, so "alone" has one definition: an overlap with
+    another voice is cut off the turn, an unidentified voice blocks like any
+    other voice, and a segment without usable times is skipped. Consecutive
+    solo spans of one speaker are one run when the pause between them is
+    shorter than max_pause and no other speech is in it.
+
+    Returns {speaker: [(start, end, speech_seconds)]} in time order. A run
+    from start to end holds its pauses; speech_seconds counts the speech only.
+    """
+    runs = {}
+    previous = None
+    for speaker, start, end in _reference_spans(segments):
+        if speaker is not None:
+            own = runs.setdefault(speaker, [])
+            if previous == speaker and start - own[-1][1] < max_pause:
+                own[-1] = (own[-1][0], end, own[-1][2] + end - start)
+            else:
+                own.append((start, end, end - start))
+        previous = speaker
+    return runs
+
+
+def _reference_windows(segments, min_duration, max_duration):
+    """Prefer a single clean turn. Only bridge a short pause without other speech."""
+    best, trimmed, combined = {}, {}, {}
+    previous = None
+    first_start = last_end = speech = 0.0
+    for speaker, start, end in _reference_spans(segments):
+        if speaker is None:
+            previous = None
+            continue
+        duration = end - start
+        if min_duration <= duration <= max_duration:
+            if speaker not in best or duration > best[speaker][1]:
+                best[speaker] = (start, duration)
+        elif duration > max_duration:
+            trimmed.setdefault(speaker, (start, max_duration))
+
+        # Only consecutive turns of this speaker can be joined. A pause is
+        # part of the clip but does not count towards the speech minimum.
+        if previous != speaker or start - last_end >= 1.0 or end - first_start > max_duration:
+            first_start, speech = start, 0.0
+        speech += duration
+        if speech >= min_duration and end - first_start <= max_duration:
+            combined.setdefault(speaker, (first_start, end - first_start))
+        previous, last_end = speaker, end
+
+    return {**combined, **trimmed, **best}
 
 
 def extract_speaker_samples(
@@ -1050,109 +1193,42 @@ def extract_speaker_samples(
     OPENAI_MIN_DURATION = 1.2
     OPENAI_MAX_DURATION = 10.0
 
-    # Group segments by speaker
-    speaker_segments: Dict[str, List[Dict]] = {}
-    for seg in segments:
-        # Handle both dict and object segments
-        if isinstance(seg, dict):
-            speaker = seg.get('speaker', 'Unknown')
-            # Use explicit None checks: a literal 0.0 start (segment at the very
-            # beginning) is valid and must not be treated as missing.
-            start = seg.get('start_time')
-            if start is None:
-                start = seg.get('start')
-            end = seg.get('end_time')
-            if end is None:
-                end = seg.get('end')
-        else:
-            speaker = getattr(seg, 'speaker', 'Unknown')
-            start = getattr(seg, 'start_time', None)
-            if start is None:
-                start = getattr(seg, 'start', None)
-            end = getattr(seg, 'end_time', None)
-            if end is None:
-                end = getattr(seg, 'end', None)
-
-        if speaker == 'Unknown' or start is None or end is None:
-            continue
-
-        if speaker not in speaker_segments:
-            speaker_segments[speaker] = []
-        speaker_segments[speaker].append({'start': start, 'end': end})
-
-    if not speaker_segments:
-        logger.warning("No valid speaker segments found for sample extraction")
+    windows = _reference_windows(segments, min_duration, max_duration)
+    if not windows:
+        logger.warning("No suitable solo speech found for sample extraction")
         return {}
 
-    # Sort speakers to get consistent ordering (A, B, C, D...)
-    sorted_speakers = sorted(speaker_segments.keys())[:max_speakers]
+    # Apply the provider's limit after excluding speakers with no clean clip.
+    sorted_speakers = sorted(windows)[:max_speakers]
     logger.info(f"Extracting samples for {len(sorted_speakers)} speakers: {sorted_speakers}")
 
+    # The speaker label is provider-controlled and stays a dictionary key
+    # only. File names come from enumeration order, so a label containing
+    # path separators or parent segments cannot steer a path. Containment
+    # is checked again before removal, in case the sample path was
+    # replaced after ffmpeg wrote it.
+    def _inside_output_dir(path):
+        try:
+            base = os.path.realpath(output_dir)
+            return os.path.commonpath([base, os.path.realpath(path)]) == base
+        except (ValueError, OSError):
+            return False
+
     speaker_samples = {}
-
-    for speaker in sorted_speakers:
-        segs = speaker_segments[speaker]
-
-        # Find the best segment for this speaker (ideally 1.5-9 seconds)
-        best_segment = None
-        best_duration = 0
-
-        for seg in segs:
-            duration = seg['end'] - seg['start']
-
-            # Prefer segments in the ideal range
-            if min_duration <= duration <= max_duration:
-                if duration > best_duration:
-                    best_segment = seg
-                    best_duration = duration
-
-        # If no segment in ideal range, try to find one we can trim
-        if not best_segment:
-            for seg in segs:
-                duration = seg['end'] - seg['start']
-                if duration >= min_duration:
-                    # Trim to max_duration if needed
-                    best_segment = {
-                        'start': seg['start'],
-                        'end': min(seg['end'], seg['start'] + max_duration)
-                    }
-                    best_duration = best_segment['end'] - best_segment['start']
-                    break
-
-        # Still no segment? Try combining multiple short segments
-        if not best_segment and len(segs) > 1:
-            # Sort by start time and try to find consecutive segments
-            sorted_segs = sorted(segs, key=lambda x: x['start'])
-            combined_start = sorted_segs[0]['start']
-            combined_end = sorted_segs[0]['end']
-
-            for i in range(1, len(sorted_segs)):
-                # If segments are close (within 1 second), combine them
-                if sorted_segs[i]['start'] - combined_end < 1.0:
-                    combined_end = sorted_segs[i]['end']
-                    if combined_end - combined_start >= min_duration:
-                        break
-
-            combined_duration = combined_end - combined_start
-            if combined_duration >= min_duration:
-                best_segment = {
-                    'start': combined_start,
-                    'end': min(combined_end, combined_start + max_duration)
-                }
-                best_duration = best_segment['end'] - best_segment['start']
-
-        if not best_segment:
-            logger.warning(f"Could not find suitable segment for speaker {speaker}")
-            continue
+    for index, speaker in enumerate(sorted_speakers):
+        start, best_duration = windows[speaker]
 
         # Extract the audio sample using ffmpeg
-        sample_filename = f"speaker_{speaker}_sample.mp3"
+        sample_filename = f"speaker_sample_{index}.mp3"
         sample_path = os.path.join(output_dir, sample_filename)
+        if not _inside_output_dir(sample_path):
+            logger.error(f"Refusing sample path outside output directory for speaker {speaker}")
+            continue
 
         try:
             cmd = [
-                'ffmpeg', '-i', audio_path,
-                '-ss', str(best_segment['start']),
+                'ffmpeg', *MEDIA_INPUT, '-i', audio_path,
+                '-ss', str(start),
                 '-t', str(best_duration),
                 '-acodec', 'libmp3lame',
                 '-b:a', '128k',
@@ -1177,21 +1253,27 @@ def extract_speaker_samples(
 
                     if actual_duration < OPENAI_MIN_DURATION:
                         logger.warning(f"Sample for speaker {speaker} too short ({actual_duration:.2f}s < {OPENAI_MIN_DURATION}s), skipping")
-                        os.remove(sample_path)
+                        if _inside_output_dir(sample_path):
+                            os.remove(sample_path)
+                        else:
+                            logger.error(f"Refusing to remove sample path outside output directory for speaker {speaker}")
                         continue
                     elif actual_duration > OPENAI_MAX_DURATION:
                         logger.warning(f"Sample for speaker {speaker} too long ({actual_duration:.2f}s > {OPENAI_MAX_DURATION}s), skipping")
-                        os.remove(sample_path)
+                        if _inside_output_dir(sample_path):
+                            os.remove(sample_path)
+                        else:
+                            logger.error(f"Refusing to remove sample path outside output directory for speaker {speaker}")
                         continue
 
                 speaker_samples[speaker] = sample_path
                 logger.info(f"Extracted {actual_duration:.1f}s sample for speaker {speaker} "
-                           f"(from {best_segment['start']:.1f}s to {best_segment['end']:.1f}s)")
+                           f"(from {start:.1f}s to {start + best_duration:.1f}s)")
             else:
                 logger.warning(f"Sample file not created for speaker {speaker}")
 
         except Exception as e:
-            logger.error(f"Error extracting sample for speaker {speaker}: {e}")
+            logger.error(f"Error extracting sample for speaker {speaker}: {loggable_error(e, audio_path)}")
 
     return speaker_samples
 
@@ -1226,15 +1308,11 @@ def samples_to_data_urls(speaker_samples: Dict[str, str]) -> Dict[str, str]:
             logger.debug(f"Converted speaker {speaker} sample to data URL ({len(b64_data)} bytes)")
 
         except Exception as e:
-            logger.error(f"Error converting speaker {speaker} sample to data URL: {e}")
+            logger.error(f"Error converting speaker {speaker} sample to data URL: {loggable_error(e)}")
 
     return data_urls
 
 
 class ChunkProcessingError(Exception):
     """Exception raised when chunk processing fails."""
-    pass
-
-class ChunkingNotSupportedError(Exception):
-    """Exception raised when chunking is not supported for the current configuration."""
     pass

@@ -5,7 +5,6 @@ This module defines models for audio recordings and their chunked transcriptions
 """
 
 import logging
-import os
 from datetime import datetime
 from sqlalchemy import func
 from sqlalchemy.orm import query_expression, validates
@@ -14,6 +13,34 @@ from src.utils import md_to_html
 
 logger = logging.getLogger(__name__)
 
+
+def copy_span_fields(start, end, duration):
+    """The kept span of one copy in duplicate_info (#761).
+
+    ``upload_trim_start`` and ``upload_trim_end`` are the stored bounds; NULL
+    keeps the start or the real end of the file. ``kept_seconds`` is the end
+    minus the start when the end is stored. With no stored end it is the
+    stored duration, which is already the length of the kept audio, or None
+    when no duration is stored.
+    """
+    if end is not None:
+        kept = end - (start or 0)
+    else:
+        kept = duration
+    return {'upload_trim_start': start, 'upload_trim_end': end, 'kept_seconds': kept}
+
+
+def resolved_span(start, end):
+    """A kept span with a blank start read as 0. A blank end stays None: the
+    end of the file, which is the same for every copy of one file."""
+    return (start or 0, end)
+
+
+
+def _is_owner(recording, user):
+    """recording_access.is_owner, imported when called (models load first)."""
+    from src.services.recording_access import is_owner
+    return is_owner(recording, user)
 
 class Recording(db.Model):
     """Main recording model storing audio files and their metadata."""
@@ -33,6 +60,9 @@ class Recording(db.Model):
     # to_list_dict can report has_notes without loading the notes text (#508).
     # None when the query did not compute it.
     list_has_notes = query_expression()
+    list_has_transcription = query_expression()
+    list_has_summary = query_expression()
+    list_has_translation = query_expression()
     transcription = db.Column(db.Text, nullable=True)
     # Language the transcription service reported for THIS recording, as an
     # ISO 639-1 code. Recorded at transcription time rather than read from the
@@ -55,7 +85,7 @@ class Recording(db.Model):
     # Time taken for the latest translation, in wall-clock seconds (#translation).
     translation_duration_seconds = db.Column(db.Integer, nullable=True)
     summary = db.Column(db.Text, nullable=True)
-    status = db.Column(db.String(50), default='PENDING')  # PENDING, PROCESSING, SUMMARIZING, COMPLETED, FAILED
+    status = db.Column(db.String(50), default='PENDING')  # src/models/recording_status.py
     audio_path = db.Column(db.String(500))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     meeting_date = db.Column(db.DateTime, nullable=True)
@@ -85,6 +115,11 @@ class Recording(db.Model):
     processing_source = db.Column(db.String(50), default='upload')  # upload, auto_process, recording
     error_message = db.Column(db.Text, nullable=True)  # Store detailed error messages
     file_hash = db.Column(db.String(64), nullable=True)  # SHA-256 hash for duplicate detection
+    # Whole seconds kept from the uploaded file. NULL keeps the start or the
+    # real end. Duplicate detection and voice-recorder reuse match these with
+    # the file hash. A later trim in the transcript editor does not change them.
+    upload_trim_start = db.Column(db.Integer, nullable=True)
+    upload_trim_end = db.Column(db.Integer, nullable=True)
 
     # Per-upload override for VIDEO_RETENTION. When True, the processing
     # pipeline extracts audio and discards the video stream even if the
@@ -119,6 +154,32 @@ class Recording(db.Model):
     resolved_hotwords = db.Column(db.Text, nullable=True)
     resolved_initial_prompt = db.Column(db.Text, nullable=True)
 
+    # Replacements that the owner's automatic transcript corrections made in
+    # the stored transcript when it was transcribed
+    # (src/services/transcript_corrections.py). The rules changed the wording
+    # before it was saved, so the recording's details show the number. NULL:
+    # none, as for every recording from before the column existed.
+    transcript_corrections_applied = db.Column(db.Integer, nullable=True)
+
+    # The prompt that produced the current summary (#584), in its editable
+    # form: before {{variable}} substitution and without the instructions
+    # added for one run. Source: 'tag', 'tags', 'folder', 'user', 'admin',
+    # 'default' or 'custom'; source name: the tag or folder names. User id:
+    # whose run it was, the only user the text is shown to. All NULL without
+    # a generated summary and for summaries from before the columns existed.
+    summary_prompt_used = db.Column(db.Text, nullable=True)
+    summary_prompt_source = db.Column(db.String(16), nullable=True)
+    summary_prompt_source_name = db.Column(db.Text, nullable=True)
+    summary_prompt_user_id = db.Column(db.Integer, nullable=True)
+
+    # A summary asked for by an edit (new speaker names, an edited transcript,
+    # a trim) while the recording was processing: the id of the user who
+    # asked, whose prompt the summary uses. finish_processing queues it when
+    # the processing ends, unless a summary job started after the edit; a
+    # failure, a cancel, a reset or a new reprocess clears it
+    # (reprocessing.follow_up_summary_after_edit). NULL: none is pending.
+    follow_up_summary_user_id = db.Column(db.Integer, nullable=True)
+
     # Rendered auto-export filename WITHOUT the .md extension (#348). Set on
     # first export and authoritative from then on: re-exports overwrite this
     # file and deletion renames it. Null = legacy "recording_{id}" naming, so
@@ -127,6 +188,13 @@ class Recording(db.Model):
 
     # Folder relationship (one-to-many: a recording belongs to at most one folder)
     folder_id = db.Column(db.Integer, db.ForeignKey('folder.id', ondelete='SET NULL'), nullable=True, index=True)
+    # Whom the folder's share settings included when the recording was put in
+    # it, as RecordingTag.share_level. NULL: as the folder's settings say.
+    folder_share_level = db.Column(db.Integer, nullable=True)
+
+    # The recording list reads one user's recordings newest first, and the
+    # count filters them by user alone.
+    __table_args__ = (db.Index('ix_recording_user_created', 'user_id', 'created_at'),)
 
     # Relationships
     folder = db.relationship('Folder', back_populates='recordings')
@@ -187,6 +255,22 @@ class Recording(db.Model):
 
         return visible_tags
 
+    def get_display_tags(self, viewer_user, member_group_ids=None):
+        """The tags the web app shows the viewer on this recording.
+
+        The visible tags (get_visible_tags) and, on a recording the viewer
+        owns, the group tags of groups the viewer is not in: such a tag
+        shares the owner's recording with its group, and the owner may
+        remove it (tag_remove_error). Only the display uses them; prompts,
+        templates and transcription defaults read get_visible_tags, so the
+        settings of such a tag do not apply to the owner's recording.
+        """
+        visible = self.get_visible_tags(viewer_user, member_group_ids)
+        if viewer_user is None or not _is_owner(self, viewer_user):
+            return visible
+        shown = {tag.id for tag in visible}
+        return [tag for tag in (self.tags or []) if tag.id in shown or tag.group_id]
+
     @validates('title')
     def _clip_title(self, key, value):
         # The column holds 200 characters; PostgreSQL refuses a longer value,
@@ -213,7 +297,7 @@ class Recording(db.Model):
             return self.notes
 
         from src.studio.admin_owner import on_recording as _studio_as_owner  # studio add-on: an administrator acts as the owner (src/studio/admin_owner.py)
-        if self.user_id == user.id or _studio_as_owner(user, self):  # studio add-on: the recording's own notes
+        if _is_owner(self, user) or _studio_as_owner(user, self):  # studio add-on: the recording's own notes
             return self.notes  # Owner sees Recording.notes
         else:
             # Shared user sees their personal notes
@@ -282,17 +366,20 @@ class Recording(db.Model):
         rows = (
             cls.query
             .filter(cls.user_id == user_id, cls.file_hash != None)  # noqa: E711
-            .with_entities(cls.id, cls.title, cls.created_at, cls.file_hash)
+            .with_entities(cls.id, cls.title, cls.created_at, cls.file_hash,
+                           cls.upload_trim_start, cls.upload_trim_end, cls.audio_duration_seconds)
             .order_by(cls.created_at)
             .all()
         )
         grouped = {}
-        for rid, title, created, fh in rows:
-            grouped.setdefault(fh, []).append((rid, title, created))
+        for rid, title, created, fh, start, end, duration in rows:
+            grouped.setdefault(fh, []).append((rid, title, created, start, end, duration))
         out = {}
         for fh, items in grouped.items():
             if len(items) <= 1:
                 continue
+            # is_same_span depends on the row being serialized, so
+            # _dup_from_map_or_query adds it; the map is shared by the page.
             out[fh] = {
                 'total_copies': len(items),
                 'copies': [
@@ -300,8 +387,9 @@ class Recording(db.Model):
                         'id': rid,
                         'title': title,
                         'created_at': created.isoformat() if created else None,
+                        **copy_span_fields(start, end, duration),
                     }
-                    for (rid, title, created) in items
+                    for (rid, title, created, start, end, duration) in items
                 ],
             }
         return out
@@ -318,9 +406,11 @@ class Recording(db.Model):
             Recording.user_id == self.user_id,
             Recording.file_hash == self.file_hash,
         ).with_entities(
-            Recording.id, Recording.title, Recording.created_at
+            Recording.id, Recording.title, Recording.created_at,
+            Recording.upload_trim_start, Recording.upload_trim_end, Recording.audio_duration_seconds,
         ).order_by(Recording.created_at).all()
         if len(dupes) > 1:
+            own_span = resolved_span(self.upload_trim_start, self.upload_trim_end)
             return {
                 'total_copies': len(dupes),
                 'copies': [
@@ -328,7 +418,10 @@ class Recording(db.Model):
                         'id': d.id,
                         'title': d.title or f'#{d.id}',
                         'created_at': d.created_at.isoformat() if d.created_at else None,
-                        'is_self': d.id == self.id
+                        'is_self': d.id == self.id,
+                        **copy_span_fields(d.upload_trim_start, d.upload_trim_end, d.audio_duration_seconds),
+                        'is_same_span': (d.id == self.id
+                                         or resolved_span(d.upload_trim_start, d.upload_trim_end) == own_span),
                     }
                     for d in dupes
                 ]
@@ -358,20 +451,34 @@ class Recording(db.Model):
         else:
             visible_tags = self.get_visible_tags(viewer_user)
             tag_dict, folder_dict = (lambda tag: tag.to_dict()), (lambda folder: folder.to_dict())
-        is_foreign = viewer_user is not None and self.user_id != viewer_user.id
+        is_foreign = viewer_user is not None and not _is_owner(self, viewer_user)
+        # While folders are off, the recording's folder is not shown, to the
+        # owner or anyone else; folder_id stays stored
+        from src.services.folder_assign import folders_enabled
+        in_folder = self.folder_id is not None and self.folder is not None and folders_enabled()
 
         if not is_foreign:
-            tags = [tag_dict(tag) for tag in visible_tags] if visible_tags else []
-            folder = folder_dict(self.folder) if self.folder else None
-            return tags, folder, self.folder_id
+            # The owner also sees the group tags of groups they are not in
+            # (get_display_tags), marked like a share-reason tag: not a tag
+            # of theirs to filter by, but one they may remove. Such a tag
+            # shows its name, colour and group only, never the group's
+            # prompts, defaults or counts.
+            shown = batch.display_tags(self) if batch is not None else self.get_display_tags(viewer_user)
+            visible_ids = {tag.id for tag in visible_tags or []}
+            tags = [tag_dict(tag) if tag.id in visible_ids else {
+                'id': tag.id, 'name': tag.name, 'color': tag.color, 'group_id': tag.group_id,
+                'is_group_tag': True, 'group_name': tag.group.name if tag.group else None,
+                'is_foreign': True,
+            } for tag in shown or []]
+            if not in_folder:
+                return tags, None, None
+            return tags, folder_dict(self.folder), self.folder_id
 
-        from src.models.sharing import InternalShare
         if share_map is not None:
             share = share_map.get(self.id)
         else:
-            share = InternalShare.query.filter_by(
-                recording_id=self.id, shared_with_user_id=viewer_user.id
-            ).first()
+            from src.services.recording_access import shares_of
+            share = shares_of(viewer_user, [self.id]).get(self.id)
         reason_tag_id = share.source_tag_id if share else None
         reason_folder_id = getattr(share, 'source_folder_id', None) if share else None
 
@@ -393,11 +500,25 @@ class Recording(db.Model):
                 td = tag_dict(tag)
                 td['is_foreign'] = True
                 tags.append(td)
-        if reason_folder_id and self.folder_id == reason_folder_id and self.folder:
+        if reason_folder_id and self.folder_id == reason_folder_id and in_folder:
             folder = folder_dict(self.folder)
             folder['is_foreign'] = True
             return tags, folder, self.folder_id
         return tags, None, None
+
+    @property
+    def audio_revision(self):
+        """A short version of the stored audio file, or None without one.
+
+        The players put it in the audio address (/audio/<id>?v=...): a convert
+        job, a trim, a remux or the legacy video extraction store another file
+        (another locator, size or type) under the same recording id (#707).
+        """
+        if not self.audio_path:
+            return None
+        import hashlib
+        key = f"{self.audio_path}|{self.file_size or ''}|{self.mime_type or ''}"
+        return hashlib.sha1(key.encode('utf-8')).hexdigest()[:12]
 
     def updated_at_z(self):
         """updated_at (created_at before the first change) as ISO 8601 with Z."""
@@ -438,9 +559,20 @@ class Recording(db.Model):
             ).scalar() or 0
             duplicate_info = self._dup_from_map_or_query(duplicate_info_map)
 
+        from src.utils import system_settings
+        if batch is not None:
+            attachment_count = batch.attachment_counts.get(self.id, 0)
+        elif system_settings.get('enable_attachments'):
+            from src.models.attachment import RecordingAttachment
+            attachment_count = db.session.query(func.count(RecordingAttachment.id)).filter(
+                RecordingAttachment.recording_id == self.id
+            ).scalar() or 0
+        else:
+            attachment_count = 0
+
         tags_ser, folder_ser, folder_id_ser = self._serialize_tags_and_folder(viewer_user, share_map, batch)
 
-        return {
+        data = {
             'id': self.id,
             'title': self.title,
             'participants': self.participants,
@@ -467,6 +599,7 @@ class Recording(db.Model):
             # (issue #323) creates the row before its audio is stitched, so the
             # UI uses this to keep the play button disabled until the file lands.
             'audio_ready': bool(self.audio_path) and self.audio_deleted_at is None,
+            'audio_revision': self.audio_revision,
             'deletion_exempt': self.deletion_exempt,
             'folder_id': folder_id_ser,
             'folder': folder_ser,
@@ -474,9 +607,43 @@ class Recording(db.Model):
             'duplicate_info': duplicate_info,
             'shared_with_count': shared_with_count,
             'public_share_count': public_share_count,
+            # The number of files (0 while files are turned off): the merge
+            # dialog says that the files of deleted originals are moved,
+            # without loading the files of every recording.
+            'attachment_count': attachment_count,
             'audio_duration': self.get_audio_duration(),
             'keep_audio_only': self.keep_audio_only,
         }
+        return self._for_viewer(data, viewer_user, batch)
+
+    def _for_viewer(self, data, viewer_user, batch):
+        """Replace what belongs to the owner alone in a serialized recording,
+        for every viewer who is not the owner (viewer_user None: no viewer).
+
+        The one place that decides which fields a recipient does not get:
+        the owner's other copies of the file, the share and link counts, and
+        the hints and prompt variables of the owner's runs. The inbox, star
+        and archive flags and has_notes are the viewer's own.
+        """
+        if viewer_user is None or _is_owner(self, viewer_user):
+            return data
+        data.update(duplicate_info=None, shared_with_count=0, public_share_count=0)
+        for field, blank in (('prompt_variables', {}), ('resolved_hotwords', None),
+                             ('resolved_initial_prompt', None)):
+            if field in data:
+                data[field] = blank
+        if batch is not None:
+            state = batch.states.get(self.id)
+        else:
+            from src.models.sharing import SharedRecordingState
+            state = SharedRecordingState.query.filter_by(
+                recording_id=self.id, user_id=viewer_user.id).first()
+        data['is_inbox'] = bool(state.is_inbox) if state and state.is_inbox is not None else True
+        data['is_highlighted'] = bool(state and state.is_highlighted)
+        data['is_archived'] = bool(state and state.is_archived)
+        if 'has_notes' in data:
+            data['has_notes'] = bool(state and (state.personal_notes or '').strip())
+        return data
 
     def _dup_from_map_or_query(self, duplicate_info_map):
         """Use a pre-batched duplicate-info map when provided, else fall
@@ -490,13 +657,27 @@ class Recording(db.Model):
             entry = duplicate_info_map.get(self.file_hash)
             if not entry:
                 return None
-            # Annotate is_self for the current row, matching the
-            # legacy per-row payload shape.
+            # Annotate is_self and is_same_span for the current row,
+            # matching the per-row payload shape.
+            own_span = resolved_span(self.upload_trim_start, self.upload_trim_end)
             copies = []
             for c in entry['copies']:
-                copies.append({**c, 'is_self': c['id'] == self.id})
+                is_self = c['id'] == self.id
+                same = is_self or resolved_span(c['upload_trim_start'], c['upload_trim_end']) == own_span
+                copies.append({**c, 'is_self': is_self, 'is_same_span': same})
             return {'total_copies': entry['total_copies'], 'copies': copies}
         return self.get_duplicate_info()
+
+    def set_summary_prompt_used(self, prompt, source, name, user_id):
+        """Store the prompt of the summary being saved (see the columns)."""
+        self.summary_prompt_used = prompt or None
+        self.summary_prompt_source = (source or None) if prompt else None
+        self.summary_prompt_source_name = (name or None) if prompt else None
+        self.summary_prompt_user_id = user_id if prompt else None
+
+    def clear_summary_prompt_used(self):
+        """The summary is gone or was not generated: no prompt belongs to it."""
+        self.set_summary_prompt_used(None, None, None, None)
 
     def to_dict(self, include_html=True, viewer_user=None, duplicate_info_map=None, share_map=None, batch=None):
         """
@@ -567,6 +748,7 @@ class Recording(db.Model):
             'is_highlighted': self.is_highlighted,
             'is_archived': bool(self.is_archived),
             'mime_type': self.mime_type,
+            'audio_revision': self.audio_revision,
             'audio_deleted_at': self.audio_deleted_at.isoformat() if self.audio_deleted_at else None,
             'audio_available': self.audio_deleted_at is None,
             'audio_duration': self.get_audio_duration(allow_probe_fallback=False),
@@ -578,6 +760,7 @@ class Recording(db.Model):
             'prompt_variables': self.prompt_variables or {},
             'resolved_hotwords': self.resolved_hotwords,
             'resolved_initial_prompt': self.resolved_initial_prompt,
+            'transcript_corrections_applied': self.transcript_corrections_applied,
             'duplicate_info': duplicate_info,
             'shared_with_count': shared_with_count,
             'public_share_count': public_share_count,
@@ -592,7 +775,7 @@ class Recording(db.Model):
             data['notes_html'] = ""
             data['summary_html'] = ""
 
-        return data
+        return self._for_viewer(data, viewer_user, batch)
 
 
 class TranscriptChunk(db.Model):

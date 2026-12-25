@@ -6,10 +6,10 @@ Speakr is a powerful self-hosted transcription platform that helps you capture, 
   <img src="assets/images/screenshots/main-view.png" alt="Main Interface" style="border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
 </div>
 
-!!! success "Latest Release: v0.11.0: Phone layout, processing queue, audit log, keyboard shortcuts"
-    The phone layout is rebuilt, the processing queue and notifications are new, site admins have an audit log, and keyboard shortcuts are available on the desktop.
+!!! success "Latest Release: v0.12.17: security improvements and fixes for audio processing"
+    Before the update, please check the settings `SESSION_COOKIE_SECURE` and `SECRET_KEY`. The steps are in the upgrade notes.
 
-    See the [full release notes](https://github.com/murtaza-nasir/speakr/releases/tag/v0.11.0) for details.
+    See the [full release notes](https://github.com/murtaza-nasir/speakr/releases/tag/v0.12.17) for details.
 
 ## Quick Navigation
 
@@ -68,8 +68,8 @@ Speakr takes a recording from raw audio to organized, searchable, shareable know
   <div class="feature-card">
     <h4>Transcribe</h4>
     <ul>
-      <li><a href="features#multi-engine-support">Bring your own engine: WhisperX, OpenAI, Mistral, custom ASR</a></li>
-      <li><a href="features#speaker-diarization">Speaker diarization</a> and <a href="features#speaker-management">voice profiles</a> (WhisperX backend)</li>
+      <li><a href="features#multi-engine-support">Bring your own engine: WhisperX, OpenAI, Mistral, AssemblyAI, Tencent, audio.cpp and custom ASR</a></li>
+      <li><a href="features#speaker-diarization">Speaker diarization</a> and <a href="features#speaker-management">voice profiles</a> (every backend that returns speaker embeddings, such as WhisperX or OpenASR from openasr#379 onward)</li>
       <li><a href="features#language-support">Auto-detect plus the full Whisper language list</a></li>
       <li>Custom vocabulary and hotwords (most effective with WhisperX)</li>
     </ul>
@@ -80,7 +80,7 @@ Speakr takes a recording from raw audio to organized, searchable, shareable know
     <ul>
       <li><a href="features#automatic-summarization">Customizable AI summaries</a></li>
       <li>Event extraction and per-recording chat</li>
-      <li><a href="user-guide/inquire-mode">Inquire Mode: semantic search across everything</a></li>
+      <li><a href="user-guide/inquire-mode">Ask Ambrose: semantic search across everything</a></li>
     </ul>
   </div>
 
@@ -128,31 +128,35 @@ Learn more about [audio synchronization features](user-guide/transcripts.md#audi
 
 ## Latest Updates
 
-!!! info "Version 0.11.0 - Phone layout, processing queue, audit log, keyboard shortcuts"
-    The audit log is on after the upgrade. Read the Upgrading section of the release notes for the audit log settings, incognito, webhook delivery records and the admin routes.
+!!! info "Version 0.12.17"
+    - Security: session cookies are now sent only over HTTPS when `APP_BASE_URL` is an https address. If users also sign in over plain HTTP, set `SESSION_COOKIE_SECURE=false` before the update.
+    - Security: Speakr can no longer be started with a placeholder from the example files as `SECRET_KEY`. For a key shorter than 32 bytes, a warning is logged at startup.
+    - Security: for LDAP users without a Speakr account, the limit for wrong passwords is now shared by all worker processes.
+    - Fixed: processing could be blocked by a damaged audio file without a duration.
 
-    - **Interface** - A rebuilt phone layout, a new processing queue with cancel, notifications in one color per type, and keyboard shortcuts.
-    - **Administration** - An audit log with filters and export, a Last active column, and four optional settings.
-    - **Privacy** - Metadata-only logging for incognito, ids in place of names in the log, and a documentation page on stored and logged data.
-    - **Fixes** - User deletion on PostgreSQL, and titles of other users' failed recordings in admin answers.
+!!! info "Version 0.12.16"
+    - Security: a person could register with the email address of another person as username. When a recording was then shared with that email address, or a group member was added by that email address, access was given to the wrong account. An email address is now matched only with the account that has this address. Versions 0.10.23 to 0.12.15 are affected.
+    - A new username can contain an `@` only if the username is the email address of the same account.
 
-!!! info "Version 0.10.23-alpha - Segment editor with a timeline, long transcripts, group creation"
-    No action is required. A security fix for public share pages is included. Read the Upgrading section of the release notes for the changes to WhisperX jobs, user search, sharing through the API and API v1.
+!!! info "Version 0.12.15"
+    - Meeting bots: when several users ask for a bot in the same meeting, one bot is sent. The recording can be shared with these users, or each user receives a separate recording.
+    - Administrators see a warning when more bots are needed for the coming calendar meetings than the limits allow.
+    - Sharing: owners can turn off editing and re-sharing for every share of their recordings, or revoke the share. Only the owner can trim a recording.
+    - New option in the account settings to sign out of all browsers. Administrators can set the default or turn the option on for all accounts.
+    - An API key can be entered for a WhisperX service (0.5.3 or later).
+    - The Docker image is smaller. `bash`, `apt` and `pip` are no longer included.
+    - Fixed: when a recording was sent in parts, some parts could be missing after a connection failure or a reload of the page.
 
-    - **Editing** - A timeline with the waveform, drag editing, undo and redo, and drafts in the segment editor.
-    - **Long transcripts** - Fast display on the recording page, on public share links and in Identify speakers, with a find bar on Ctrl+F.
-    - **Administration** - Settings for who can create groups and who users can find when sharing, and asynchronous WhisperX jobs.
-    - **Fixes** - Shared summaries and notes on public links, voice-match suggestions, and the recording shown after quick selection.
-
-!!! info "Version 0.10.22-alpha - Scope limits per SSO app, themed notifications, layout fixes"
-    Two settings are added at startup without a value, so nothing changes until an admin sets them. Read the Upgrading section of the release notes for the changes to token exchange and webhooks.
-
-    - **Single sign-on** - Scope limits and display names per app, and a refusal code when a person has no Speakr account yet.
-    - **Interface** - Notifications in the interface theme, the recording header on tablets and portrait videos on phones.
-    - **Fixes** - Shares after tag group changes, failure notices for empty and over-budget transcriptions, and `.weba` files in the watch folder.
+!!! info "Version 0.12.14"
+    - Outlook calendar for meeting bots: users with permission to send meeting bots can connect an Outlook calendar in the account settings. A bot is then sent to each chosen meeting about a minute before the start. Work, school and personal Microsoft accounts can be used, after an administrator has registered an app with Microsoft.
+    - The messages on the account page have the same design as in the rest of the app.
+    - Audio files are analyzed once after an upload instead of several times.
+    - New system setting `firefox_direct_pages`, off by default, for servers on a private address when pages are loaded incompletely in Firefox.
+    - Fixed: the download of a transcript from the WhisperX service could continue after the time limit or after a cancellation.
+    - For scripts: the old address `/recordings` is redirected to `/api/recordings`. The recordings are returned in pages of 25, and sign-in is required.
 
 !!! note "Earlier releases"
-    Release notes for v0.10.21 and earlier are on the [GitHub Releases page](https://github.com/murtaza-nasir/speakr/releases).
+    Release notes for earlier versions are on the [GitHub Releases page](https://github.com/murtaza-nasir/speakr/releases).
 
 ## Getting Help
 

@@ -4,9 +4,13 @@
  */
 
 import { savedColorScheme } from '../utils/theme-defaults.js';
+import { canEditRecording } from '../utils/recording-rules.js';
 import { filenameFromContentDisposition } from '../utils/content-disposition.js';
 import { confirmDialog } from '../utils/dialogs.js';
 import { realSpeakers } from '../utils/speaker-labels.js';
+import { audioAddress, holdPlayback, isAddressOf, replacedRevision, resumePlayback, revisionAfter } from '../utils/reload-players.js';
+import { loadEasyMDE } from '../utils/easymde-loader.js';
+import { saveRecordingMetadata } from '../utils/metadata-save.js';
 import { displayedTranscript as studioDisplayedTranscript } from '../../studio/speaker-view.js';  // studio add-on: no placeholder speaker
 
 /**
@@ -41,6 +45,14 @@ const syncEditorFullscreen = () => {
     document.body.classList.toggle('md-editor-fullscreen', !!document.querySelector('.editor-fullscreen, .CodeMirror-fullscreen'));
 };
 
+// The title field is rendered twice, in the desktop header and in the phone
+// bar, and only one of them is on screen. Vue does not render `ref`, so the
+// fields are found by their data-title-input attribute (#686).
+export function visibleTitleInput(root) {
+    const fields = Array.from((root || document).querySelectorAll('input[data-title-input]'));
+    return fields.find(field => field.getClientRects().length > 0) || null;
+}
+
 export function useUI(state, utils, processedTranscription) {
     const {
         isDarkMode, currentColorScheme, colorSchemes, isSidebarCollapsed,
@@ -66,11 +78,53 @@ export function useUI(state, utils, processedTranscription) {
 
     const autoSaveDelay = 2000; // 2 seconds
 
+    // The editors now wait for the EasyMDE bundle before they mount, so two
+    // callers arriving while it loads must not both construct one editor on
+    // the same textarea.
+    let loadingSummaryEditor = false;
+    let loadingNotesEditor = false;
+    let loadingRecordingNotesEditor = false;
+
     const { showToast, nextTick, t } = utils;
     const { ref, computed, watch } = Vue;
 
     // isMobile computed
     const isMobile = computed(() => windowWidth.value < 768);
+
+    // The address of the open recording's audio in its players (#707):
+    // /audio/<id>?v=<audio_revision>. The revision is the one the players
+    // were loaded with; a refreshed copy of the recording that reports
+    // another one loads the new file (the watcher in initializeUI).
+    const playerAudio = ref({ id: null, revision: null });
+    const playerRevision = (recording) => {
+        if (!recording) return null;
+        const held = playerAudio.value;
+        return held.id === recording.id ? held.revision : (recording.audio_revision ?? null);
+    };
+    const selectedAudioSrc = computed(() => {
+        const recording = selectedRecording.value;
+        if (!recording || recording.id == null) return '';
+        return audioAddress(`/audio/${recording.id}`, playerRevision(recording));
+    });
+
+    // A player of the open recording reported an error. When the stored file
+    // was replaced meanwhile (the server refuses a range of the old one with
+    // a 410), the players load the current file at the same position.
+    const handlePlayerError = async (event) => {
+        const media = event.target;
+        const recording = selectedRecording.value;
+        if (!media || !['AUDIO', 'VIDEO'].includes(media.tagName) || !recording || recording.id == null) return;
+        const route = `/audio/${recording.id}`;
+        if (!isAddressOf(media.getAttribute('src'), route)) return;
+        const latest = await replacedRevision(route, playerRevision(recording), async () => {
+            const response = await fetch(`/recording/${recording.id}/status`);
+            if (!response.ok) return undefined;
+            return (await response.json()).audio_revision;
+        });
+        if (latest !== undefined && selectedRecording.value && selectedRecording.value.id === recording.id) {
+            selectedRecording.value = { ...selectedRecording.value, audio_revision: latest };
+        }
+    };
 
     // Toggle dark mode
     const toggleDarkMode = () => {
@@ -412,28 +466,8 @@ export function useUI(state, utils, processedTranscription) {
     const saveInlineEdit = async (field) => {
         if (!selectedRecording.value) return;
 
-        const fullPayload = {
-            id: selectedRecording.value.id,
-            title: selectedRecording.value.title,
-            participants: selectedRecording.value.participants,
-            notes: selectedRecording.value.notes,
-            summary: selectedRecording.value.summary,
-            meeting_date: selectedRecording.value.meeting_date
-        };
-
         try {
-            const csrfTokenValue = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
-            const response = await fetch('/save', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRFToken': csrfTokenValue
-                },
-                body: JSON.stringify(fullPayload)
-            });
-
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || t('messages.saveMetadataFailed'));
+            const data = await saveRecordingMetadata(selectedRecording.value, t('messages.saveMetadataFailed'));
 
             // Update the recording with returned HTML
             if (data.recording) {
@@ -466,7 +500,7 @@ export function useUI(state, utils, processedTranscription) {
         if (!selectedRecording.value) return;
 
         // Check if user has permission to edit
-        if (selectedRecording.value.can_edit === false) {
+        if (!canEditRecording(selectedRecording.value)) {
             showToast(t('messages.noPermissionToEdit'), 'fa-exclamation-circle', 3000, 'error');
             return;
         }
@@ -476,8 +510,8 @@ export function useUI(state, utils, processedTranscription) {
             state.originalTitle.value = selectedRecording.value.title || '';
             state.editingTitle.value = true;
             nextTick(() => {
-                // Focus the input field
-                const titleInput = document.querySelector('input[ref="titleInput"]');
+                // Focus the field that is on screen
+                const titleInput = visibleTitleInput(document);
                 if (titleInput) {
                     titleInput.focus();
                     titleInput.select();
@@ -536,7 +570,9 @@ export function useUI(state, utils, processedTranscription) {
         if (editingSummary.value) {
             tempSummaryContent.value = selectedRecording.value?.summary || '';
             nextTick(() => {
-                initializeSummaryMarkdownEditor();
+                initializeSummaryMarkdownEditor().catch((error) => {
+                    console.error('Failed to initialize summary markdown editor:', error);
+                });
             });
         }
     };
@@ -565,10 +601,17 @@ export function useUI(state, utils, processedTranscription) {
         await saveInlineEdit('summary');
     };
 
-    const initializeSummaryMarkdownEditor = () => {
+    const initializeSummaryMarkdownEditor = async () => {
         if (!summaryMarkdownEditor.value) return;
+        if (loadingSummaryEditor) return;
 
+        loadingSummaryEditor = true;
         try {
+            await loadEasyMDE();
+            // The edit session can end or the tab can switch while the bundle
+            // loads; only mount onto the textarea that is still there.
+            if (!summaryMarkdownEditor.value) return;
+
             summaryMarkdownEditorInstance.value = new EasyMDE({
                 onToggleFullScreen: syncEditorFullscreen,
                 element: summaryMarkdownEditor.value,
@@ -606,6 +649,8 @@ export function useUI(state, utils, processedTranscription) {
         } catch (error) {
             console.error('Failed to initialize summary markdown editor:', error);
             editingSummary.value = true;
+        } finally {
+            loadingSummaryEditor = false;
         }
     };
 
@@ -657,7 +702,9 @@ export function useUI(state, utils, processedTranscription) {
             tempNotesContent.value = selectedRecording.value?.notes || '';
             // Initialize markdown editor when entering edit mode
             nextTick(() => {
-                initializeMarkdownEditor();
+                initializeMarkdownEditor().catch((error) => {
+                    console.error('Failed to initialize markdown editor:', error);
+                });
             });
         }
     };
@@ -687,10 +734,17 @@ export function useUI(state, utils, processedTranscription) {
         await saveInlineEdit('notes');
     };
 
-    const initializeMarkdownEditor = () => {
+    const initializeMarkdownEditor = async () => {
         if (!notesMarkdownEditor.value) return;
+        if (loadingNotesEditor) return;
 
+        loadingNotesEditor = true;
         try {
+            await loadEasyMDE();
+            // The edit session can end or the tab can switch while the bundle
+            // loads; only mount onto the textarea that is still there.
+            if (!notesMarkdownEditor.value) return;
+
             markdownEditorInstance.value = new EasyMDE({
                 onToggleFullScreen: syncEditorFullscreen,
                 element: notesMarkdownEditor.value,
@@ -729,6 +783,8 @@ export function useUI(state, utils, processedTranscription) {
             console.error('Failed to initialize markdown editor:', error);
             // Fallback to regular textarea editing
             editingNotes.value = true;
+        } finally {
+            loadingNotesEditor = false;
         }
     };
 
@@ -1723,38 +1779,31 @@ export function useUI(state, utils, processedTranscription) {
             // primitives as Vue-rendered modals so the chrome matches).
             let templateId = null;
             if (templates.length > 0) {
-                // Escape user-supplied template name/description before
-                // injection. Translations and is_default flag are
-                // controlled values; template id is constrained by the
-                // DOM data attribute.
-                const _esc = (s) => String(s == null ? '' : s)
-                    .replace(/&/g, '&amp;')
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                    .replace(/"/g, '&quot;')
-                    .replace(/'/g, '&#39;');
+                // safeHtml escapes every value, the user's template names
+                // and descriptions included (#692).
+                const safeHtml = window.safeHtml;
                 const modal = document.createElement('div');
                 modal.className = 'modal-overlay';
-                modal.innerHTML = `
+                modal.innerHTML = safeHtml`
                     <div class="modal-panel modal-panel--sm">
                         <div class="modal-header">
-                            <h3 class="modal-title">${_esc(t('transcriptTemplates.selectTemplate'))}</h3>
-                            <button class="modal-close cancel-btn" title="${_esc(t('common.close'))}"><i class="fas fa-times"></i></button>
+                            <h3 class="modal-title">${t('transcriptTemplates.selectTemplate')}</h3>
+                            <button class="modal-close cancel-btn" title="${t('common.close')}"><i class="fas fa-times"></i></button>
                         </div>
                         <div class="modal-body" style="padding: var(--sp-2);">
                             <div class="space-y-1 max-h-60 overflow-y-auto">
-                                ${templates.map(tmpl => `
-                                    <button class="template-option w-full text-left p-3 rounded-md border border-[var(--border-primary)] hover:bg-[var(--bg-tertiary)] transition-colors ${tmpl.is_default ? 'ring-1 ring-[var(--text-accent)]' : ''}" data-template-id="${_esc(tmpl.id)}">
-                                        <div class="t-body-strong">${_esc(tmpl.name)}</div>
-                                        ${tmpl.description ? `<div class="t-meta">${_esc(tmpl.description)}</div>` : ''}
-                                        ${tmpl.is_default ? `<div class="t-meta mt-1" style="color: var(--text-accent);"><i class="fas fa-star mr-1"></i>${_esc(t('transcriptTemplates.default'))}</div>` : ''}
+                                ${templates.map(tmpl => safeHtml`
+                                    <button class="template-option w-full text-left p-3 rounded-md border border-[var(--border-primary)] hover:bg-[var(--bg-tertiary)] transition-colors ${tmpl.is_default ? 'ring-1 ring-[var(--text-accent)]' : ''}" data-template-id="${tmpl.id}">
+                                        <div class="t-body-strong">${tmpl.name}</div>
+                                        ${tmpl.description ? safeHtml`<div class="t-meta">${tmpl.description}</div>` : ''}
+                                        ${tmpl.is_default ? safeHtml`<div class="t-meta mt-1" style="color: var(--text-accent);"><i class="fas fa-star mr-1"></i>${t('transcriptTemplates.default')}</div>` : ''}
                                     </button>
-                                `).join('')}
+                                `)}
                             </div>
                         </div>
                         <div class="modal-footer">
-                            <button class="cancel-btn btn btn--ghost">${_esc(t('transcriptTemplates.cancel'))}</button>
-                            <button class="download-without-template-btn btn btn--primary">${_esc(t('transcriptTemplates.downloadWithoutTemplate'))}</button>
+                            <button class="cancel-btn btn btn--ghost">${t('transcriptTemplates.cancel')}</button>
+                            <button class="download-without-template-btn btn btn--primary">${t('transcriptTemplates.downloadWithoutTemplate')}</button>
                         </div>
                     </div>
                 `;
@@ -1909,8 +1958,11 @@ export function useUI(state, utils, processedTranscription) {
         await downloadTranscript();
     };
 
-    // Initialize UI settings from localStorage
-    const initializeUI = () => {
+    // The view settings saved in localStorage. Read before the app is
+    // shown, so a recording opened during startup has its saved column
+    // widths and transcript view from the first paint; initializeUI reads
+    // them again (the reads are idempotent).
+    const restoreSavedView = () => {
         // Load saved column widths
         const savedLeftWidth = localStorage.getItem('transcriptColumnWidth');
         const savedRightWidth = localStorage.getItem('summaryColumnWidth');
@@ -1939,6 +1991,11 @@ export function useUI(state, utils, processedTranscription) {
 
         // Load saved playback rate
         initializePlaybackRate();
+    };
+
+    // Initialize UI settings from localStorage
+    const initializeUI = () => {
+        restoreSavedView();
 
         // Watch for recording changes to reset active segment and audio player state.
         // IMPORTANT: only reset when the recording IDENTITY changes (different id).
@@ -1956,8 +2013,22 @@ export function useUI(state, utils, processedTranscription) {
                 if (newRecording.audio_duration && !audioDuration.value) {
                     audioDuration.value = newRecording.audio_duration;
                 }
+                // The stored file was replaced (#707): by the convert job of an
+                // upload, a trim or a reprocess. The players get the address of
+                // the new file and keep their position; the bar takes the
+                // length of the new file.
+                const before = playerRevision(oldRecording);
+                const after = revisionAfter(before, newRecording);
+                if (after !== before) {
+                    const held = holdPlayback(`/audio/${newRecording.id}`);
+                    playerAudio.value = { id: newRecording.id, revision: after };
+                    if (newRecording.audio_duration) audioDuration.value = newRecording.audio_duration;
+                    nextTick(() => resumePlayback(held));
+                }
                 return;
             }
+            playerAudio.value = { id: newRecording ? newRecording.id : null,
+                                  revision: newRecording ? (newRecording.audio_revision ?? null) : null };
             if (videoFullscreen.value) exitVideoFullscreen();
             currentPlayingSegmentIndex.value = null;
             resetAudioPlayerState();
@@ -1966,6 +2037,9 @@ export function useUI(state, utils, processedTranscription) {
                 audioDuration.value = newRecording.audio_duration;
             }
         });
+
+        // Media errors do not bubble: listened to on the way down
+        document.addEventListener('error', handlePlayerError, true);
 
         // Set up global click handler to close dropdowns when clicking outside
         setupGlobalClickHandler();
@@ -2056,17 +2130,25 @@ export function useUI(state, utils, processedTranscription) {
     };
 
     // Initialize recording notes markdown editor
-    const initializeRecordingNotesEditor = () => {
+    const initializeRecordingNotesEditor = async () => {
         if (!recordingNotesEditor.value) return;
+        if (loadingRecordingNotesEditor) return;
 
-        // Destroy existing instance if any
-        if (recordingMarkdownEditorInstance.value) {
-            recordingMarkdownEditorInstance.value.toTextArea();
-            syncEditorFullscreen();
-            recordingMarkdownEditorInstance.value = null;
-        }
+        loadingRecordingNotesEditor = true;
 
         try {
+            // Destroy existing instance if any
+            if (recordingMarkdownEditorInstance.value) {
+                recordingMarkdownEditorInstance.value.toTextArea();
+                syncEditorFullscreen();
+                recordingMarkdownEditorInstance.value = null;
+            }
+
+            await loadEasyMDE();
+            // The view or the accordion section can change while the bundle
+            // loads; only mount onto the textarea that is still there.
+            if (!recordingNotesEditor.value) return;
+
             recordingMarkdownEditorInstance.value = new EasyMDE({
                 onToggleFullScreen: syncEditorFullscreen,
                 element: recordingNotesEditor.value,
@@ -2100,6 +2182,8 @@ export function useUI(state, utils, processedTranscription) {
             });
         } catch (error) {
             console.error('Failed to initialize recording notes markdown editor:', error);
+        } finally {
+            loadingRecordingNotesEditor = false;
         }
     };
 
@@ -2130,7 +2214,7 @@ export function useUI(state, utils, processedTranscription) {
 
         // Fetch speakers from database for autocomplete
         try {
-            const response = await fetch('/speakers');
+            const response = await fetch('/speakers?fields=name');
             if (response.ok) {
                 const speakers = await response.json();
                 state.allParticipants.value = realSpeakers(speakers).map(s => s.name).sort();
@@ -2256,6 +2340,7 @@ export function useUI(state, utils, processedTranscription) {
     return {
         // Initialization
         initializeUI,
+        restoreSavedView,
         toggleDarkMode,
         initializeDarkMode,
         applyColorScheme,
@@ -2348,6 +2433,7 @@ export function useUI(state, utils, processedTranscription) {
         audioIsMuted,
         audioIsLoading,
         resetAudioPlayerState,
+        selectedAudioSrc,
         // Playback speed
         formatPlaybackRate,
         setPlaybackRate,

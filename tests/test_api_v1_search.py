@@ -122,6 +122,28 @@ def test_percent_and_underscore_are_literal(world):
     assert _ok(world, q="clear%now")["results"] == []
 
 
+def test_words_outside_ascii_are_found_in_escaped_and_raw_transcripts(world):
+    # #622: older transcripts were saved with json.dumps' default ASCII escapes.
+    seg = [{"speaker": "Ana", "sentence": "Grabación en español: 大家好, привет.", "start_time": 3.0, "end_time": 6.0}]
+    with app.app_context():
+        recs = [Recording(user_id=world["me"], title=f"Unicode {i}", status="COMPLETED", original_filename="u.wav",
+                          transcription=json.dumps(seg, ensure_ascii=ascii_only))
+                for i, ascii_only in enumerate((True, False))]
+        db.session.add_all(recs)
+        db.session.commit()
+        ids = {r.id for r in recs}
+    try:
+        for word in ("español", "Español", "大家", "привет", "grabación en"):
+            hits = _ok(world, q=word)["results"]
+            assert {h["recording_id"] for h in hits} == ids, word
+            assert {h["speaker"] for h in hits} == {"Ana"}
+        assert _ok(world, q="u00f1")["results"] == []
+    finally:
+        with app.app_context():
+            Recording.query.filter(Recording.id.in_(ids)).delete(synchronize_session=False)
+            db.session.commit()
+
+
 def test_json_keys_are_not_matches(world):
     assert _ok(world, q="sentence")["results"] == []
     assert _ok(world, q="start_time")["results"] == []
@@ -183,3 +205,26 @@ def test_semantic_mode(world):
     assert body["mode_used"] == "semantic"
     assert body["results"][0]["score"] == 0.82 and body["results"][0]["speaker"] == "Dana"
     assert sem.call_args.args[2]["recording_ids"] and world["theirs"] not in sem.call_args.args[2]["recording_ids"]
+
+
+def test_semantic_mode_reports_a_keyword_fallback(world):
+    """When the embeddings fail, the keyword fallback is reported as keyword (#723)."""
+    from src.services import search_v1
+    from src.services.embeddings import SearchResults
+
+    class Chunk:
+        recording_id = world["sync"]
+        start_time, end_time, speaker_name = 754.2, 761.0, "Dana"
+        content = "So the budget freeze applies to travel only."
+
+        @property
+        def recording(self):
+            return db.session.get(Recording, world["sync"])
+
+    fallback = SearchResults([(Chunk(), 1.0)], search_mode="keyword", reason="embedding_api_unavailable")
+    with patch.object(search_v1, "semantic_available", return_value=True), \
+            patch("src.services.embeddings.semantic_search_chunks", return_value=fallback):
+        body = _ok(world, q="budget freeze", mode="semantic")
+    assert body["mode_used"] == "keyword"
+    assert body["degraded_reason"] == "embedding_api_unavailable"
+    assert body["results"][0]["speaker"] == "Dana"

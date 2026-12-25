@@ -5,9 +5,9 @@ This module defines the User model for authentication and user profiles,
 and the Speaker model for tracking speaker profiles used in diarization.
 """
 
+import secrets
 from datetime import datetime
 from flask_login import UserMixin
-from sqlalchemy import func
 from src.database import db
 
 
@@ -15,6 +15,16 @@ from src.database import db
 def _current_release_key():
     from src.config.version import release_key
     return release_key()
+
+
+def _first_session_version():
+    """The session version of a new account: a random one.
+
+    SQLite gives the id of a deleted account to the next new account. A
+    browser that still holds the sign-in of the deleted account must not be
+    signed in to the new one, so its version may not be the usual first one.
+    """
+    return secrets.randbelow(2 ** 30) + 1
 
 
 class User(db.Model, UserMixin):
@@ -26,8 +36,30 @@ class User(db.Model, UserMixin):
     password = db.Column(db.String(60), nullable=True)
     sso_provider = db.Column(db.String(100), nullable=True)
     sso_subject = db.Column(db.String(255), unique=True, nullable=True)
+    # "<tid>:<oid>" from the ID token of the SSO sign-in, when the provider
+    # sends both claims (Microsoft Entra ID). Matched for SSO access tokens
+    # with SSO_API_SUBJECT_CLAIM=oid (src/auth/sso_access_tokens.py).
+    sso_object_id = db.Column(db.String(255), unique=True, nullable=True)
+    # Stable ID of the entry of the LDAP directory this account is linked to
+    # (objectGUID of Active Directory as a GUID string, entryUUID elsewhere;
+    # LDAP_ID_ATTRIBUTE). NULL for an account that is not linked. While
+    # LDAP_ENABLED is true such an account has no local password
+    # (src/auth/ldap_signin.py).
+    ldap_id = db.Column(db.String(255), unique=True, nullable=True)
     is_admin = db.Column(db.Boolean, default=False)
     can_share_publicly = db.Column(db.Boolean, default=True)  # Permission to create public share links
+    # Permission to send a meeting bot (src/services/meeting_bots/); off
+    # until an administrator turns it on. Migration 0013.
+    can_use_meeting_bot = db.Column(db.Boolean, default=False)
+    # Permission to identify voices through the API with a token that has the
+    # voice scope (src/services/voice_identify.py); off until an administrator
+    # turns it on. Migration 0015.
+    can_use_voice_identify = db.Column(db.Boolean, default=False)
+    # The user's own default bot name and chat notice choice for meeting
+    # bots; an empty name means the instance default (meeting_bot_default_name).
+    # The notice is on unless the user turned it off. Migration 0013.
+    meeting_bot_name = db.Column(db.String(100), nullable=True)
+    meeting_bot_notice = db.Column(db.Boolean, default=True)
     recordings = db.relationship('Recording', backref='owner', lazy=True)
     transcription_language = db.Column(db.String(10), nullable=True)  # For ISO 639-1 codes
     output_language = db.Column(db.String(50), nullable=True)  # For full language names like "Spanish"
@@ -63,7 +95,8 @@ class User(db.Model, UserMixin):
     # Storage quota in megabytes (None = unlimited, #413)
     storage_quota_mb = db.Column(db.Integer, nullable=True)
 
-    # Email verification fields
+    # Email verification fields. The two token columns hold the SHA-256 hash
+    # of the token in the emailed link, never the token itself (#693).
     email_verified = db.Column(db.Boolean, default=False)
     email_verification_token = db.Column(db.String(200), nullable=True, index=True)
     email_verification_sent_at = db.Column(db.DateTime, nullable=True)
@@ -90,6 +123,8 @@ class User(db.Model, UserMixin):
     # Transcription hints (hotwords and initial prompt for improving ASR accuracy)
     transcription_hotwords = db.Column(db.Text, nullable=True)
     transcription_initial_prompt = db.Column(db.Text, nullable=True)
+    # Literal corrections to ASR output. Never sent to the transcription provider.
+    transcription_corrections = db.Column(db.Text, nullable=True)
 
     # Parse meeting date from the uploaded filename (#342). When enabled,
     # a date extracted from the filename takes precedence over file
@@ -122,6 +157,14 @@ class User(db.Model, UserMixin):
     # On unless the user turns them off; NULL (an account from before the
     # column) means on.
     keyboard_shortcuts = db.Column(db.Boolean, default=True)
+    # The recording page. Speaker stats (the fold docked in the Summary tab
+    # and the sheet on a phone) are shown unless the user turns them off; NULL
+    # means shown. The files of a recording are docked at the bottom ('below')
+    # or the top ('above') of the Notes tab, the speaker stats likewise in the
+    # Summary tab; NULL means below.
+    show_speaker_stats = db.Column(db.Boolean, default=True)
+    files_position = db.Column(db.String(10), nullable=True)
+    stats_position = db.Column(db.String(10), nullable=True)
     # Speaker-count entry mode in transcription UIs: 'range' (min/max)
     # or 'single' (one count, stored as min == max). Null means 'range' (#362).
     speaker_count_mode = db.Column(db.String(10), nullable=True)
@@ -145,6 +188,11 @@ class User(db.Model, UserMixin):
     # 'top' renders it above the columns so it sits closer to the
     # title bar. User-configurable from the Display tab in settings.
     audio_player_position = db.Column(db.String(10), default='bottom')
+    # The settings with an admin default (src/services/user_defaults.py) that
+    # were changed on this account after it was created: ',key,key,'. A change
+    # of a default is never applied to an account for a setting listed here.
+    # Written by the before_update listener in user_defaults.
+    chosen_settings = db.Column(db.Text, nullable=True)
     # Sort the recordings list opens with in a browser that has not saved its own
     # choice yet: 'created_at' (date added) or 'meeting_date'. NULL means 'created_at'.
     default_recording_sort = db.Column(db.String(16), nullable=True)
@@ -152,8 +200,14 @@ class User(db.Model, UserMixin):
     # every browser: the login id that Flask-Login keeps in the session and
     # the remember-me cookie carries it, and an id with an older value is
     # refused. Null and 0 keep the plain id, so sign-ins made before the
-    # column existed stay valid until the password is next set.
-    session_version = db.Column(db.Integer, nullable=True, default=0)
+    # column existed stay valid until the password is next set. A new account
+    # starts at a random version (_first_session_version).
+    session_version = db.Column(db.Integer, nullable=True, default=lambda: _first_session_version())
+    # Whether a sign-out ends the sessions of every browser of the account.
+    # NULL: never chosen, the default of the administrator applies. Read
+    # through session_policy.signs_out_everywhere, which also knows the
+    # administrator's "always".
+    sign_out_everywhere = db.Column(db.Boolean, nullable=True)
 
     # Time of the last use of the account (browser session or API token), for
     # the "Last active" column of the admin user list. NULL means never. Only
@@ -187,15 +241,16 @@ class User(db.Model, UserMixin):
     def find_by_email(cls, email):
         """Case-insensitive lookup by email.
 
-        Uses ``func.lower`` on the column so it matches regardless of the
-        stored case — a user whose address was stored mixed-case (before
-        normalization existed, or via an SSO provider) still resolves, with
-        no migration required.
+        The column is compared in any case of its letters, so a user whose
+        address was stored mixed-case (before normalization existed, or via
+        an SSO provider) still resolves, with no migration required. Letters
+        outside ASCII are folded on SQLite too (text_equals, #837).
         """
         if not email:
             return None
+        from src.utils.search import text_equals
         return cls.query.filter(
-            func.lower(cls.email) == cls.normalize_email(email)
+            text_equals(cls.email, cls.normalize_email(email))
         ).first()
 
 
@@ -204,7 +259,7 @@ class Speaker(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     last_used = db.Column(db.DateTime, default=datetime.utcnow)
     use_count = db.Column(db.Integer, default=1)

@@ -1,4 +1,4 @@
-import os, sys, uuid, json
+import uuid, json
 
 import pytest
 
@@ -6,15 +6,11 @@ from src.app import app, db
 from src.models import User, Recording, ProcessingJob
 from src.api import auth as auth_mod
 
+from tests.support import login as _login
+
+pytestmark = pytest.mark.usefixtures("disable_csrf")
+
 GOOD_PW = "Sup3rSecret!"
-
-
-@pytest.fixture(autouse=True)
-def _disable_csrf():
-    prev = app.config.get('WTF_CSRF_ENABLED')
-    app.config['WTF_CSRF_ENABLED'] = False
-    yield
-    app.config['WTF_CSRF_ENABLED'] = prev
 
 
 @pytest.fixture
@@ -55,12 +51,6 @@ def _mk_recording(user, transcription="Hello world this is a test transcript", *
     db.session.add(r)
     db.session.commit()
     return r
-
-
-def _login(client, user):
-    with client.session_transaction() as s:
-        s['_user_id'] = str(user.id)
-        s['_fresh'] = True
 
 
 def test_view_access_denied(cleanup_users):

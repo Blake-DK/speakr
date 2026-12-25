@@ -8,6 +8,7 @@ from flask import current_app
 from src.database import db
 from src.models import User
 from src.utils.localization import translate
+from src.utils.secret_env import secret_from_env
 
 # Keep a single OAuth client instance
 _oauth: Optional[OAuth] = None
@@ -36,8 +37,9 @@ def get_sso_config() -> Dict[str, Optional[str]]:
         "enabled": _str_to_bool(os.environ.get("ENABLE_SSO", "false")),
         "provider_name": os.environ.get("SSO_PROVIDER_NAME", "SSO"),
         "client_id": os.environ.get("SSO_CLIENT_ID"),
-        "client_secret": os.environ.get("SSO_CLIENT_SECRET"),
+        "client_secret": secret_from_env("SSO_CLIENT_SECRET", None),
         "discovery_url": os.environ.get("SSO_DISCOVERY_URL"),
+        "expected_issuer": (os.environ.get("SSO_EXPECTED_ISSUER") or "").strip() or None,
         "redirect_uri": os.environ.get("SSO_REDIRECT_URI"),
         "auto_register": _str_to_bool(os.environ.get("SSO_AUTO_REGISTER", "true")),
         "allowed_domains": os.environ.get("SSO_ALLOWED_DOMAINS"),
@@ -52,7 +54,36 @@ def get_sso_config() -> Dict[str, Optional[str]]:
         # (GHSA-w4q5-3526-j82j). Set SSO_REQUIRE_VERIFIED_EMAIL=false ONLY for a
         # trusted IdP that does not send an email_verified claim.
         "require_verified_email": _str_to_bool(os.environ.get("SSO_REQUIRE_VERIFIED_EMAIL", "true")),
+        # Move an account that is linked to another SSO subject to the subject
+        # of a sign-in with the same email address: for the change to another
+        # identity provider, and to be turned off after it.
+        "relink_by_email": _str_to_bool(os.environ.get("SSO_RELINK_BY_EMAIL", "false")),
+        # Group rules (#839, src/auth/sso_groups.py) and the scopes of the
+        # authorization request. All unset: no group rule, the default scopes.
+        "groups_claim": os.environ.get("SSO_GROUPS_CLAIM", "groups"),
+        "allowed_groups": os.environ.get("SSO_ALLOWED_GROUPS"),
+        "admin_groups": os.environ.get("SSO_ADMIN_GROUPS"),
+        "scopes": sso_scopes(os.environ.get("SSO_SCOPES")),
     }
+
+
+DEFAULT_SCOPES = "openid email profile"
+
+
+def sso_scopes(value: Optional[str]) -> str:
+    """The scope of the authorization request from SSO_SCOPES.
+
+    Names are separated by spaces or commas. ``openid`` is always sent, and
+    an empty value gives the default."""
+    names = []
+    for name in str(value or "").replace(",", " ").split():
+        if name not in names:
+            names.append(name)
+    if not names:
+        return DEFAULT_SCOPES
+    if "openid" not in names:
+        names.insert(0, "openid")
+    return " ".join(names)
 
 
 def is_sso_enabled() -> bool:
@@ -89,7 +120,15 @@ def init_sso_client(app) -> Optional[OAuth]:
         server_metadata_url=cfg["discovery_url"],
         client_id=cfg["client_id"],
         client_secret=cfg["client_secret"],
-        client_kwargs={"scope": "openid email profile"},
+        client_kwargs={
+            "scope": cfg["scopes"],
+            # PKCE (RFC 7636). Authlib derives the verifier per login and
+            # sends code_challenge/code_challenge_method on the authorize
+            # request; IdPs that enforce PKCE for confidential clients
+            # (kanidm by default, Keycloak and Authentik when configured)
+            # otherwise refuse the login before the callback.
+            "code_challenge_method": "S256",
+        },
     )
     _oauth = oauth
     app.logger.info("SSO client initialized with discovery URL %s", cfg["discovery_url"])
@@ -108,13 +147,16 @@ def resolve_userinfo(oauth, token) -> Dict:
     IdPs (Keycloak, Azure AD, LemonLDAP::NG) only publish ``email``, ``name``
     and ``preferred_username`` at the UserInfo endpoint, not inside the ID
     token. When any claim we consume is missing from the ID token, fetch the
-    endpoint and overlay its claims. Endpoint claims are discarded if their
+    endpoint and use its claims only to fill gaps: claims already present in
+    the (signature-verified) ID token take precedence, so the endpoint cannot
+    elevate e.g. ``email_verified`` from false to true. An empty string in
+    the ID token counts as a gap. Endpoint claims are discarded if their
     ``sub`` does not match the ID token's (OIDC Core 5.3.2).
     """
     cfg = get_sso_config()
     claims = dict(token.get("userinfo") or {})
     wanted = ("email", cfg["username_claim"] or "preferred_username", cfg["name_claim"] or "name")
-    if claims and all(claims.get(c) for c in wanted):
+    if claims and all(claims.get(c) for c in wanted) and not _group_claim_missing(claims):
         return claims
 
     try:
@@ -131,9 +173,16 @@ def resolve_userinfo(oauth, token) -> Dict:
         )
         return claims
 
-    merged = dict(claims)
-    merged.update({k: v for k, v in endpoint_claims.items() if v is not None})
+    merged = {k: v for k, v in endpoint_claims.items() if v is not None}
+    merged.update({k: v for k, v in claims.items() if v is not None and v != ""})
     return merged
+
+
+def _group_claim_missing(claims: Dict) -> bool:
+    """True when a group rule is set and the ID token has no group claim, so
+    the UserInfo endpoint is asked for it (#839)."""
+    from src.auth import sso_groups
+    return sso_groups.claim_is_missing(claims)
 
 
 def is_domain_allowed(email: Optional[str]) -> bool:
@@ -174,6 +223,84 @@ def generate_unique_username(preferred: Optional[str]) -> str:
     return candidate
 
 
+def new_external_user(*, preferred_username: Optional[str], email: str, name: Optional[str],
+                      **identity) -> User:
+    """A new account for an identity of SSO or of the LDAP directory
+    (src/auth/ldap_signin.py): no local password, a unique username, the
+    default quota and the defaults of a new user. ``identity`` holds the
+    columns that link the account (sso_provider and sso_subject, or ldap_id).
+    The caller adds the account to the session and commits."""
+    user = User(
+        username=generate_unique_username(preferred_username),
+        email=email,
+        password=None,
+        name=name,
+        **identity,
+    )
+    from src.services.storage_quota import default_quota_mb
+    user.storage_quota_mb = default_quota_mb()
+    from src.services.user_defaults import apply_new_user_defaults
+    apply_new_user_defaults(user)
+    return user
+
+
+def record_object_id(user: User, claims: Dict) -> None:
+    """Store the ``<tid>:<oid>`` key of an SSO sign-in on the user.
+
+    Only Microsoft Entra ID sends both claims; for other providers nothing is
+    stored. The key is used only to match SSO access tokens when
+    SSO_API_SUBJECT_CLAIM is oid. The caller has verified the sign-in, so a
+    key held by another account is moved to this one.
+    """
+    from src.auth.sso_access_tokens import object_key
+    key = object_key(claims)
+    if key is None or user.sso_object_id == key:
+        return
+    other = User.query.filter(User.sso_object_id == key, User.id != user.id).first()
+    if other is not None:
+        current_app.logger.info("SSO object ID moved from user %s to user %s", other.id, user.id)
+        other.sso_object_id = None
+        db.session.flush()
+    user.sso_object_id = key
+
+
+def _link_by_email(user: User, subject: str, claims: Dict, cfg: Dict) -> None:
+    """Link an account that was found by its email address (no commit).
+
+    Refused for an account of the LDAP directory, which would get a second way
+    in that bypasses the directory, and for an account that is linked to
+    another SSO identity. The second case is allowed when the Entra object ID
+    is the same (the subject changes with a new app registration), and with
+    SSO_RELINK_BY_EMAIL=true for a move to another identity provider.
+
+    Whoever registered the address may be another person than the one who now
+    signs in. Access from before a first link ends, except when the address
+    was proven by a verification email and for an administrator, a right that
+    nobody can register for.
+    """
+    from src.auth.ldap_signin import is_ldap_managed
+    from src.auth.sso_access_tokens import object_key
+    from src.services import audit
+    from src.services.account_access import address_is_proven, end_access_before_link
+
+    if is_ldap_managed(user):
+        raise PermissionError(translate('server.sso.accountOfDirectory'))
+    if user.sso_subject:
+        key = object_key(claims)
+        same_person = key is not None and user.sso_object_id == key
+        if not same_person and not cfg["relink_by_email"]:
+            current_app.logger.warning(
+                "SSO sign-in refused: user %s is linked to another SSO identity (SSO_RELINK_BY_EMAIL)", user.id)
+            raise PermissionError(translate('server.sso.linkedToOtherIdentity'))
+    elif not user.is_admin and not address_is_proven(user):
+        end_access_before_link(user)
+        current_app.logger.info("SSO: user %s was linked by email address; the password, sessions and API "
+                                "tokens from before the link were removed", user.id)
+    user.sso_provider = cfg["provider_name"]
+    user.sso_subject = subject
+    audit.record_in_tx('auth.sso.linked', actor_kind='system', target_user_id=user.id)
+
+
 def create_or_update_sso_user(userinfo: Dict[str, str]) -> User:
     """Create or update a user from SSO (OIDC) claims."""
     cfg = get_sso_config()
@@ -197,6 +324,7 @@ def create_or_update_sso_user(userinfo: Dict[str, str]) -> User:
     user = User.query.filter_by(sso_subject=subject).first()
     if user:
         _update_profile_fields(user, userinfo, name_claim)
+        record_object_id(user, userinfo)
         db.session.commit()
         return user
 
@@ -211,30 +339,25 @@ def create_or_update_sso_user(userinfo: Dict[str, str]) -> User:
     if email:
         existing_email_user = User.find_by_email(email)
         if existing_email_user:
-            existing_email_user.sso_provider = cfg["provider_name"]
-            existing_email_user.sso_subject = subject
+            _link_by_email(existing_email_user, subject, userinfo, cfg)
             _update_profile_fields(existing_email_user, userinfo, name_claim)
+            record_object_id(existing_email_user, userinfo)
             db.session.commit()
             return existing_email_user
 
     # Create new user
     preferred_username = userinfo.get(username_claim) or (email.split("@")[0] if email else None)
-    username = generate_unique_username(preferred_username)
     name_value = userinfo.get(name_claim) if name_claim else userinfo.get("name")
 
-    user = User(
-        username=username,
+    user = new_external_user(
+        preferred_username=preferred_username,
         email=email or f"{subject}@placeholder.local",
-        password=None,
+        name=name_value,
         sso_provider=cfg["provider_name"],
         sso_subject=subject,
-        name=name_value,
     )
-    from src.services.storage_quota import default_quota_mb
-    user.storage_quota_mb = default_quota_mb()
-    from src.config.ui_themes import apply_new_user_defaults
-    apply_new_user_defaults(user)
     db.session.add(user)
+    record_object_id(user, userinfo)
     db.session.commit()
     return user
 
@@ -252,14 +375,4 @@ def update_user_profile_from_claims(user: User, userinfo: Dict[str, str]) -> Non
     cfg = get_sso_config()
     _update_profile_fields(user, userinfo, cfg["name_claim"])
 
-
-def link_sso_to_existing_user(user: User, provider: str, subject: str) -> User:
-    """Link SSO identity to an existing user account."""
-    if user.sso_subject and user.sso_subject != subject:
-        raise ValueError("Account already linked to another SSO identity")
-
-    user.sso_provider = provider
-    user.sso_subject = subject
-    db.session.commit()
-    return user
 

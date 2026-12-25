@@ -24,7 +24,7 @@ import pytest
 
 from tests.audit_log_support import (  # noqa: E402
     anonymous_client, api_token, app, audit, bearer, client_for, db, make_recording, make_user,
-    max_id, remove_users, reset_audit_settings, rows_after, set_setting,
+    max_id, remove_users, reset_audit_settings, rows_after, set_setting, unfreeze_hot_settings,
 )
 from src.models import AuditEvent, Share, SystemSetting  # noqa: E402
 
@@ -50,6 +50,9 @@ AUDITED = {
     'recordings.download_summary_word': DOWNLOADED,
     'recordings.download_chat_word': DOWNLOADED,
     'recordings.download_notes_word': DOWNLOADED,
+    'attachments.download_attachment': DOWNLOADED,
+    'attachments.upload_attachment': EDITED,
+    'attachments.delete_attachment': EDITED,
     'events.download_all_events_ics': DOWNLOADED,
     'recordings.update_speakers': EDITED,
     'recordings.update_transcript': EDITED,
@@ -62,6 +65,7 @@ AUDITED = {
     'recordings.translate_transcription': REPROCESSED,
     'recordings.delete_recording': {'recording.deleted'},
     'recordings.delete_recording_audio': {'recording.audio.deleted'},
+    'recordings.trim_recording_endpoint': {'recording.trimmed'},
     'shares.create_share': {'share.public.created', 'share.public.changed'},
     'shares.share_recording_internal': {'share.internal.created'},
     # API v1
@@ -83,18 +87,24 @@ AUDITED = {
     'api_v1.delete_recording': {'recording.deleted'},
     'api_v1.delete_recording_audio': {'recording.audio.deleted'},
     'api_v1.create_public_share': {'share.public.created'},
+    'api_v1.v1_create_internal_share': {'share.internal.created'},
+    'api_v1.v1_download_attachment': DOWNLOADED,
+    'api_v1.v1_upload_attachment': EDITED,
+    'api_v1.v1_delete_attachment': EDITED,
+    'api_v1.v1_update_transcript': EDITED,
+    'api_v1.v1_translate_transcript': REPROCESSED,
 }
 
 # endpoint -> why no event is recorded
 NOT_AUDITED = {
     # Requested on a timer or with every view of a recording; the view itself is recorded
     'recordings.get_recording_status_only': 'status poll (BACKGROUND_ENDPOINTS)',
-    'recordings.get_status': 'status poll (BACKGROUND_ENDPOINTS)',
     'api_v1.get_recording_status': 'status of processing, no content',
     'recordings.get_audio_peaks': 'waveform data, requested with every view',
     'events.get_recording_events': 'requested with every view in the web interface (recording.viewed)',
     'recordings.index': 'the page shell; the content is read through get_recording_detail',
     # Organization and personal state, not content
+    'recordings.get_recording_options': 'ids of the usable tags and folders',
     'recordings.add_tag_to_recording': 'tag assignment',
     'recordings.remove_tag_from_recording': 'tag assignment',
     'recordings.reorder_recording_tags': 'tag order',
@@ -118,12 +128,18 @@ NOT_AUDITED = {
     'recordings.get_summary_prompt': 'the prompt of the owner, not the recording',
     'recordings.save_summary_prompt_route': 'the prompt of the owner, not the recording',
     'recordings.reset_status': 'resets a stuck status',
+    'recordings.trim_recording_status': 'status of a trim, no content',
     'recordings.process_recording_chunks_endpoint': 'rebuilds the search index',
     'speakers.get_speaker_suggestions': 'names of saved speakers for the dialog',
     # Later phase: questions to a model about a recording
     'recordings.auto_identify_speakers': 'phase 2, with chat: a suggestion from the model, nothing is stored',
     'api_v1.identify_speakers': 'phase 2, with chat: a suggestion from the model, nothing is stored',
     'api_v1.chat_with_recording': 'phase 2: chat events',
+    'api_v1.v1_list_internal_shares': 'list of the shares of a recording',
+    'api_v1.v1_list_attachments': 'list of attachment metadata for a recording, no content',
+    'api_v1.v1_recording_peaks': 'waveform data, requested with every view',
+    'api_v1.v1_reset_recording_status': 'resets a stuck status',
+    'api_v1.v1_speaker_suggestions': 'names of saved speakers for the dialog',
 }
 
 
@@ -187,25 +203,46 @@ ADMIN_AUDITED = {
     'admin.migrate_existing_recordings_api': {'admin.inquire.processed'},
     'admin.admin_delete_user': {'admin.user.deleted', 'recording.deleted'},
     'recordings.bulk_delete_recordings': {'recording.deleted'},
+    'recordings.merge_recordings_endpoint': {'recording.merged'},
     'api_v1.batch_delete_recordings': {'recording.deleted'},
-    'recordings.delete_job': {'recording.job.canceled'},
+    'recordings.delete_job': {'recording.job.canceled', 'admin.job.canceled', 'admin.job.deleted'},
+    'recordings.retry_failed_job': {'admin.job.retried'},
+    'admin.admin_job_retry': {'admin.job.retried'},
+    'admin.admin_job_retry_now': {'admin.job.retried'},
+    'admin.admin_job_cancel': {'recording.job.canceled', 'admin.job.canceled'},
+    'admin.admin_job_delete': {'recording.job.canceled', 'admin.job.canceled', 'admin.job.deleted'},
+    'admin.admin_jobs_bulk': {'recording.job.canceled', 'admin.job.retried', 'admin.job.canceled', 'admin.job.deleted'},
+    'admin.admin_jobs_clear': {'admin.jobs.cleared', 'admin.job.retried'},
 }
 
 ADMIN_NOT_AUDITED = {
     'admin.admin_get_users': 'number and size of the recordings per account, no id or title',
     'admin.admin_update_user': 'number and size of the recordings of the account (admin.user.changed is recorded)',
     'admin.admin_get_stats': 'counts and sizes of the instance and per account, no id or title',
-    'admin.admin_get_stats_overview': 'counts per day and account; the five latest failed recordings by id, '
-                                      'account, time and stored error text, no title or file name',
+    'admin.admin_get_stats_overview': 'counts per day and account, no id or title',
+    'admin.admin_jobs_list': 'the jobs of every account by id, owner and type; no title, file name or content',
+    'admin.admin_jobs_overview': 'counts per queue, no id or title',
+    'admin.admin_job_details': 'one job by id, owner and type; no title, file name or content',
     'admin.get_auto_deletion_stats': 'counts of the retention rules, no id or title',
     'admin.admin_inquire_status': 'counts of the search index, no id or title',
     'api_v1.get_stats': 'counts; with scope=all the totals of the instance, no id or title',
-    'recordings.get_recordings_paginated': 'the own list; is_admin only sets can_delete on own recordings',
+    'groups.delete_team': 'the recordings leave the folders and tags of the group, no id or title (group.deleted is recorded)',
+    'recordings.get_recordings_paginated': 'the own list; the admin right only sets can_delete on own recordings',
+    'recordings.get_job_queue_status': 'the jobs of the signed-in account and those on its own recordings',
+    'recordings.clear_completed_jobs': 'removes the completed jobs of the signed-in account and of its own recordings only',
+    'recordings.clear_failed_jobs': 'removes the failed jobs of the signed-in account and of its own recordings only',
 }
 
 _RECORDING_DATA = re.compile(r'\bRecording\b|TranscriptChunk|ProcessingJob|\.recordings\b|process_recording_chunks|'
-                             r'process_auto_deletion|delete_recording_completely|build_overview')
-_ADMIN_GATE = re.compile(r'is_admin|admin_required')
+                             r'process_auto_deletion|delete_recording_completely|build_overview|'
+                             r'\bjob_actions\b|\badmin_jobs\b|\bsource_recordings\b')
+# is_admin in the view, or a helper that gives administrators more rights:
+# the delete rule of recording_deletion (an admin deletes any recording
+# through API v1, and is not bound by users_can_delete).
+# The rule of job_actions lets a full administrator act on the job of any
+# account, so a route that calls it is entered with more rights as well.
+_ADMIN_GATE = re.compile(r'is_admin|admin_required|DELETE, API|may_delete_recordings|'
+                         r'\bjob_actions\b')
 # A title, a file name or text of a recording, read from a row.
 _RECORDING_CONTENT = re.compile(
     r'\b(recording|rec|r)\.(title|original_filename|transcription|summary|notes|participants|audio_path)\b')
@@ -272,12 +309,6 @@ def test_the_auto_deletion_preview_is_gone():
     assert not [rule.rule for rule in app.url_map.iter_rules() if 'auto-deletion/preview' in rule.rule]
 
 
-def test_public_link_routes_record_their_events():
-    source = (ROOT / 'src' / 'api' / 'shares.py').read_text(encoding='utf-8')
-    opened = source[source.index('def view_shared_recording('):source.index('def get_shared_audio(')]
-    played = source[source.index('def get_shared_audio('):source.index('def get_existing_share(')]
-    assert "_audit_public_link('share.public.opened', share)" in opened
-    assert played.count("_audit_public_link('share.public.media.played', share)") == 2
 
 
 def test_every_event_of_the_registry_is_recorded_somewhere():
@@ -318,6 +349,9 @@ def created():
         audit.flush()
         audit.reset_memory()
         users = []
+        # The tests set sharing in System Settings; an earlier test file may
+        # have left the switch as a module attribute.
+        unfreeze_hot_settings()
         yield users
         audit.flush()
         with audit._lost_lock:
@@ -367,6 +401,30 @@ def _tour(owner, reader, recording, public_id, token):
     stranger.post('/login', data={'email': f'{MARK}@example.com', 'password': f'{MARK}-Passw0rd!'})
     stranger.post('/login', data={'email': owner.email, 'password': f'{MARK}-Passw0rd!'})
     client_for(reader).get(f'/recording/{recording.id}/download/notes?x={MARK}')
+
+
+def test_public_link_audio_records_a_play_when_served_and_when_redirected(created, tmp_path, monkeypatch):
+    """share.public.opened is checked in test_audit_log_sharing.py."""
+    from types import SimpleNamespace
+    import src.api.shares as shares
+    owner = make_user(created, can_share_publicly=True)
+    set_setting('enable_public_sharing', 'true')
+    recording = make_recording(owner, audio_path=_wav(tmp_path), mime_type='audio/wav')
+    share = Share(recording_id=recording.id, user_id=owner.id, share_summary=True, share_notes=True)
+    db.session.add(share)
+    db.session.commit()
+    start = max_id()
+    served = anonymous_client().get(f'/share/audio/{share.public_id}', headers={'User-Agent': 'visitor-a'})
+    assert served.status_code == 200
+    served.close()
+    redirect = SimpleNamespace(mode='redirect_url', url='https://bucket.test/audio.wav', local_path=None)
+    monkeypatch.setattr(shares, 'get_storage_service',
+                        lambda: SimpleNamespace(get_audio_delivery=lambda *a, **k: redirect))
+    redirected = anonymous_client().get(f'/share/audio/{share.public_id}', headers={'User-Agent': 'visitor-b'})
+    assert redirected.status_code == 302
+    played = rows_after(start, 'share.public.media.played')
+    assert len(played) == 2
+    assert all(row.actor_kind == 'public_link' and row.details == {'share_id': share.id} for row in played)
 
 
 def test_no_marker_reaches_a_row_or_a_fallback_line(created, tmp_path, monkeypatch, caplog):

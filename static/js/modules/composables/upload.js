@@ -7,17 +7,24 @@ import * as FailedUploads from '../db/failed-uploads.js';
 import * as IncognitoStorage from '../db/incognito-storage.js';
 import * as RecordingDB from '../db/recording-persistence.js';
 import { getUploadCsrfToken, isCsrfRejection } from '../csrf.js';
-import { shouldSliceUpload, uploadFileInSlices } from '../db/sliced-file-upload.js';
+import { followSlicedUpload, shouldSliceUpload, uploadFileInSlices } from '../db/sliced-file-upload.js';
 import { computeUploadTimeout } from '../utils/upload-timeout.js';
 import { recorderInUse } from '../utils/recorder-state.js';
+import { isInProgressStatus } from '../utils/recording-status.js';
 import { confirmDialog } from '../utils/dialogs.js';
-import { getFriendlyError } from '../utils/upload-errors.js';
+import { getFriendlyError, quotaRefusal } from '../utils/upload-errors.js';
 import { uploadCancelPlan } from '../utils/upload-cancel.js';
 import {
     sortQueuedForJoin, moveQueuedItem, placeQueuedItem, totalJoinDuration,
     newJoinGroupId, MAX_JOIN_FILES,
 } from '../utils/upload-join.js';
 import { UPLOAD_ACCEPT, isAcceptedUploadFile, isVideoFileName } from '../utils/upload-file-type.js';
+import { keptSeconds, previewSpans, trimFields, trimProblem, trimProblemKey, wholeEnd } from '../utils/upload-trim.js';
+import * as ServerSessions from '../db/server-recording-sessions.js';
+import {
+    failedUploadRecord, partitionByOwner, belongsTo, resurfaceAction, queueItemFromRecord, coveredByPendingUpload,
+} from '../utils/pending-uploads.js';
+import { incognitoRecordingFromResponse, readIncognitoUploadResponse } from '../utils/incognito-upload.js';
 
 export function useUpload(state, utils) {
     const {
@@ -44,6 +51,11 @@ export function useUpload(state, utils) {
     const { computed, nextTick, ref, markRaw } = Vue;
 
     const { setGlobalError, showToast, formatFileSize, onChatComplete, t } = utils;
+
+    // How often, and how far apart, an upload answered with 409
+    // upload_in_progress is sent again before it counts as failed.
+    const IN_PROGRESS_ATTEMPTS = 12;
+    const IN_PROGRESS_RETRY_MS = 10000;
 
     // An upload error shows its message in the interface language; matchText keeps
     // the English wording that getFriendlyError's text patterns recognise.
@@ -362,6 +374,12 @@ export function useUpload(state, utils) {
                     // it null shows just size until probing finishes
                     // (usually well under a second).
                     duration: null,
+                    // The range control stays off until the person turns it
+                    // on, and it stays hidden until a duration has been read.
+                    trimOn: false,
+                    trimStart: 0,
+                    trimEnd: null,
+                    trimPreviewFailed: false,
                     willAutoSummarize: false // Server will tell us via SUMMARIZING status
                 };
                 uploadQueue.value.push(queueItem);
@@ -477,6 +495,12 @@ export function useUpload(state, utils) {
             closeModalAfterUpload = false;
             return;
         }
+        // A range the server would refuse stops the whole start, before any
+        // byte is sent: the files stay queued and the range can be corrected.
+        if (refuseQueuedTrim(pendingFiles)) {
+            closeModalAfterUpload = false;
+            return;
+        }
         // Show upload disclaimer if configured
         if (uploadDisclaimer.value && uploadDisclaimer.value.trim() !== '') {
             showUploadDisclaimerModal.value = true;
@@ -586,6 +610,7 @@ export function useUpload(state, utils) {
 
         fileItem.status = 'uploading';
         fileItem.progress = 5;
+        fileItem.quotaBlocked = null;
         const sliced = shouldSliceUpload(fileItem.file);
 
         try {
@@ -593,7 +618,12 @@ export function useUpload(state, utils) {
             if (!sliced) formData.append('file', fileItem.file);
             // A recording made here was checked against the storage quota
             // when it started, so the server keeps it whatever its size (#413).
-            if (fileItem.fromInProgressRecording) formData.append('from_recorder', 'true');
+            // The server session opened at the start is the proof (#744);
+            // without one (a recording made offline) the quota is checked.
+            if (fileItem.fromInProgressRecording) {
+                formData.append('from_recorder', 'true');
+                if (fileItem.serverSessionId) formData.append('recording_session_id', fileItem.serverSessionId);
+            }
 
             // Send file's lastModified timestamp for meeting_date
             if (fileItem.file.lastModified) {
@@ -704,6 +734,10 @@ export function useUpload(state, utils) {
 
             // Names this upload for POST /upload/cancel (cancelUpload below).
             formData.append('client_upload_id', fileItem.clientId);
+            // "Upload as a new copy" on a row that was answered with an
+            // earlier recording of the same file (replay_duplicate_uploads).
+            if (fileItem.allowDuplicate) formData.append('allow_duplicate', 'true');
+            appendQueueTrim(formData, fileItem);
 
             // Use XMLHttpRequest for per-file upload progress. XHR bypasses
             // the fetch interceptor in csrf-refresh.js, so this path must
@@ -775,6 +809,7 @@ export function useUpload(state, utils) {
                         if (parsed.code === 'empty_file' && t) errorMsg = t('errors.emptyFileGuidance');
                         const err = uploadError(errorMsg, matchText);
                         err.code = parsed.code;
+                        err.quota = quotaRefusal(parsed);
                         if (isCsrfRejection(xhr.status, parsed.error || '')) {
                             err.isCsrfRejection = true;
                         }
@@ -818,19 +853,38 @@ export function useUpload(state, utils) {
                     },
                     onXhr: (xhr) => { fileItem._xhr = xhr; },
                     isCanceled: () => !!fileItem.uploadCanceled,
+                    onSession: (sessionId) => { fileItem.uploadSessionId = sessionId; },
                 });
             } else {
                 // Refresh the token right before sending, and retry exactly once
                 // with another fresh token if the server still rejects it —
                 // mirroring what the fetch interceptor in csrf-refresh.js does
                 // for non-XHR requests.
-                try {
-                    data = await sendUpload(await getUploadCsrfToken());
-                } catch (uploadError) {
-                    if (!uploadError.isCsrfRejection) throw uploadError;
-                    console.warn(`[Upload] CSRF rejection for ${fileItem.file.name}; refreshing token and retrying once.`);
-                    fileItem.progress = 5;
-                    data = await sendUpload(await getUploadCsrfToken());
+                const sendOnce = async () => {
+                    try {
+                        return await sendUpload(await getUploadCsrfToken());
+                    } catch (uploadError) {
+                        if (!uploadError.isCsrfRejection) throw uploadError;
+                        console.warn(`[Upload] CSRF rejection for ${fileItem.file.name}; refreshing token and retrying once.`);
+                        fileItem.progress = 5;
+                        return await sendUpload(await getUploadCsrfToken());
+                    }
+                };
+                // An earlier request of this upload is still storing it
+                // (#626): send again a little later, and the server answers
+                // with the recording that request stored.
+                for (let attempt = 1; ; attempt++) {
+                    try {
+                        data = await sendOnce();
+                        break;
+                    } catch (uploadError) {
+                        if (uploadError.code !== 'upload_in_progress' || attempt >= IN_PROGRESS_ATTEMPTS
+                            || fileItem.uploadCanceled) throw uploadError;
+                        console.warn(`[Upload] ${fileItem.file.name} is still being stored by an earlier request; sending again shortly.`);
+                        fileItem.progress = 5;
+                        await new Promise(resolve => setTimeout(resolve, IN_PROGRESS_RETRY_MS));
+                        if (fileItem.uploadCanceled) throw uploadError;
+                    }
                 }
             }
 
@@ -868,6 +922,12 @@ export function useUpload(state, utils) {
             fileItem.recordingId = data.id;
             fileItem.progress = 100;
 
+            // The user already has this file (replay_duplicate_uploads): the
+            // answer is the earlier recording, and the row stands for it.
+            if (data.duplicate_replay) markDuplicateReplay(fileItem, data);
+            // A sliced upload learns that only after its answer.
+            else if (sliced && fileItem.uploadSessionId && !fileItem.join) followSlicedPlaceholder(fileItem, data.id);
+
             // If this was a resurfaced retry (#313), drop its IndexedDB record
             // now that it's safely on the server so it isn't retried again.
             if (fileItem._failedUploadId) {
@@ -891,9 +951,24 @@ export function useUpload(state, utils) {
                 }
             }
 
-            // Add to recordings list
-            recordings.value.unshift(data);
-            totalRecordings.value++;
+            // The recording went up in one piece after its session on the
+            // server could not be finished (offline at Stop): that session
+            // holds a part of the same audio and is removed, so that it is not
+            // offered for recovery at the next start (#650).
+            if (fileItem.serverSessionId) {
+                try {
+                    await ServerSessions.discardSession(fileItem.serverSessionId);
+                } catch (sessionError) {
+                    console.warn('[Upload] Could not remove the server session of an uploaded recording:', sessionError);
+                }
+            }
+
+            // Add to recordings list (a replayed retry may be listed already).
+            // An earlier recording returned for a duplicate keeps its place.
+            if (!data.duplicate_replay && !recordings.value.some(r => r.id === data.id)) {
+                recordings.value.unshift(data);
+                totalRecordings.value++;
+            }
 
             // Remember the upload-form choices so the NEXT modal open
             // can pre-fill them. Most users follow a routine (same
@@ -925,7 +1000,9 @@ export function useUpload(state, utils) {
             // Not while the next recording is under way (#407): the upload can
             // finish minutes after the user started recording again, and
             // switching views then took them off the recorder.
-            if (fileItem.fromInProgressRecording && !recorderInUse(isRecording, currentView)) {
+            // An upload sent again after a reload (_resurfaced) leaves the
+            // person where they are.
+            if (fileItem.fromInProgressRecording && !fileItem._resurfaced && !recorderInUse(isRecording, currentView)) {
                 selectedRecording.value = data;
                 currentView.value = 'detail';
                 if (showUploadModal) showUploadModal.value = false;
@@ -966,9 +1043,19 @@ export function useUpload(state, utils) {
                 return;
             }
 
-            // Show friendly error message
-            const friendlyErr = getFriendlyError(error.matchText || error.message, t, error.code);
-            setGlobalError(`${friendlyErr.title}: ${friendlyErr.guidance}`);
+            // A recording made here that does not fit the storage quota
+            // (#744): not a failure to retry on reconnect. It waits until
+            // there is room, with the numbers in its row of the queue.
+            const quotaBlocked = !!error.quota && !!(fileItem._failedUploadId || fileItem.fromInProgressRecording);
+            fileItem.quotaBlocked = quotaBlocked ? error.quota : null;
+            if (quotaBlocked) {
+                fileItem.error = quotaBlockedMessage(error.quota);
+                setGlobalError(fileItem.error);
+            } else {
+                // Show friendly error message
+                const friendlyErr = getFriendlyError(error.matchText || error.message, t, error.code);
+                setGlobalError(`${friendlyErr.title}: ${friendlyErr.guidance}`);
+            }
 
             // If this failure is itself a resurfaced retry, just bump the retry
             // count on the EXISTING IndexedDB record — don't store a duplicate or
@@ -976,7 +1063,14 @@ export function useUpload(state, utils) {
             // next online/load. Once the retry cap is reached, hand the audio
             // back as a browser download instead of leaving the record trapped
             // in IndexedDB (capped records are never resurfaced again).
-            if (fileItem._failedUploadId) {
+            if (fileItem._failedUploadId && quotaBlocked) {
+                // Not counted as a retry, and never handed off to Downloads
+                try {
+                    await FailedUploads.markQuotaBlocked(fileItem._failedUploadId, error.quota, error.message);
+                } catch (e) {
+                    console.warn('[Upload] Could not mark the upload as refused for storage:', e);
+                }
+            } else if (fileItem._failedUploadId) {
                 const newRetryCount = (fileItem._retryCount || 0) + 1;
                 try {
                     await FailedUploads.updateRetryCount(
@@ -996,24 +1090,40 @@ export function useUpload(state, utils) {
                 //      mode, missing IndexedDB), fall back to a browser download
                 //      so the user keeps a local copy. Permanent audio loss is the
                 //      worst outcome, so both layers are best-effort.
+                //
+                // The record keeps the recording's crash-recovery start time,
+                // its server session and the account (#650); the queue item
+                // gets the record's id, so that a later success or failure of
+                // this item updates that record and no second one is written.
                 let persistedToIndexedDB = false;
                 try {
-                    await FailedUploads.storeFailedUpload({
-                        file: fileItem.file,
-                        fileName: fileItem.file.name,
-                        fileSize: fileItem.file.size,
-                        clientId: fileItem.clientId,
-                        notes: fileItem.notes,
-                        tags: fileItem.tags,
-                        asrOptions: fileItem.asrOptions,
-                        error: error.message
+                    const failedUploadId = await FailedUploads.storeFailedUpload({
+                        ...failedUploadRecord(fileItem, error, currentUserId()),
+                        ...(quotaBlocked ? { reason: 'storage_quota', quota: error.quota } : {}),
                     });
                     persistedToIndexedDB = true;
+                    fileItem._failedUploadId = failedUploadId;
+                    fileItem._retryCount = 0;
                 } catch (dbError) {
                     console.warn('[Upload] IndexedDB persistence failed for failed upload:', dbError);
                 }
 
-                if (persistedToIndexedDB) {
+                // The record now holds the whole recording. The crash-recovery
+                // copy of the same recording (the chunks saved while it was
+                // recorded) would be offered as a second recording at the next
+                // start, beside the upload of the record: it goes.
+                if (persistedToIndexedDB && fileItem.recordingSessionStartTime) {
+                    try {
+                        await RecordingDB.clearRecordingSessionIfStartedAt(fileItem.recordingSessionStartTime);
+                    } catch (dbError) {
+                        console.warn('[Upload] Could not clear the crash-recovery copy of a saved upload:', dbError);
+                    }
+                }
+
+                if (persistedToIndexedDB && quotaBlocked) {
+                    // Saved until there is room: the message is in the queue
+                    // row, with Upload again and Save to Downloads.
+                } else if (persistedToIndexedDB) {
                     // Saved for retry. We deliberately do NOT retry right here
                     // (a server-side failure while still "online" would just storm
                     // the endpoint); resurfaceFailedUploads() resubmits it through
@@ -1082,14 +1192,69 @@ export function useUpload(state, utils) {
         });
     };
 
-    // Keep backward-compat aliases
-    const startStatusPolling = (fileItem, recordingId) => {
-        // No longer needed - allJobs polling handles status tracking
-        fileItem.recordingId = recordingId;
+    // ---- a file the user already has (replay_duplicate_uploads) ------------
+
+    // The row now stands for the earlier recording: its title, its state,
+    // and a notice with "Upload as a new copy". The File stays in the item
+    // for that button.
+    const markDuplicateReplay = (fileItem, existing) => {
+        fileItem.duplicateReplay = true;
+        fileItem.serverProcessing = false;
+        if (existing) {
+            fileItem.recordingId = existing.id;
+            fileItem.displayName = existing.title || fileItem.displayName;
+        }
+        // A recording still in work is completed by its job (allJobs).
+        fileItem.status = existing && isInProgressStatus(existing.status) ? 'pending' : 'completed';
+        showToast(t('progressQueue.alreadyUploaded'), 'fa-clone');
     };
 
-    const pollProcessingStatus = () => {
-        // No-op: status tracking is now handled by allJobs polling in app.modular.js
+    // A sliced upload is answered with a placeholder before its file is
+    // checked. When the check finds an earlier recording of the file, the
+    // placeholder is removed on the server and the upload session names that
+    // recording: the row and the list follow it there.
+    const followSlicedPlaceholder = async (fileItem, placeholderId) => {
+        let finalId = null;
+        try {
+            finalId = await followSlicedUpload(fileItem.uploadSessionId, {
+                isCanceled: () => !!fileItem.uploadCanceled,
+            });
+        } catch (_) {
+            return;
+        }
+        if (!finalId || finalId === placeholderId || fileItem.recordingId !== placeholderId) return;
+        let existing = null;
+        try {
+            const response = await fetch(`/api/recordings/${finalId}`);
+            if (response.ok) existing = await response.json();
+        } catch (_) { /* the row still opens the earlier recording */ }
+        const index = recordings.value.findIndex(r => r.id === placeholderId);
+        if (index !== -1) {
+            recordings.value.splice(index, 1);
+            totalRecordings.value = Math.max(0, totalRecordings.value - 1);
+        }
+        if (selectedRecording.value?.id === placeholderId) selectedRecording.value = existing;
+        fileItem.recordingId = finalId;
+        markDuplicateReplay(fileItem, existing);
+    };
+
+    // "Upload as a new copy" in the queue row: the same file again, stored
+    // as a second recording.
+    const uploadAsNewCopy = (clientId) => {
+        const item = uploadQueue.value.find((i) => i.clientId === clientId && i.duplicateReplay);
+        if (!item || !item.file) return false;
+        item.duplicateReplay = false;
+        item.allowDuplicate = true;
+        item.recordingId = null;
+        item.displayName = null;
+        item.uploadSessionId = null;
+        // A new upload for the server, not a retry of the one it answered.
+        item.clientId = `client-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+        item.status = 'ready';
+        item.error = null;
+        item.progress = 0;
+        startProcessingQueue();
+        return true;
     };
 
     // Tag selection helpers
@@ -1114,10 +1279,11 @@ export function useUpload(state, utils) {
         ).filter(Boolean);
 
         const firstTag = selectedTagsObjects[0];
+        // Apply language from first tag (works for all connectors; speaker counts need diarization)
+        if (firstTag && firstTag.default_language) {
+            uploadLanguage.value = firstTag.default_language;
+        }
         if (firstTag && connectorSupportsDiarization.value) {
-            if (firstTag.default_language) {
-                uploadLanguage.value = firstTag.default_language;
-            }
             if (firstTag.default_min_speakers) {
                 uploadMinSpeakers.value = firstTag.default_min_speakers;
             }
@@ -1162,6 +1328,7 @@ export function useUpload(state, utils) {
 
         // Only process the first file for incognito mode
         const fileItem = pendingFiles[0];
+        if (refuseQueuedTrim([fileItem])) return;
 
         // Check if incognito mode state is available
         if (!incognitoMode || !incognitoProcessing || !incognitoRecording) {
@@ -1178,6 +1345,7 @@ export function useUpload(state, utils) {
         try {
             const formData = new FormData();
             formData.append('file', fileItem.file);
+            appendQueueTrim(formData, fileItem);
 
             // Add ASR options
             const asrOpts = fileItem.asrOptions || {};
@@ -1224,40 +1392,18 @@ export function useUpload(state, utils) {
             processingProgress.value = 50;
 
             // Parse response
-            const contentType = response.headers.get('content-type') || '';
-            if (!contentType.includes('application/json')) {
-                const text = await response.text();
-                const titleMatch = text.match(/<title>([^<]+)<\/title>/i);
-                throw uploadError(titleMatch?.[1] || t('errors.serverErrorStatus', { status: response.status }), titleMatch?.[1] || `Server error (${response.status})`);
-            }
-
-            const data = await response.json();
-
-            if (!response.ok || data.error) {
-                const err = uploadError(data.error || t('errors.processingFailedWithStatus', { status: response.status }), data.error || `Processing failed with status ${response.status}`);
-                err.code = data.code;
-                err.errorType = data.error_type;
-                throw err;
-            }
+            const data = await readIncognitoUploadResponse(response, {
+                httpServerError: (status) => t('errors.serverErrorStatus', { status }),
+                httpProcessingError: (status) => t('errors.processingFailedWithStatus', { status }),
+                makeError: (message, matchText) => uploadError(message, matchText),
+                includeErrorMeta: true
+            });
 
             processingProgress.value = 80;
             processingMessage.value = t('incognito.processingComplete');
 
             // Store result in sessionStorage
-            const incognitoData = {
-                id: 'incognito',
-                incognito: true,
-                title: data.title || t('incognito.recordingTitle'),
-                transcription: data.transcription,
-                summary: data.summary,
-                summary_html: data.summary_html,
-                created_at: data.created_at,
-                original_filename: data.original_filename,
-                file_size: data.file_size,
-                audio_duration_seconds: data.audio_duration_seconds,
-                processing_time_seconds: data.processing_time_seconds,
-                status: 'COMPLETED'
-            };
+            const incognitoData = incognitoRecordingFromResponse(data, () => t('incognito.recordingTitle'));
 
             IncognitoStorage.saveIncognitoRecording(incognitoData);
             incognitoRecording.value = incognitoData;
@@ -1375,22 +1521,105 @@ export function useUpload(state, utils) {
         return true;
     };
 
+    // The account signed in on this page (#app data-current-user-id).
+    const currentUserId = () => {
+        if (utils.currentUserId) return String(utils.currentUserId() || '');
+        try {
+            const el = typeof document !== 'undefined' ? document.getElementById('app') : null;
+            return (el && el.dataset && el.dataset.currentUserId) || '';
+        } catch (e) {
+            return '';
+        }
+    };
+
+    // A browser shared by several accounts, or a session that ended without
+    // a sign-out (the sign-out deletes every copy): what waits in this
+    // browser for another account is deleted, never uploaded to this one,
+    // and the person is told how many (#650). That is the failed-upload
+    // records, the crash-recovery copy and the remembered server session of
+    // that account. Copies saved by a release before this rule have no
+    // account and are left as they were.
+    // Resolved when the app's loading overlay (loading.js) is gone, or after 12 s.
+    const pageShown = () => new Promise((resolve) => {
+        if (typeof document === 'undefined' || !document.documentElement) { resolve(); return; }
+        const started = Date.now();
+        const look = () => {
+            if (!document.documentElement.classList.contains('app-loading') || Date.now() - started > 12000) resolve();
+            else setTimeout(look, 200);
+        };
+        look();
+    });
+
+    let _removing = null;
+    const removeOtherAccountsCopies = () => {
+        if (!_removing) _removing = (async () => {
+            const me = currentUserId();
+            if (!me) return 0;
+            let removed = 0;
+            try {
+                const failed = await FailedUploads.getFailedUploads();
+                for (const record of partitionByOwner(failed, me).others) {
+                    try {
+                        await FailedUploads.deleteFailedUpload(record.id);
+                        removed++;
+                    } catch (e) {
+                        console.warn('[Upload] Could not delete a record of another account:', e);
+                    }
+                }
+            } catch (e) {
+                console.warn('[Upload] Could not read the records of other accounts:', e);
+            }
+            try {
+                const session = await RecordingDB.checkForRecoverableRecording();
+                if (session && session.ownerId && !belongsTo(session, me)) {
+                    await RecordingDB.clearRecordingSessionIfStartedAt(session.startTime);
+                    removed++;
+                }
+            } catch (e) {
+                console.warn('[Upload] Could not check the crash-recovery copy:', e);
+            }
+            try {
+                const remembered = ServerSessions.getRememberedSession();
+                if (remembered && remembered.owner_id && !belongsTo({ ownerId: remembered.owner_id }, me)) {
+                    // A session of another account cannot be deleted from this
+                    // one (the server answers 404); its pointer is forgotten and
+                    // the server removes the session when it expires.
+                    ServerSessions.forgetActiveSession();
+                    removed++;
+                }
+            } catch (e) {
+                console.warn('[Upload] Could not check the remembered server session:', e);
+            }
+            if (removed > 0) {
+                // Shown once the loading overlay is gone, so that it is seen.
+                pageShown().then(() => showToast?.(removed === 1
+                    ? t('upload.otherAccountCopiesDeletedOne')
+                    : t('upload.otherAccountCopiesDeleted', { count: removed }), 'fa-trash', 8000));
+            }
+            return removed;
+        })().finally(() => { _removing = null; });
+        return _removing;
+    };
+
     // Auto-retry path for #313: read the failed uploads persisted in IndexedDB,
     // rebuild a File for each, and resubmit them through the normal upload queue
     // (correct CSRF, visible in the Processing Queue, works in every browser —
     // no Background Sync). Triggered on page load and on the browser `online`
     // event. Items are removed from IndexedDB on success and retry-counted on
-    // failure (see uploadSingleFile).
+    // failure (see uploadSingleFile). The recordings made on the offline
+    // recorder page (offline-recorder.html) are records of the same store.
     const resurfaceFailedUploads = async () => {
         if (_isResurfacing) return;
         if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
         _isResurfacing = true;
         try {
+            await removeOtherAccountsCopies();
             const failed = await FailedUploads.getFailedUploads();
+            const split = partitionByOwner(failed, currentUserId());
             let queued = 0;
-            for (const rec of failed) {
+            for (const rec of split.mine) {
                 if (!rec || !rec.fileData) continue;
-                if ((rec.retryCount || 0) >= MAX_AUTO_RETRIES) {
+                if (rec.reason !== 'storage_quota' && (rec.retryCount || 0) >= MAX_AUTO_RETRIES) {
                     // Records that hit the cap before this hand-off existed (or
                     // whose earlier hand-off download failed): give the audio
                     // back now instead of skipping it forever.
@@ -1402,32 +1631,19 @@ export function useUpload(state, utils) {
                 }
 
                 // Skip if this upload is already represented in the queue and
-                // actively in flight; otherwise drop a stale failed item so we
-                // don't show duplicates.
-                const existingIdx = uploadQueue.value.findIndex(i => i.clientId === rec.clientId);
-                if (existingIdx !== -1) {
-                    const st = uploadQueue.value[existingIdx].status;
-                    if (['uploading', 'pending', 'ready', 'queued'].includes(st)) continue;
-                    uploadQueue.value.splice(existingIdx, 1);
+                // waits or is in flight; replace a failed item of the same
+                // upload so it is neither shown nor sent twice.
+                const action = resurfaceAction(rec, uploadQueue.value);
+                if (action === 'skip') continue;
+                if (action === 'replace') {
+                    uploadQueue.value = uploadQueue.value.filter(i => i.clientId !== rec.clientId);
                 }
 
                 const file = new File([rec.fileData], rec.fileName || `speakr-recording-${Date.now()}.webm`,
                     { type: rec.mimeType || 'audio/webm' });
-                uploadQueue.value.push({
-                    file: markRaw ? markRaw(file) : file,
-                    notes: rec.notes || '',
-                    tags: rec.tags || [],
-                    asrOptions: rec.asrOptions || {},
-                    status: 'ready',          // picked up by startProcessingQueue (skips startUpload's UI-state overwrite)
-                    recordingId: null,
-                    clientId: rec.clientId,
-                    error: null,
-                    duration: null,
-                    willAutoSummarize: false,
-                    preserveOptions: true,    // keep the stored tags/ASR, don't clobber with current UI state
-                    _failedUploadId: rec.id,
-                    _retryCount: rec.retryCount || 0,
-                });
+                // status 'ready': picked up by startProcessingQueue (skips
+                // startUpload's UI-state overwrite).
+                uploadQueue.value.push(queueItemFromRecord(rec, markRaw ? markRaw(file) : file));
                 queued++;
             }
             if (queued > 0) {
@@ -1444,8 +1660,178 @@ export function useUpload(state, utils) {
         }
     };
 
+    // ---- recordings refused for a full storage (#744) ----------------------
+
+    // "Your storage is full (…). This recording needs …. Delete recordings to
+    // free at least …, then upload it again." The space to free is what goes
+    // over the quota, and at least the file when the quota is smaller.
+    const quotaBlockedMessage = ({ used = 0, quota = 0, file = 0 } = {}) => {
+        let needed = Math.max(used + file - quota, 0);
+        if (quota < file) needed = Math.max(needed, file);
+        return t('storageQuota.recordingUploadBlocked', {
+            used: formatFileSize(used), quota: formatFileSize(quota),
+            file: formatFileSize(file), needed: formatFileSize(needed),
+        });
+    };
+
+    const quotaBlockedItem = (clientId) => uploadQueue.value.find((item) =>
+        item.clientId === clientId && item.quotaBlocked && item.status === 'failed');
+
+    const sendAgain = (item) => {
+        item.status = 'ready';
+        item.error = null;
+        item.progress = 0;
+    };
+
+    // "Upload again" in the queue row: send it now.
+    const uploadQuotaBlockedAgain = (clientId) => {
+        const item = quotaBlockedItem(clientId);
+        if (!item) return false;
+        sendAgain(item);
+        startProcessingQueue();
+        return true;
+    };
+
+    // "Save to Downloads" in the queue row: the record goes only when the
+    // download was triggered.
+    const saveQuotaBlockedToDownloads = async (clientId) => {
+        const item = quotaBlockedItem(clientId);
+        if (!item) return false;
+        const downloaded = FailedUploads.triggerLocalDownload(
+            item.file, item.file?.name || `speakr-recording-${Date.now()}.webm`);
+        if (!downloaded) return false;
+        if (item._failedUploadId) {
+            try {
+                await FailedUploads.deleteFailedUpload(item._failedUploadId);
+            } catch (e) {
+                console.warn('[Upload] Could not delete the saved upload record:', e);
+            }
+        }
+        uploadQueue.value = uploadQueue.value.filter((i) => i !== item);
+        return true;
+    };
+
+    // After recordings were deleted: every recording refused for storage is
+    // sent again, the ones in the queue and the records saved in this
+    // browser that are not (a page loaded before the delete).
+    const retryQuotaBlockedUploads = async () => {
+        let queued = 0;
+        for (const item of uploadQueue.value) {
+            if (item.quotaBlocked && item.status === 'failed') {
+                sendAgain(item);
+                queued++;
+            }
+        }
+        try {
+            const failed = await FailedUploads.getFailedUploads();
+            for (const rec of partitionByOwner(failed, currentUserId()).mine) {
+                if (!rec || rec.reason !== 'storage_quota' || !rec.fileData) continue;
+                if (resurfaceAction(rec, uploadQueue.value) !== 'add') continue;
+                const file = new File([rec.fileData], rec.fileName || `speakr-recording-${Date.now()}.webm`,
+                    { type: rec.mimeType || 'audio/webm' });
+                uploadQueue.value.push(queueItemFromRecord(rec, markRaw ? markRaw(file) : file));
+                queued++;
+            }
+        } catch (e) {
+            console.warn('[Upload] Could not read the uploads refused for storage:', e);
+        }
+        if (queued > 0) startProcessingQueue();
+        return queued;
+    };
+
+    /**
+     * Whether a copy that the recovery check would offer (the local
+     * crash-recovery session with this start time, or the server session
+     * with this id) is held by a record that waits for its upload (#650).
+     * Such a copy is not offered: the record is uploaded instead.
+     */
+    const pendingUploadCovers = async ({ startTime = null, sessionId = null } = {}) => {
+        try {
+            const failed = await FailedUploads.getFailedUploads();
+            return coveredByPendingUpload(partitionByOwner(failed, currentUserId()).mine, { startTime, sessionId });
+        } catch (e) {
+            return false;
+        }
+    };
+
+    const enableQueueTrim = (item) => {
+        if (!item || !item.duration) return;
+        item.trimOn = true;
+        item.trimStart = 0;
+        item.trimEnd = wholeEnd(item.duration);
+        item.trimPreviewFailed = false;
+    };
+
+    const queueTrimProblem = (item) => (item?.trimOn ? trimProblem(item.trimStart, item.trimEnd, item.duration) : null);
+
+    const queueTrimMessage = (item) => {
+        const key = trimProblemKey(queueTrimProblem(item));
+        return key ? t(key) : '';
+    };
+
+    // True, with the reason shown, when a queued file's range cannot be sent.
+    const refuseQueuedTrim = (items) => {
+        const refused = items.find((item) => queueTrimProblem(item));
+        if (!refused) return false;
+        setGlobalError(`${refused.file?.name || ''}: ${queueTrimMessage(refused)}`);
+        return true;
+    };
+
+    const appendQueueTrim = (formData, item) => {
+        if (!item?.trimOn) return;
+        const fields = trimFields(item.trimStart, item.trimEnd, item.duration);
+        for (const [key, value] of Object.entries(fields)) formData.append(key, value);
+    };
+
+    // Preview plays the local file. It makes no request, and a file the
+    // browser cannot play is not uploaded in its place.
+    const previewQueueTrim = async (item) => {
+        if (!item?.trimOn || !item.file) return;
+        item.trimPreviewFailed = false;
+        const spans = previewSpans(item.trimStart, item.trimEnd, item.duration);
+        if (!spans.length) return;
+        const url = URL.createObjectURL(item.file);
+        const audio = new Audio();
+        audio.preload = 'auto';
+        try {
+            await new Promise((resolve, reject) => {
+                audio.onloadedmetadata = () => resolve();
+                audio.onerror = () => reject(new Error('unplayable'));
+                audio.src = url;
+            });
+            for (const span of spans) {
+                audio.currentTime = span.start;
+                await audio.play();
+                await new Promise((resolve) => {
+                    const stop = () => {
+                        audio.pause();
+                        audio.removeEventListener('timeupdate', onTime);
+                        resolve();
+                    };
+                    const onTime = () => {
+                        if (audio.currentTime >= span.end - 0.05) stop();
+                    };
+                    audio.addEventListener('timeupdate', onTime);
+                    audio.addEventListener('ended', stop, { once: true });
+                });
+            }
+        } catch {
+            item.trimPreviewFailed = true;
+        } finally {
+            audio.pause();
+            audio.removeAttribute('src');
+            URL.revokeObjectURL(url);
+        }
+    };
+
+    const queueKeptSeconds = (item) => keptSeconds(item?.trimStart, item?.trimEnd, item?.duration);
+
     return {
         uploadAccept: UPLOAD_ACCEPT,
+        enableQueueTrim,
+        previewQueueTrim,
+        queueKeptSeconds,
+        queueTrimMessage,
         // Join several files into one recording
         joinMode,
         joinTitle,
@@ -1460,6 +1846,12 @@ export function useUpload(state, utils) {
         handleJoinDrop,
         handleJoinDragEnd,
         resurfaceFailedUploads,
+        uploadQuotaBlockedAgain,
+        saveQuotaBlockedToDownloads,
+        uploadAsNewCopy,
+        retryQuotaBlockedUploads,
+        pendingUploadCovers,
+        removeOtherAccountsCopies,
         handleDragOver,
         handleDragLeave,
         handleDrop,
@@ -1474,8 +1866,6 @@ export function useUpload(state, utils) {
         cancelPendingUploadClose,
         startProcessingQueue,
         resetCurrentFileProcessingState,
-        startStatusPolling,
-        pollProcessingStatus,
         addTagToSelection,
         removeTagFromSelection,
         applyTagDefaults,

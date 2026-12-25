@@ -2,7 +2,7 @@
  * The shared Ambrose chat's stream and history helpers (phase 2b).
  */
 import { describe, expect, it } from 'vitest';
-import { historyOf, readEvents, upsertSegmentSource, upsertStep } from './chat.js';
+import { historyOf, readEvents, upsertSegmentSource, upsertStep, useAssistantChat } from './chat.js';
 import { filterFields, filterSummary } from './search-in.js';
 
 const streamOf = (...parts) => ({
@@ -76,5 +76,95 @@ describe('Ask page filters', () => {
             filter_tags: [1, 2], filter_folders: [], filter_speakers: [], filter_recording_ids: [],
             filter_date_from: '2026-01-01', filter_date_to: null,
         });
+    });
+});
+
+describe('a keyword search during an embedding outage (#723)', () => {
+    // A minimal stand-in for the Vue functions the chat uses; no answer text
+    // arrives, so nothing is rendered into the DOM.
+    const vue = {
+        ref: (value) => ({ value }),
+        reactive: (o) => o,
+        computed: (getter) => ({ get value() { return typeof getter === 'function' ? getter() : getter.get(); } }),
+        nextTick: (fn) => Promise.resolve().then(fn),
+    };
+    const ask = async (...events) => {
+        globalThis.window = { Vue: vue };
+        const messages = vue.ref([]);
+        const chat = useAssistantChat({
+            messages, input: vue.ref('What was decided?'), loading: vue.ref(false), t: (key) => key,
+            request: async () => ({ ok: true, ...streamOf(...events.map((e) => `data: ${JSON.stringify(e)}\n\n`)) }),
+        });
+        await chat.send();
+        return messages.value;
+    };
+
+    it('marks the answer when the server reports a keyword search', async () => {
+        const list = await ask({ search_mode: 'keyword', degraded_reason: 'embedding_api_unavailable' }, { end_of_stream: true });
+        expect(list.map((m) => m.role)).toEqual(['user', 'assistant']);
+        expect(list[1].keywordSearch).toBe(true);
+    });
+
+    it('leaves an answer of a semantic search unmarked', async () => {
+        const list = await ask({ status: 'searching', message: 'Searching' }, { agent_step: { id: 1, label: 'Search', status: 'done' } },
+            { end_of_stream: true });
+        expect(list[1].keywordSearch).toBe(false);
+    });
+});
+
+describe('the Copy and Download row of an answer', () => {
+    const vue = {
+        ref: (value) => ({ value }),
+        reactive: (o) => o,
+        computed: (getter) => ({ get value() { return typeof getter === 'function' ? getter() : getter.get(); } }),
+        nextTick: (fn) => Promise.resolve().then(fn),
+    };
+    const chatOf = (list, { loading = false, toast } = {}) => {
+        globalThis.window = { Vue: vue, isSecureContext: true };
+        return useAssistantChat({
+            messages: vue.ref(list), input: vue.ref(''), loading: vue.ref(loading), t: (key) => key, toast,
+            request: async () => ({ ok: false }),
+        });
+    };
+    const question = { role: 'user', content: 'What was decided?' };
+    const answer = { role: 'assistant', content: 'The budget.', segmentSources: [] };
+
+    it('shows for a finished answer with text only', () => {
+        const chat = chatOf([question, answer]);
+        expect(chat.showActions(answer, 1)).toBe(true);
+        expect(chat.showActions(question, 0)).toBe(false);
+        expect(chat.showActions({ ...answer, content: '' }, 1)).toBe(false);
+        expect(chat.showActions({ ...answer, failed: true }, 1)).toBe(false);
+    });
+
+    it('waits while the last answer is still arriving', () => {
+        const chat = chatOf([question, answer, question, answer], { loading: true });
+        expect(chat.showActions(answer, 3)).toBe(false);
+        // An earlier answer of the same chat keeps its row.
+        expect(chat.showActions(answer, 1)).toBe(true);
+    });
+
+    it('copies the answer and says so in a toast', async () => {
+        const written = [];
+        const toasts = [];
+        const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { clipboard: { writeText: async (text) => { written.push(text); } } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            const chat = chatOf([question, answer], { toast: (text) => toasts.push(text) });
+            chat.copy(answer);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(written).toEqual(['The budget.']);
+            expect(toasts).toEqual(['messages.copiedSuccessfully']);
+        } finally {
+            if (originalNavigator) {
+                Object.defineProperty(globalThis, 'navigator', originalNavigator);
+            } else {
+                delete globalThis.navigator;
+            }
+        }
     });
 });

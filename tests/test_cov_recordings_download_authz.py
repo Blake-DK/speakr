@@ -1,6 +1,6 @@
 """Authorization regression tests for the recording *download* endpoints.
 
-Mutation testing (2026-06-25) found that disabling the ``has_recording_access``
+Mutation testing (2026-06-25) found that disabling the access
 check in ``download_transcript_with_template`` broke no test, and a route-map
 audit showed the four Word/transcript download endpoints
 (``/download/{transcript,summary,chat,notes}``) had ZERO authorization coverage.
@@ -24,6 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.app import app, db
 from src.models import User, Recording
 
+from tests.support import login as _login
+
 app.config["WTF_CSRF_ENABLED"] = False
 
 
@@ -33,12 +35,6 @@ def _mk_user(prefix):
     db.session.add(u)
     db.session.commit()
     return u
-
-
-def _login(client, user_id):
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(user_id)
-        sess["_fresh"] = True
 
 
 @pytest.mark.parametrize("method,suffix", [

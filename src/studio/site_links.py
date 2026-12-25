@@ -8,12 +8,13 @@ plain http(s) address, there are no links. The site finds its own page from the 
 import os
 import re
 
+SETTING = 'STUDIO_SITE_URL'
 _URL_RE = re.compile(r'^https?://[A-Za-z0-9.-]+(:\d{1,5})?$')
 TABS = ('storyboards', 'tasks')
 
 
 def site_url():
-    url = os.environ.get('STUDIO_SITE_URL', '').strip().rstrip('/')
+    url = os.environ.get(SETTING, '').strip().rstrip('/')
     return url if _URL_RE.match(url) else ''
 
 

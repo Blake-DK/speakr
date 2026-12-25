@@ -21,8 +21,12 @@ or programmatically via the `/api/v1/webhooks` API.
 | `recording.events.extracted` | Calendar event extraction finished and produced at least one event | `recording_id`, `title`, `events_count` |
 | `recording.updated` | A change a user can see, from the web app or the API (see below) | `recording_id`, `title`, `fields_changed` (list of strings), `updated_at` |
 | `recording.deleted` | Recording removed | `recording_id`, `title` |
-| `recording.share.created` | A public share link was created | `recording_id`, `share_id`, `share_summary`, `share_notes` |
-| `recording.share.revoked` | A public share link was revoked | `recording_id`, `share_id`, `share_summary`, `share_notes` |
+| `recording.share.created` | A public share link was created | `recording_id`, `share_id`, `share_summary`, `share_notes`, `share_attachments` |
+| `recording.share.revoked` | A public share link was revoked | `recording_id`, `share_id`, `share_summary`, `share_notes`, `share_attachments` |
+| `meeting_bot.started` | A meeting bot was sent to a meeting, or the user joined the request for a bot that was already there or was accepted during the meeting | `bot_id`, `platform`, `title`, `state` |
+| `meeting_bot.recording` | A meeting bot started recording | `bot_id`, `platform`, `title`, `state`, `recording_started_at` |
+| `meeting_bot.ended` | A meeting bot left its meeting; `recording.created` follows when the audio is stored | `bot_id`, `platform`, `title`, `state`, `recording_started_at`, `ended_at` |
+| `meeting_bot.failed` | A meeting bot ended without a recording | `bot_id`, `platform`, `title`, `state`, `failure_reason`, `ended_at` |
 | `webhook.test` | Synthetic event from the **Test** button or `POST /api/v1/webhooks/{id}/test` | `reason`, `webhook_id` |
 
 All events listed above fire in the current backend. The
@@ -31,12 +35,12 @@ file's existence on disk is confirmed, so subscribers don't see
 misleading started→failed sequences for jobs that abort immediately
 (e.g. the audio file was deleted between upload and worker pickup).
 
-`recording.transcription.completed` fires only when the recording did not
-end `FAILED`. When the automatic summary that runs after a transcription
-fails, the transcript is kept and the recording is `FAILED`: subscribers
-receive `recording.summary.failed` and no `recording.transcription.completed`
-for that run. A later summary reprocess that succeeds sends
-`recording.summary.completed`.
+`recording.transcription.completed` fires when the transcript is stored and
+the recording reaches `COMPLETED`, including when the automatic summary that
+follows fails. In that case the transcript is kept, the recording stays
+`COMPLETED`, and subscribers receive `recording.summary.failed` followed by
+`recording.transcription.completed`. A later summary reprocess that succeeds
+sends `recording.summary.completed`.
 
 A transcription that returned no text also ends `FAILED`, without a
 transcript and without a retry, since silent audio would come back empty
@@ -60,11 +64,12 @@ app, through API v1 or by a speaker rename or merge. `fields_changed` uses these
 | `title`, `participants`, `notes`, `summary`, `meeting_date`, `folder_id` | that field |
 | `transcript` | the transcript text or its speaker names |
 | `speakers` | which name each diarization label shows |
-| `tags` | a tag was added, removed or reordered |
+| `tags` | a tag was added, removed or reordered; a change of a personal tag is sent only to webhooks of the tag's owner |
 | `external_refs` | the webhook owner's external references |
 | `events` | extracted calendar events changed |
 | `is_inbox`, `is_highlighted`, `is_archived` | the owner's flags |
 | `audio` | the audio was removed |
+| `attachments` | a file was attached or removed. The event omits the filename and contents. |
 | `deletion_exempt`, `prompt_variables` | that setting |
 
 Status changes during processing fire no `recording.updated`; the lifecycle events above
@@ -75,7 +80,7 @@ Bursts are merged: a `recording.updated` with the same `recording_id` and `field
 as a delivery that has not been attempted yet replaces that delivery's `data`, so a notes
 autosave sends one delivery with the latest state.
 
-**Shared recordings.** A webhook created with `"include_shared": true` (or changed with `PATCH`) also receives the `recording.*` events of completed recordings other users shared with its owner. Their `data` carries `owner_user_id`, and `external_refs` are the webhook owner's own. A reference a user adds to a recording shared with them is private and sends no event to the recording's owner. `recording.deleted` reaches only the owner's webhooks; a client that follows shared recordings learns about deletions from the changes feed (`scope=shared`).
+**Shared recordings.** A webhook created with `"include_shared": true` (or changed with `PATCH`) also receives the `recording.*` events of completed recordings other users shared with its owner. Their `data` carries `owner_user_id`, and `external_refs` are the webhook owner's own. Changes that concern the owner alone are not sent: `recording.share.*` events, and in `recording.updated` the fields `notes`, `is_inbox`, `is_highlighted`, `is_archived`, `folder_id`, `deletion_exempt`, `prompt_variables` and `external_refs`. No event is sent for an update of only such fields. A reference a user adds to a recording shared with them is private and sends no event to the recording's owner. `recording.deleted` reaches only the owner's webhooks; a client that follows shared recordings learns about deletions from the changes feed (`scope=shared`). Before each attempt, retries and replays included, Speakr checks that the webhook's owner can still see the shared recording. If not, the delivery is not sent and its status is `refused`. This is not counted as a failure of the endpoint.
 
 Since v0.10.11-alpha, edits made in the web app fire `recording.updated` too. Before, only
 `PATCH /api/v1/recordings/{id}` did, so receivers subscribed to this event get more of them.
@@ -269,12 +274,19 @@ Webhook URLs are validated at save time and again at dispatch time:
 
 - Scheme must be `http://` or `https://`. `http://` is rejected unless
   the webhook has `allow_http=true`.
-- The hostname is resolved; if any returned address is private
-  (RFC 1918, link-local, loopback, multicast, reserved), the URL is
+- The hostname is resolved; if any returned address is not a public
+  internet address (RFC 1918, link-local, loopback, multicast, reserved,
+  or the shared range `100.64.0.0/10`, used by Tailscale), the URL is
   rejected.
 - Operators can carve out internal hosts via
   `WEBHOOK_INTRANET_HOST_ALLOWLIST` — a regex matched against the
   hostname.
+- At dispatch, the hostname is resolved once and the request connects
+  only to the addresses that passed the check, including for
+  allowlisted hosts. A DNS change between the check and the connection
+  therefore cannot send the delivery elsewhere. The hostname is still
+  the `Host` header and the TLS certificate name. Redirects are not
+  followed.
 
 This prevents accidentally pointing a webhook at an internal service
 (metadata endpoints, admin consoles) that should not receive Speakr
@@ -287,6 +299,7 @@ payloads.
 | `WEBHOOK_GLOBAL_ENABLED` | `true` | Admin kill switch. Set to `false` to disable all dispatch system-wide. |
 | `WEBHOOK_MAX_PER_USER` | `10` | Hard cap on webhooks per user. |
 | `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10` | Per-attempt HTTP timeout. |
+| `WEBHOOK_DELIVERY_DEADLINE_SECONDS` | `30` | Total time for one attempt, from connecting to reading the response. The first 8 KB of the response are read; 2,000 characters of them are stored. |
 | `WEBHOOK_MAX_ATTEMPTS` | `5` | Retry cap before `permanent_failure`. |
 | `WEBHOOK_AUTOPAUSE_FAILURES` | `10` | Consecutive failures before auto-pause. |
 | `WEBHOOK_DISPATCHER_INTERVAL_SECONDS` | `5` | How often the dispatcher polls for due deliveries. |
@@ -295,6 +308,8 @@ payloads.
 | `WEBHOOK_SECRET_GRACE_HOURS` | `24` | How long the previous secret still signs `Speakr-Signature-V2` after a rotation; `0` ends it at once. |
 | `WEBHOOK_DELIVERY_RETENTION_DAYS` | `30` | Days after which a delivery record is removed; `0` keeps the records without limit. Also a system setting (`webhook_delivery_retention_days`). |
 | `WEBHOOK_OMIT_TITLES` | `false` | With `true`, `title` and `original_filename` are left out of every payload. Also a system setting (`webhook_omit_titles`). |
+
+Webhooks are always sent directly, also when `HTTP_PROXY` or `HTTPS_PROXY` is set, because the address check applies to the connection itself. A CA bundle from `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE` is used.
 
 ### Retention of delivery records
 
@@ -325,9 +340,9 @@ or an API token. The OpenAPI schema documents every field.
 ## Operational notes
 
 - The dispatcher runs in a daemon thread inside the Speakr web process.
-  In multi-worker Gunicorn setups, every worker runs its own dispatcher;
-  the dispatcher polls the database with a small batch limit so the
-  total outbound throughput is naturally bounded.
+  In multi-worker Gunicorn setups, one process is elected to run it, so
+  each delivery is posted once. The dispatcher polls the database with a
+  small batch limit, which bounds outbound throughput.
 - `webhook_delivery` rows are removed after
   `webhook_delivery_retention_days` (default 30). See
   [Retention of delivery records](#retention-of-delivery-records).

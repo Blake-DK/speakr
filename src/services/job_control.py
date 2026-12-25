@@ -54,8 +54,12 @@ class JobCanceled(BaseException):
 class JobControl:
     """Stores the progress of one running job and reads its cancel mark."""
 
-    def __init__(self, job_id):
+    def __init__(self, job_id, created_at=None):
         self.job_id = job_id
+        # With the creation time, a job whose id was given to a new job
+        # after a delete (SQLite, #675) neither writes onto that job nor
+        # reads its cancel mark.
+        self.created_at = created_at
         self._last_write = None
         self._written = None
         self._pending = None
@@ -76,8 +80,14 @@ class JobControl:
         self._write_if_due()
 
     def detail(self, stage_detail):
-        """Store what the service says it is doing (throttled with the progress)."""
+        """Store what the service says it is doing (throttled with the progress).
+
+        A repeated call with the same detail writes a value the interval
+        held back, so a step that reports once and then works for a while
+        can call this again from its loop.
+        """
         if stage_detail == self._detail:
+            self._write_if_due()
             return
         self._detail = stage_detail
         base = self._pending or self._written or (None, None, None, None)
@@ -121,7 +131,8 @@ class JobControl:
             with db.engine.begin() as conn:
                 conn.execute(
                     update(ProcessingJob)
-                    .where(ProcessingJob.id == self.job_id, ProcessingJob.status == 'processing')
+                    .where(ProcessingJob.id == self.job_id, ProcessingJob.status == 'processing',
+                           *self._same_job(ProcessingJob))
                     .values(**values)
                 )
             return True
@@ -129,6 +140,9 @@ class JobControl:
             # Display only: a failed write never fails the job.
             logger.warning(f"Could not store progress for job {self.job_id}: {type(e).__name__}")
             return False
+
+    def _same_job(self, model):
+        return (model.created_at == self.created_at,) if self.created_at is not None else ()
 
     # --- cancel -----------------------------------------------------------
 
@@ -143,7 +157,8 @@ class JobControl:
 
             with db.engine.connect() as conn:
                 row = conn.execute(
-                    select(ProcessingJob.cancel_requested_at).where(ProcessingJob.id == self.job_id)
+                    select(ProcessingJob.cancel_requested_at).where(
+                        ProcessingJob.id == self.job_id, *self._same_job(ProcessingJob))
                 ).first()
             return bool(row and row[0] is not None)
         except Exception as e:
@@ -153,6 +168,32 @@ class JobControl:
     def check_cancel(self):
         """Raise JobCanceled at a safe point when a cancel was requested."""
         if self.cancel_requested():
+            raise JobCanceled(self.job_id)
+
+
+    # --- access -----------------------------------------------------------
+
+    def access_ended(self):
+        """Whether the user of this job may no longer change its recording
+        (job_actions.may_save)."""
+        if self.job_id is None:
+            return False
+        from src.database import db
+        from src.models import ProcessingJob
+        from src.services.job_actions import may_save
+
+        with db.session.no_autoflush:
+            job = db.session.query(ProcessingJob.user_id, ProcessingJob.recording_id, ProcessingJob.job_type).filter(
+                ProcessingJob.id == self.job_id, *self._same_job(ProcessingJob)).first()
+            return job is not None and not may_save(job)
+
+    def check_access(self):
+        """Raise JobCanceled right before a result is stored when the user who
+        started the job may no longer change the recording. The job then ends
+        as a canceled one does, and leaves the recording as it was."""
+        if self.access_ended():
+            logger.info(f"Job {self.job_id}: the user who started it may no longer change the recording; "
+                        f"its result is dropped")
             raise JobCanceled(self.job_id)
 
 

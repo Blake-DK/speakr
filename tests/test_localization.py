@@ -27,6 +27,12 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCALE_DIR = os.path.join(REPO, 'static', 'locales')
+ADMIN_HTML = os.path.join(REPO, 'static', 'js', 'admin', 'main.js')
+# getSettingDescription() in static/js/admin/main.js maps a setting key to its translation
+# key; a key mapped here must exist in every locale or the description falls
+# back to the raw English description stored in the registry.
+DESCRIPTION_KEYS_PATTERN = re.compile(
+    r"'([a-z][a-z0-9_]+)'\s*:\s*'(adminDashboard\.settings\.[A-Za-z0-9]+)'")
 
 # data-i18n="a.b", plus the -placeholder / -title / -aria-label variants.
 TEMPLATE_PATTERN = re.compile(r'data-i18n(?:-[a-z-]+)?="([^"]+)"')
@@ -35,6 +41,9 @@ TEMPLATE_PATTERN = re.compile(r'data-i18n(?:-[a-z-]+)?="([^"]+)"')
 # single-argument calls are not mistaken for keys. A prefix completed at run
 # time, t('colorScheme.themes.' + name), is not a key.
 JS_PATTERN = re.compile(r"""(?:\$t|\b(?:t|tf|tr|sharedT)|i18n\.t)\(\s*['"]([a-zA-Z][\w.]*\.[\w.]+)['"](?!\s*\+)""")
+# api_error('code') in src/api: the message comes from server.apiError.<code>,
+# and a missing entry renders the literal key in the response body.
+API_ERROR_PATTERN = re.compile(r"""api_error\(\s*['"]([a-zA-Z0-9_]+)['"]""")
 
 
 def _flatten(d, prefix=''):
@@ -99,6 +108,46 @@ def test_the_scanner_actually_finds_keys():
         f'only {len(referenced)} keys found across templates and JS; the scanner is broken')
 
 
+def _admin_description_keys():
+    """The setting key -> translation key map getSettingDescription() in
+    static/js/admin/main.js builds. The values are string literals in the
+    descriptionKeys object, so the scanner reads them out of the module."""
+    text = open(ADMIN_HTML, encoding='utf-8').read()
+    start = text.index('const descriptionKeys = {')
+    end = text.index('};', start)
+    block = text[start:end]
+    return dict(DESCRIPTION_KEYS_PATTERN.findall(block))
+
+
+def test_admin_description_keys_exist_in_every_locale():
+    """A translation key mapped in admin.html but absent from a locale renders
+    the raw key; the page then falls back to the English description from the
+    registry, which is what disable_browser_recording shipped with."""
+    english = _flatten(_load('en'))
+    mapped = _admin_description_keys()
+    assert len(mapped) > 15, f'only {len(mapped)} description keys found; the scanner is broken'
+
+    missing = sorted(key for key in mapped.values() if key not in english)
+    assert not missing, f'adminDashboard.settings keys absent from en.json: {missing}'
+
+    for lang in _languages():
+        if lang == 'en':
+            continue
+        other = _flatten(_load(lang))
+        absent = sorted(key for key in mapped.values() if key not in other)
+        assert not absent, f'{lang}.json is missing {len(absent)} description key(s): {absent[:15]}'
+
+
+def test_disable_browser_recording_description_is_translated():
+    """The one key that started this: without a mapping here the admin page
+    shows the English registry description in every locale."""
+    mapped = _admin_description_keys()
+    assert mapped.get('disable_browser_recording') == 'adminDashboard.settings.disableBrowserRecordingDesc'
+    for lang in _languages():
+        value = _load(lang)['adminDashboard']['settings'].get('disableBrowserRecordingDesc')
+        assert value and value.strip(), f'{lang}.json lacks disableBrowserRecordingDesc'
+
+
 def test_every_referenced_key_exists_in_english():
     """A key with no entry renders as the literal key. This is the check that
     `status.pending` failed."""
@@ -108,6 +157,28 @@ def test_every_referenced_key_exists_in_english():
     missing = {k: v for k, v in referenced.items() if k not in english}
     assert not missing, 'referenced but absent from en.json:\n' + '\n'.join(
         f'  {k}  <- {", ".join(sorted(paths))}' for k, paths in sorted(missing.items()))
+
+
+def _api_error_codes():
+    """Every error code src/api passes to api_error()."""
+    codes = set()
+    for path in _walk('src/api', '.py'):
+        with open(path, encoding='utf-8') as f:
+            codes |= set(API_ERROR_PATTERN.findall(f.read()))
+    return codes
+
+
+def test_the_api_error_scanner_actually_finds_codes():
+    assert len(_api_error_codes()) > 50
+
+
+def test_every_api_error_code_has_a_message():
+    """api_error() renders server.apiError.<code>; a missing entry leaves the
+    raw key in the body, which is what a failing connection test showed."""
+    english = _load('en')['server']['apiError']
+    missing = sorted(c for c in _api_error_codes()
+                     if not str(english.get(c) or '').strip())
+    assert not missing, f'server.apiError is missing {len(missing)} code(s): {missing}'
 
 
 @pytest.mark.parametrize('lang', [l for l in _languages() if l != 'en'])
@@ -358,7 +429,7 @@ def test_size_formatter_scanner(snippet, matches):
 @pytest.mark.parametrize('path', [
     'static/js/app.modular.js',
     'static/js/modules/composables/ui.js',
-    'templates/admin.html',
+    'static/js/admin/main.js',
     'templates/group-admin.html',
 ])
 def test_file_size_call_sites_delegate_to_i18n(path):
@@ -403,9 +474,17 @@ def test_unguarded_i18n_call_scanner(snippet, matches):
 PERCENT_TEXT = re.compile(r"""\$\{[^}]*\}\s*%|(?:v-text|:title|:aria-label)="[^"]*\+\s*'%""")
 
 
+# The page scripts of /account and /admin (static/js/account/main.js,
+# static/js/admin/main.js) were inline scripts of their templates and are
+# scanned as before.
+PERCENT_TEXT_SCRIPTS = ('static/js/account/main.js', 'static/js/admin/main.js')
+
+
 def test_no_percentage_text_ignores_the_interface_locale():
     offenders = []
-    for path in _walk('templates', '.html'):
+    scripts = [os.path.join(REPO, rel) for rel in PERCENT_TEXT_SCRIPTS]
+    assert all(os.path.isfile(path) for path in scripts), scripts
+    for path in list(_walk('templates', '.html')) + scripts:
         text = open(path, encoding='utf-8').read()
         for m in PERCENT_TEXT.finditer(text):
             line = text[text.rfind(chr(10), 0, m.start()) + 1:text.find(chr(10), m.end())]
@@ -430,6 +509,7 @@ def test_percentage_text_scanner(snippet, matches):
 
 def test_every_locale_has_every_file_size_unit():
     units = {'bytes', 'kilobytes', 'megabytes', 'gigabytes', 'terabytes'}
+    assert len(_languages()) >= 8
     for lang in _languages():
         table = _load(lang).get('fileSize', {})
         assert set(table) == units, f'{lang}.json fileSize has {sorted(table)}'
@@ -439,7 +519,14 @@ def test_every_locale_has_every_file_size_unit():
 # API responses (#477): an 'error' or 'message' in a response comes from the
 # catalogs, through api_error('code') or translate('server.apiMessage.key'),
 # so a new handler cannot return a fixed English string.
+#
+# The transcription probe result keeps a machine code in 'error' on purpose:
+# the UI reads ok, unsupported and detail, and the provider's own text travels
+# in 'detail'. These codes are listed here so the check still rejects every
+# human-readable literal.
 API_LITERAL = re.compile(r"""['"](?:error|message)['"]\s*:\s*[fFrR]?['"]""")
+API_LITERAL_CODES = {'asr_provider_http_error', 'asr_provider_unreachable'}
+API_LITERAL_CODE = re.compile(r"""['"]error['"]\s*:\s*['"]([a-z0-9_]+)['"]""")
 
 
 def _api_literals():
@@ -448,6 +535,9 @@ def _api_literals():
     for path in paths:
         for number, line in enumerate(open(path, encoding='utf-8'), 1):
             if API_LITERAL.search(line) and not line.lstrip().startswith('#'):
+                code = API_LITERAL_CODE.search(line)
+                if code and code.group(1) in API_LITERAL_CODES:
+                    continue
                 found.append(f'{os.path.relpath(path, REPO)}:{number}: {line.strip()}')
     return found
 

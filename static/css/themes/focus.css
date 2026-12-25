@@ -649,7 +649,6 @@ html[data-ui-theme="focus"] body .recording-row::before {
 }
 html[data-ui-theme="focus"] body .recording-row:hover { --row-bg: var(--f-surface-2); }
 html[data-ui-theme="focus"] body .recording-row.is-active { --row-bg: var(--f-surface); box-shadow: var(--f-shadow-1), 0 0 0 1px var(--f-divider); }
-html[data-ui-theme="focus"] body .recording-row.is-active::before { background: var(--f-accent); }
 html[data-ui-theme="focus"] body .recording-row h4 {
     font-size: 14.5px;
     font-weight: 500;
@@ -919,6 +918,8 @@ html[data-ui-theme="focus"] body .main-content .text-center h3 { font-family: va
 
 /* labels: sentence case, no tracking, everywhere */
 html[data-ui-theme="focus"] body .t-label,
+html[data-ui-theme="focus"] body .stats-fig__label,
+html[data-ui-theme="focus"] body table.stats-table thead th,
 html[data-ui-theme="focus"] body .section-label,
 html[data-ui-theme="focus"] body th {
     text-transform: none;
@@ -1269,3 +1270,9 @@ html[data-ui-theme="focus"] .ph-tabs { background: var(--f-surface); border-top:
 html[data-ui-theme="focus"] .ph-pane__body { padding-inline: max(20px, var(--ph-safe-l)) max(20px, var(--ph-safe-r)); }
 html[data-ui-theme="focus"] body .ph-pane .prose-flush { padding-inline: 0 !important; }
 html[data-ui-theme="focus"] .ph-sheet__title { font-size: 19px; }
+
+/* Selection mode: the "Select all" row is sticky at the top of the list,
+   and the sticky header of a date group is below that row. */
+html[data-ui-theme="focus"] .select-master { --select-master-bg: var(--f-bg); }
+html[data-ui-theme="focus"] body .sidebar .recording-group-header.is-selecting,
+html[data-ui-theme="focus"] body .recording-group-header.is-selecting { top: var(--select-master-height); }

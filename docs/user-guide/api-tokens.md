@@ -43,15 +43,20 @@ A token with scopes can call only the API v1 routes those scopes cover. The scop
 | `write` | Editing recordings, notes and summaries; adding and removing tags; creating and editing tags, folders and speakers; assigning speakers |
 | `upload` | `POST /recordings/upload` and the ASR Voice Recorder upload |
 | `process` | Requests that use model or GPU time: transcribe, summarize, regenerate title, identify speakers, chat |
-| `share` | Creating, listing and revoking shares |
-| `delete` | Deleting recordings, audio, tags, folders and speakers |
+| `share` | Creating, listing and revoking shares; turning on sharing for a group tag or folder |
+| `delete` | Deleting recordings, audio, tags, folders and speakers; merging speakers; clearing voice data; setting or shortening the retention period of a tag, and ending the deletion protection of a tag or folder |
 | `webhooks` | Everything under `/api/v1/webhooks` |
-| `account` | Account settings under `/api/v1/settings` |
+| `account` | Account settings under `/api/v1/settings`, and the tokens of the account under `/api/v1/tokens` |
+| `voice` | [Identify Voices](api-reference.md#identify-voices): send voice embeddings and get the name of the matching speaker. Not part of full access. |
 
 - **Existing tokens have full access.** Tokens created before scopes existed, and tokens created through the API without `scopes`, keep full access. The token list shows them as **Full access**.
-- **Scoped tokens work only in a header.** A scoped token sent as `?token=` gets `401`. A full-access token is still accepted in the query parameter on `GET` requests only; that form is deprecated.
+- **A token cannot create a token with more access than it has.** When `POST /api/v1/tokens` is called with a scoped token, `scopes` is required and must be within the scopes of that token; otherwise the answer is `403` with `"code": "token_scopes_exceed_token"` and the allowed scopes in `allowed_scopes`. When the calling token expires, the new token must expire no later; otherwise the answer is `403` with `"code": "token_expiry_exceeds_token"`. Tokens created in **Account settings** are not limited in this way.
+- **Scoped tokens work only in a header.** A scoped token sent as `?token=` gets `401`. A full-access token is accepted in the query parameter on `GET` requests only, and only when an administrator has turned the deprecated query parameter on.
 - **Scoped tokens work only on API v1.** Web-interface routes, token management and every route without a declared scope refuse a scoped token with `403`.
 - **Scopes can be narrowed, never widened.** `PATCH /api/tokens/{id}` with a smaller `scopes` list removes scopes from a token. A token that needs more scopes needs a new token.
+- **Changes to the sign-in of an account.** Linking or unlinking SSO, setting a password, changing an email address and giving the administrator right require a browser sign-in. With a token of any scope the answer is `403` with `"code": "browser_session_required"`.
+- **Revocation at a password reset.** All API tokens of an account are revoked when its password is reset by email or set by an administrator. For a normal password change this is an option in the dialog.
+- **Full access does not include `voice`.** Voice identification needs a token whose scope list names `voice`. The **Custom** access of the form offers the `voice` box only while the administrator has turned voice identification on for the server and for the account. Such a token is created in Account settings only: a request made with an API token cannot create one, an existing token cannot be given the scope, and an SSO access token never has it.
 - A request a token is not allowed to make is refused before anything changes, with `403` and the code `insufficient_scope`.
 
 To see the scopes of the token in use, call `GET /api/v1/tokens/current`.
@@ -92,13 +97,15 @@ curl -H "API-Token: YOUR_TOKEN_HERE" \
 
 ### Query Parameter (deprecated)
 
-The `?token=` query parameter is deprecated. A header is the preferred way to send a token, because a URL that contains a token can be recorded in proxy logs and browser history. The query parameter is accepted only on `GET` requests and only with a full-access token. A request with any other method that carries the token only in the query string gets `401` with the code `query_token_read_only`, and every response to a request that uses `?token=` carries the header `Deprecation: true`:
+The `?token=` query parameter is deprecated and is off by default. A request that carries its token only in `?token=` is answered with `401` and the code `query_token_disabled`, on every method. A token is sent in a header, because a URL that contains a token can be recorded in proxy logs and browser history.
+
+An administrator can turn the query parameter on again with the `api_query_tokens_enabled` setting (`API_QUERY_TOKENS_ENABLED=true`) while older clients are changed. It is then accepted only on `GET` requests and only with a full-access token. A request with any other method that carries the token only in the query string gets `401` with the code `query_token_read_only`, and every response to a request that uses `?token=` carries the header `Deprecation: true`:
 
 ```bash
 curl "https://your-speakr-instance.com/api/v1/recordings?token=YOUR_TOKEN_HERE"
 ```
 
-The query parameter will be removed in a later release. An administrator can already turn it off with the `api_query_tokens_enabled` setting. A request that carries its token only in `?token=` is then answered with `401` and the code `query_token_disabled`, on every method.
+The query parameter will be removed in a later release.
 
 ## ASR Voice Recorder Integration
 
@@ -215,7 +222,7 @@ When the administrator turns this on, an app that signs you in through the same 
 - An app that sends your SSO access token with each request, such as Open WebUI. Nothing appears in your token list. The access is limited to the scopes the administrator sets, and it lasts as long as the app holds a valid access token for you.
 - An app that works in the background, such as a mail client. The app exchanges your SSO access token once for an API token. That token appears in your token list under the name the app gave it, with the note **Created through SSO by** and the app's client ID. You revoke it like any other token, and the app loses access at once.
 
-Your Speakr account must be linked to your SSO identity first. Sign in to Speakr with SSO once, or link SSO under **Account settings** → **Single Sign-On**.
+Your Speakr account must be linked to your SSO identity first. Sign in to Speakr with SSO once, or link your provider account under **Account settings** → **Sign-in & security**.
 
 ## Limits
 
@@ -228,8 +235,8 @@ Administrators set these limits with environment variables:
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `API_MAX_TOKENS_PER_USER` | `10` | Active tokens per account; `0` means no limit. Tokens above a lowered limit keep working. |
-| `API_TOKEN_RATE_LIMIT_READ`, `API_TOKEN_RATE_LIMIT_WRITE`, `API_TOKEN_RATE_LIMIT_PROCESS` | `120 per minute`, `30 per minute`, `10 per minute` | Budget of each token, per endpoint. |
-| `API_USER_RATE_LIMIT_READ`, `API_USER_RATE_LIMIT_WRITE`, `API_USER_RATE_LIMIT_PROCESS` | Twice the token limit of the same kind | Budget that all tokens of an account share, per endpoint. |
+| `API_TOKEN_RATE_LIMIT_READ`, `API_TOKEN_RATE_LIMIT_WRITE`, `API_TOKEN_RATE_LIMIT_PROCESS`, `API_TOKEN_RATE_LIMIT_VOICE` | `120 per minute`, `30 per minute`, `10 per minute`, `20 per minute` | Budget of each token, per endpoint. |
+| `API_USER_RATE_LIMIT_READ`, `API_USER_RATE_LIMIT_WRITE`, `API_USER_RATE_LIMIT_PROCESS`, `API_USER_RATE_LIMIT_VOICE` | Twice the token limit of the same kind | Budget that all tokens of an account share, per endpoint. |
 | `RATELIMIT_STORAGE_URI` | Memory of each worker process | Shared storage for the counters, such as a Redis server at `redis://redis:6379/0` (see [Rate Limits](api-reference.md#rate-limits)). Without it, the counts of the three worker processes of the standard image are kept separately, so each limit is in effect up to about three times its value. |
 
 ## Security Best Practices

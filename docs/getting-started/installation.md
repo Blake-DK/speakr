@@ -8,17 +8,47 @@ Before diving into installation, it's helpful to understand how Speakr works. Th
 
 Speakr uses a **connector-based architecture** for transcription services, providing a unified interface regardless of which provider you choose. The following connectors are currently available:
 
-1. **ASR Endpoint** (Recommended for best quality) - For self-hosted solutions like WhisperX that offer GPU-accelerated transcription with superior accuracy, voice profiles, and speaker diarization
-2. **OpenAI Transcribe** - Uses `gpt-4o-transcribe-diarize` for cloud-based speaker diarization without requiring additional containers
-3. **Mistral Voxtral** - Cloud-based transcription with built-in diarization and language detection via the Mistral API
-4. **VibeVoice ASR** - Microsoft's self-hosted multimodal ASR model with diarization, timestamps, and 50+ language support, served via vLLM
-5. **OpenAI Whisper** - Legacy whisper-1 model for basic transcription using any legacy OpenAI compatible whisper API
+1. **ASR Endpoint / WhisperX** (Recommended for best quality) - Self-hosted solutions such as WhisperX that offer GPU-accelerated transcription with superior accuracy, voice profiles, and speaker diarization. See [For Self-Hosted ASR Endpoint](#for-self-hosted-asr-endpoint-recommended-for-best-quality).
+2. **OpenAI Transcribe** - `gpt-transcribe`, or `gpt-4o-transcribe-diarize` for cloud-based speaker diarization without additional containers. See [For OpenAI with Speaker Diarization](#for-openai-with-speaker-diarization-cloud-based).
+3. **OpenAI Whisper** - Legacy `whisper-1` model for basic transcription using any legacy OpenAI compatible whisper API. See [For Legacy OpenAI Whisper API](#for-legacy-openai-whisper-api).
+4. **Azure OpenAI Transcribe** - The OpenAI transcription models through an Azure OpenAI deployment. Configured in the Transcription models section of System settings.
+5. **Mistral Voxtral** - Cloud-based transcription with built-in diarization and language detection via the Mistral API. See [For Mistral Voxtral](#for-mistral-voxtral-cloud-based-diarization).
+6. **VibeVoice ASR** - Microsoft's self-hosted multimodal ASR model with diarization, timestamps, and 50+ language support, served via vLLM. See [For VibeVoice ASR](#for-vibevoice-asr-self-hosted-via-vllm).
+7. **Alibaba FunASR** - Alibaba Cloud recording-file recognition with timestamps, speaker labels and speaker count control. Configured in the Transcription models section of System settings.
+8. **Mossland** - Hosted MOSS transcription with diarization and timestamps. See [For Mossland](#for-mossland-hosted-multi-speaker-transcription).
+9. **AssemblyAI** - Cloud-based diarization for long, multi-speaker recordings. See [For AssemblyAI](#for-assemblyai-cloud-based-diarization).
+10. **Tencent ASR** - Tencent Cloud recording-file recognition for Chinese and English meetings. See [For Tencent Cloud ASR](#for-tencent-cloud-asr-chinese-and-english-meetings).
+11. **OpenASR** - Local server with diarization and, from openasr#379 onward, speaker embeddings. See the OpenASR option under [For Self-Hosted ASR Endpoint](#for-self-hosted-asr-endpoint-recommended-for-best-quality).
+12. **audio.cpp** - Local server for VibeVoice ASR, Parakeet, Nemotron and Qwen3-ASR models, with speaker labels when the model assigns them. See the audio.cpp option under [For Self-Hosted ASR Endpoint](#for-self-hosted-asr-endpoint-recommended-for-best-quality).
+
+### Comparison of transcription services
+
+| Option | Setup | Speaker Diarization | Voice Profiles |
+|--------|-------|---------------------|----------------|
+| **OpenAI Transcribe** | API key | Yes (`gpt-4o-transcribe-diarize`) | No |
+| **Azure OpenAI Transcribe** | API key + endpoint/deployment | Yes, with a diarizing deployment | No |
+| **WhisperX ASR** | GPU container | Yes (best quality) | Yes |
+| **Mistral Voxtral** | API key | Yes (built-in) | No |
+| **VibeVoice ASR** | Self-hosted (vLLM) | Yes (built-in) | No |
+| **audio.cpp** | Self-hosted server | Depends on the model | No |
+| **MOSI/Mossland MOSS** | Hosted API key | Yes (built-in) | No |
+| **AssemblyAI** | API key | Yes (built-in) | No |
+| **Tencent Cloud ASR** | API keys (+ S3/COS bucket for files over 5 MiB) | Yes (built-in) | No |
+| **OpenASR** | Self-hosted server | Yes (built-in) | Yes, when enabled for the server |
+| **Alibaba FunASR** | API key + OSS bucket | Yes (built-in) | No |
+| **Legacy Whisper** | API key | No | No |
+
+For a service with speaker diarization and "No" under Voice Profiles, voice embeddings can be computed on the Speakr server with the included local speaker model. The setting `local_speaker_embeddings` in **Admin > System settings** is off by default. See [the model configuration guide](../admin-guide/model-configuration.md#optional-local-speaker-embeddings).
 
 The connector can be specified or inferred based on your configuration. For text generation, Speakr uses the OpenAI Chat Completions API format with the `/chat/completions` endpoint, which is widely supported across different AI providers.
 
 ## Prerequisites
 
-For a production deployment, ensure your system meets these requirements. You'll need Docker Engine version 20.10 or later and Docker Compose version 2.0 or later. The system should have at least 4GB of RAM, with 8GB recommended for optimal performance, especially if you're processing longer recordings. Plan for at least 20GB of free disk space to accommodate recordings and transcriptions, though actual requirements will depend on your usage patterns. The server should have a stable internet connection for API calls to transcription and AI services, unless you're running everything locally.
+For a production deployment, ensure your system meets these requirements. You'll need Docker Engine version 20.10 or later and Docker Compose version 2.0 or later. The system should have at least 4GB of RAM, with 8GB recommended for optimal performance, especially if you're processing longer recordings. Plan for at least 20GB of free disk space to accommodate recordings and transcriptions, though actual requirements will depend on your usage patterns. The server should have a stable internet connection for API calls to transcription and AI services, unless you're running everything locally. The published images support linux/amd64 and linux/arm64 hosts, and building from source supports only those two architectures. Make sure TCP port 8899 is free on the host, or change the port mapping in `docker-compose.yml`. The download commands in this guide use `wget`; where `wget` is not installed (for example on a stock macOS install), `curl -o <file> <url>` with the same URL downloads the same file.
+
+### Supported browsers
+
+Speakr is supported on Chrome and Edge 111 or later, Firefox 121 or later, and Safari 16.2 or later, on desktop and on phones. The segment editor requires Firefox 125 or Safari 17 or later. Some features are available only in browsers that provide them, such as keeping the screen awake during a recording, the system share sheet and the highlighting of search matches in a transcript. In older browsers, parts of the layout and some colors are not displayed correctly.
 
 ## Choosing Your Deployment Method
 
@@ -61,9 +91,9 @@ services:
 | Tag | Size | Description |
 |-----|------|-------------|
 | `latest` | ~4.4GB | Full image with semantic search via PyTorch embeddings |
-| `lite` | ~725MB | Lightweight image without PyTorch — all features work, Inquire Mode falls back to text search |
+| `lite` | ~725MB | Lightweight image without PyTorch. All features work; Ask Ambrose uses text search unless `EMBEDDING_BASE_URL` is set |
 
-If you don't plan to use Inquire Mode's semantic search (or are fine with basic text search), the `lite` tag is recommended for faster pulls and less disk usage. Replace `latest` with `lite` in the configuration above.
+If you don't plan to use Ask Ambrose's semantic search (or are fine with basic text search), the `lite` tag is recommended for faster pulls and less disk usage. Semantic search still works there when `EMBEDDING_BASE_URL` points at an OpenAI-compatible embedding provider. Replace `latest` with `lite` in the configuration above.
 
 Or download the example configuration:
 
@@ -75,16 +105,16 @@ The restart policy `unless-stopped` ensures Speakr automatically starts after sy
 
 ### Step 3: Environment Configuration
 
-The environment configuration is where you tell Speakr which AI services to use and how to connect to them. Download the appropriate environment template based on your transcription service choice. This template contains all the configuration variables with helpful comments explaining each setting.
+The AI services and their addresses are set in the environment configuration. For every transcription service, start from `config/env.example`, the reference with all configuration variables and a comment on each setting. Section 9 of the reference contains a recipe for each provider. The other `config/env.*.example` files are supplements and should not be used as a `.env` on their own.
 
 #### For OpenAI with Speaker Diarization (Cloud-Based)
 
 If you don't want to self-host a transcription service, the easiest way to get speaker diarization is using OpenAI's `gpt-4o-transcribe-diarize` model. This requires only an OpenAI API key—no additional containers needed.
 
-Download the unified transcription configuration template:
+Download the environment reference (`config/env.example`):
 
 ```bash
-wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.transcription.example -O .env
+wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.example -O .env
 ```
 
 Configure your transcription service with two key settings:
@@ -96,9 +126,14 @@ TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize
 
 The connector automatically detects that you want the OpenAI Transcribe connector based on the model name. Other available models:
 
+- `gpt-transcribe` - Replaces `gpt-4o-transcribe`, without diarization
 - `gpt-4o-transcribe` - High quality without diarization
 - `gpt-4o-mini-transcribe` - Cost-effective option
 - `whisper-1` - Legacy model (uses Whisper connector)
+
+If your recordings often mix languages, edit the OpenAI Transcribe model in **System Settings → Transcription models** and enter two-letter codes in [**Language hints**](../assets/images/screenshots/asr-language-hints.png) under **Advanced options**. For example, use `zh, en` for Mandarin and English. With **Auto** selected, `gpt-transcribe` receives the [list of expected languages](https://developers.openai.com/api/docs/guides/transcription). An explicit transcription language takes precedence. Leave the list empty to keep automatic detection without hints. Other models ignore this field.
+
+> **Note:** OpenAI shuts down `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` and `gpt-4o-transcribe-diarize` on 26 February 2027. Before then, set `TRANSCRIPTION_MODEL=gpt-transcribe`; no other setting needs to change. `gpt-transcribe` does not identify speakers. For speaker identification, use a [self-hosted ASR endpoint](#for-self-hosted-asr-endpoint-recommended-for-best-quality).
 
 > **Note:** For longer files (over ~23 minutes) using `gpt-4o-transcribe-diarize`, speaker tracking across chunks supports up to 4 speakers. Recordings with more speakers may have inconsistent labels across sections.
 
@@ -118,11 +153,13 @@ Many current models reason before they answer, which makes summaries and titles 
 
 #### For Legacy OpenAI Whisper API
 
-If you prefer the legacy Whisper API (without diarization), you can still use the legacy configuration:
+The legacy Whisper API (without diarization) uses the configuration below. OpenAI shuts down `whisper-1` on 26 February 2027, so change `TRANSCRIPTION_MODEL` to `gpt-transcribe` before then.
 
 ```bash
-wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.whisper.example -O .env
+wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.example -O .env
 ```
+
+Start from `config/env.example` and apply the `openai_whisper` recipe in its section 9.
 
 Configure the transcription service:
 
@@ -147,7 +184,7 @@ For the best transcription and diarization quality, self-hosting an ASR service 
     - Returns speaker embeddings for voice profile identification
     - Better timestamp alignment between speakers and words
     - **Required for:** Voice profiles, automatic speaker recognition, speaker embeddings
-    - **Environment file:** `config/env.whisperx.example`
+    - **Environment file:** `config/env.example` (asr_endpoint recipe)
     - **Required setting:** `ASR_RETURN_SPEAKER_EMBEDDINGS=true` to enable voice profile features
 
 2. **OpenAI Whisper ASR Webservice** - For basic speaker diarization without voice profiles
@@ -156,25 +193,27 @@ For the best transcription and diarization quality, self-hosting an ASR service 
     - Simpler setup, less resource intensive
     - **Supports:** Basic speaker identification (Speaker 1, Speaker 2, etc.)
     - **Does not support:** Voice profiles, speaker embeddings, automatic speaker recognition
-    - **Environment file:** `config/env.asr.example`
+    - **Environment file:** `config/env.example` (asr_endpoint recipe)
     - **Note:** Do not set `ASR_RETURN_SPEAKER_EMBEDDINGS=true` with this service as it will cause errors
 
 3. **OpenASR** - Local server with diarization and, from openasr#379 onward, speaker embeddings
     - Website: [openasr.org](https://openasr.org)
     - **Supports:** Speaker diarization with an exact speaker count, voice profiles when embeddings are enabled
-    - **Environment file:** `config/env.transcription.example` (OpenASR section)
+    - **Environment file:** `config/env.example` (openasr recipe)
     - **Setting:** `ASR_RETURN_SPEAKER_EMBEDDINGS=true` to enable voice profile features on a server that supports it
+
+4. **audio.cpp** - Local server (`audiocpp_server`) for VibeVoice ASR, Parakeet, Nemotron and Qwen3-ASR models
+    - Repository: [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp)
+    - **Supports:** Timestamps, and speaker labels when the model assigns them (VibeVoice ASR, Nemotron 3 Diarization)
+    - **Does not support:** Speaker count hints, voice profiles, speaker embeddings
+    - **Environment file:** `config/env.example` (audiocpp recipe)
 
 > **Important:** Before proceeding with this configuration, you'll need to set up one of the ASR service containers. See [Running ASR Service for Speaker Diarization](#running-asr-service-for-speaker-diarization) for complete instructions on deploying both containers together or separately.
 
-Download the appropriate ASR configuration template:
+Download the environment configuration once, whichever ASR service you chose, and apply the `asr_endpoint` recipe in section 9 of `config/env.example`:
 
 ```bash
-# For WhisperX ASR Service (with voice profiles):
-wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.whisperx.example -O .env
-
-# OR for basic ASR (without voice profiles):
-wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.asr.example -O .env
+wget https://raw.githubusercontent.com/murtaza-nasir/speakr/master/config/env.example -O .env
 ```
 
 The ASR configuration tells Speakr where to find your ASR service. Simply set the base URL and Speakr will automatically detect ASR mode:
@@ -182,6 +221,7 @@ The ASR configuration tells Speakr where to find your ASR service. Simply set th
 ```bash
 # For WhisperX ASR Service:
 ASR_BASE_URL=http://whisperx-asr:9000
+# ASR_API_KEY=the_key_of_the_service  # only when the service requires a key
 
 # OR for basic ASR Webservice:
 ASR_BASE_URL=http://whisper-asr:9000
@@ -194,6 +234,8 @@ The ASR_BASE_URL depends on your deployment architecture:
 - **Same Docker Compose stack:** Use the service name (e.g., `http://whisperx-asr:9000` or `http://whisper-asr:9000`) - Docker's internal networking
 - **Separate machine:** Use the full URL with IP address or domain name (e.g., `http://192.168.1.100:9000`)
 
+If the ASR service requires an API key, set `ASR_API_KEY` to the same key. This is the case for a WhisperX ASR Service (0.5.3 and later) with `API_KEY` set. See [API Key](../admin-guide/whisperx-setup.md#api-key).
+
 Speaker diarization is automatically enabled when using ASR endpoints. The system will identify different speakers in your recordings and label them as Speaker 1, Speaker 2, and so on. You can optionally override the default speaker detection settings by uncommenting and adjusting ASR_MIN_SPEAKERS and ASR_MAX_SPEAKERS in your environment file. These two values are the instance-wide default: a speaker count chosen at upload, or set on a tag or folder, takes precedence. When only a minimum is set on a tag and it is above ASR_MAX_SPEAKERS, the tag value is used for both.
 
 **Voice Profile Configuration:**
@@ -204,7 +246,7 @@ If you're using WhisperX ASR Service and want to enable voice profile features (
 ASR_RETURN_SPEAKER_EMBEDDINGS=true
 ```
 
-This setting is disabled by default because it's only supported by WhisperX. If you're using the basic OpenAI Whisper ASR Webservice, leave this setting disabled or omit it entirely to avoid errors.
+This setting is disabled by default because only some backends return speaker embeddings. Enable it with WhisperX, or with OpenASR from openasr#379 onward. If you're using the basic OpenAI Whisper ASR Webservice, leave this setting disabled or omit it entirely to avoid errors.
 
 #### For Mistral Voxtral (Cloud-Based Diarization)
 
@@ -240,16 +282,32 @@ recognition, timestamps, speaker labels and hotwords, without an ASR bridge
 container or local GPU. See the [Tencent ASR setup guide](../advanced/tencent-asr.md)
 for engines, large files, resource packages and how failed jobs are retried.
 
+#### For Mossland (Hosted Multi-Speaker Transcription)
+
+Create a key in the MOSI API console.
+
+```bash
+TRANSCRIPTION_CONNECTOR=mossland
+TRANSCRIPTION_API_KEY=your-mosi-api-key
+TRANSCRIPTION_MODEL=moss-transcribe-diarize
+```
+
+Recordings are uploaded to the MOSI/Mossland service at `api.mosi.cn`. A long recording is transcribed in one task, so the speaker labels are the same in the whole recording. After an interrupted connection, the same task is queried again and the recording is not submitted a second time.
+
 #### For AssemblyAI (Cloud-Based Diarization)
 
-AssemblyAI is a cloud transcription provider with strong speaker diarization on long, multi-speaker recordings. It is not OpenAI-compatible (it uses its own asynchronous upload-and-poll API), so it has a dedicated connector. It ingests files up to 10 hours in a single job, so the app does not chunk for it. New accounts get free credits and no credit card is required to create an API key.
+AssemblyAI is a cloud transcription provider with strong speaker diarization on long, multi-speaker recordings. It is not OpenAI-compatible (it uses its own asynchronous upload-and-poll API), so it has a dedicated connector. It ingests files up to 10 hours in a single job, so the app does not chunk for it.
 
 ```bash
 TRANSCRIPTION_CONNECTOR=assemblyai
 TRANSCRIPTION_API_KEY=your-assemblyai-api-key
 ```
 
-The AssemblyAI endpoint is fixed, so the shared `TRANSCRIPTION_BASE_URL` and `TRANSCRIPTION_MODEL` are intentionally ignored for this connector (a leftover value from another connector will not misroute requests). To pin a speech model, set `ASSEMBLYAI_SPEECH_MODEL` (for example `universal-3-pro`); omit it to use your account default. Speaker diarization and hotwords come from each user's settings (hotwords map to AssemblyAI's word boost). Configure the text generation model as described above for summaries and chat features.
+The AssemblyAI endpoint is fixed, so the shared `TRANSCRIPTION_BASE_URL` and `TRANSCRIPTION_MODEL` are intentionally ignored for this connector (a leftover value from another connector will not misroute requests). To pin a speech model, set `ASSEMBLYAI_SPEECH_MODEL` (for example `assemblyai-stt-3-7` or `universal-3-5-pro`); omit it to use your account default, which is `assemblyai-stt-3-7` from 8 December 2026. A comma-separated list becomes an ordered fallback list. Speaker diarization and hotwords come from each user's settings. Hotwords are sent as AssemblyAI key terms (`keyterms_prompt`): up to 1,000 terms, or 200 on `universal-2` and older models. Terms past the limit are dropped, and the log records a warning.
+
+Speakr sends `disfluencies: false` by default, so filler words, repetitions and false starts stay out of the transcript on every model. `assemblyai-stt-3-7` keeps them otherwise. Set `ASSEMBLYAI_REMOVE_DISFLUENCIES=false` to leave the parameter out and use the model's default.
+
+The audio file goes to AssemblyAI in a single upload. `ASSEMBLYAI_UPLOAD_TIMEOUT` sets the total time the upload may take, in seconds (default 1800). Raise it for very large files on a slow connection. Configure the text generation model as described above for summaries and chat features.
 
 If polling times out or Speakr restarts while AssemblyAI is working on a recording, the job is retried automatically and the same transcript is polled again; the audio is not uploaded and billed a second time. Reprocessing a recording submits it again.
 
@@ -263,7 +321,9 @@ ADMIN_EMAIL=admin@your-domain.com
 ADMIN_PASSWORD=your-secure-password-here
 ```
 
-Choose a strong password for this account as it has full system access, including the ability to manage users and view all recordings. The admin account is special and cannot be created through the regular registration process, only through these environment variables.
+The example files leave `ADMIN_PASSWORD` empty, so no admin account is created until you set a password of your own (8 characters or more). With `ALLOW_REGISTRATION=false` and no admin account, nobody can sign in.
+
+Choose a strong password for this account as it has full administrative access, including the ability to manage users, change system settings and delete recordings of other users through the API v1 batch endpoint. The admin account is special and cannot be created through the regular registration process, only through these environment variables. Administrative rights in the application do not include reading the recordings of other users; see [Access control](../admin-guide/privacy.md#access-control) for what an administrator can and cannot reach. Anyone with access to the host, the Docker daemon, the database or its backups can read everything, so protect those separately.
 
 Next, configure how the application behaves. These settings control user access and system operation:
 
@@ -273,7 +333,7 @@ REGISTRATION_ALLOWED_DOMAINS=
 LOG_LEVEL="INFO"
 ```
 
-Setting `ALLOW_REGISTRATION=false` means only the admin can create new user accounts, which is recommended for private installations where you want to control access. If you're running Speakr for a group or family, this prevents random people from creating accounts. With registration disabled, the sign-in page also omits its "Create an account" link. Only the value `true` (in any letter case) enables registration; an unset variable defaults to `true`, and any other value disables it. If you enable registration and want to restrict it to specific email domains (e.g., for corporate use), set `REGISTRATION_ALLOWED_DOMAINS` to a comma-separated list of domains like `company.com,subsidiary.org`. Leave it empty to allow all domains. Addresses on reserved internal domains such as `.local` are refused at registration unless their domain is listed here; accounts on such domains can always sign in. The log level controls how much information Speakr writes to its logs. Use `INFO` during initial setup and testing to see what's happening, then switch to `ERROR` for production to reduce log volume and improve performance. Titles, transcripts, summaries, prompts, model replies and search queries are logged only at `DEBUG`; at `INFO` and above, identifiers, lengths and counts are logged in their place. User names, file names and paths are logged at every level. Set `DEBUG` only for a short troubleshooting session, and treat a log recorded at that level as user content.
+Setting `ALLOW_REGISTRATION=false` means only the admin can create new user accounts, which is recommended for private installations where you want to control access. If you're running Speakr for a group or family, this prevents random people from creating accounts. With registration disabled, the sign-in page also omits its "Create an account" link. The values `true`, `1` and `yes` (in any letter case) enable registration; an unset variable defaults to `true`, and any other value disables it. If you enable registration and want to restrict it to specific email domains (e.g., for corporate use), set `REGISTRATION_ALLOWED_DOMAINS` to a comma-separated list of domains like `company.com,subsidiary.org`. Leave it empty to allow all domains. Addresses on reserved internal domains such as `.local` are refused at registration unless their domain is listed here; accounts on such domains can always sign in. The log level controls how much information Speakr writes to its logs. Use `INFO` during initial setup and testing to see what's happening, then switch to `ERROR` for production to reduce log volume and improve performance. Titles, transcripts, summaries, prompts, model replies and search queries are logged only at `DEBUG`; at `INFO` and above, identifiers, lengths and counts are logged in their place. User names, file names and paths are logged only at `DEBUG`; at `INFO` and above they appear as ids or digests. Set `DEBUG` only for a short troubleshooting session, and treat a log recorded at that level as user content.
 
 ### Step 5: Configure Advanced Features
 
@@ -285,8 +345,8 @@ Speakr automatically handles large audio files through intelligent chunking. The
 
 | Connector | Chunking Behavior |
 |-----------|-------------------|
-| **ASR Endpoint** | Handled internally by the ASR service—no app-level chunking needed |
-| **OpenAI Transcribe** | Handled internally using `chunking_strategy=auto`—no app-level chunking needed |
+| **ASR Endpoint** | Handled internally by the ASR service by default; app-level chunking is available with `ASR_ENABLE_CHUNKING=true` (bounded by `ASR_MAX_DURATION_SECONDS`) |
+| **OpenAI Transcribe** | `chunking_strategy=auto` up to the connector duration limit; the app chunks longer files, applying your `CHUNK_*` settings |
 | **OpenAI Whisper** | App-level chunking for files >25MB using your configured settings |
 
 For the OpenAI Whisper connector, you can customize chunking behavior:
@@ -299,7 +359,7 @@ CHUNK_OVERLAP_SECONDS=3
 
 When chunking is enabled, Speakr automatically detects when a file exceeds the configured limit and splits it into smaller pieces. Each chunk is processed separately, and the transcriptions are seamlessly merged back together. The overlap setting ensures that no words are lost at chunk boundaries, which is especially important for continuous speech. The chunk limit can be specified as a file size like `20MB` or as a duration like `20m` for 20 minutes.
 
-> **Note:** These chunking settings are ignored when using ASR Endpoint or OpenAI Transcribe connectors, as those services handle large files internally.
+> **Note:** These chunking settings are ignored for the ASR Endpoint connector unless `ASR_ENABLE_CHUNKING=true` opts in to app-level chunking, in which case `ASR_MAX_DURATION_SECONDS` bounds each request. For OpenAI Transcribe they still apply to files over the connector duration limit.
 
 #### Audio Compression
 
@@ -325,7 +385,7 @@ When enabled (the default), lossless files are automatically converted on upload
 - **flac** - Lossless compression, preserves full audio quality (~50-70% reduction from WAV)
 - **opus** - Modern lossy codec, efficient compression, good for speech
 
-Already-compressed formats (MP3, AAC, OGG, M4A, etc.) are never re-encoded to avoid quality degradation. Only truly lossless formats (WAV, AIFF) are compressed.
+Already-compressed formats (MP3, AAC, OGG, M4A, etc.) are never re-encoded to avoid quality degradation. Lossless formats (WAV, AIFF, FLAC and other lossless codecs) are compressed to the configured target codec, unless the file is already in that codec.
 
 **Excluding unsupported codecs:**
 
@@ -388,15 +448,15 @@ RECORDING_MAX_HOURS=8  # default
 
 When enabled, recordings are no longer constrained by browser RAM, so you can capture hours-long sessions, and an interrupted recording can resume if the tab is reloaded or closed. `RECORDING_MAX_HOURS` sets an absolute ceiling on a single recording (default 8 hours). For tuning the per-user storage cap and other details, see the [Server-Side Recording Sessions](../admin-guide/recording-sessions.md) guide.
 
-#### Inquire Mode for Semantic Search
+#### Ask Ambrose for Semantic Search
 
-Inquire Mode transforms Speakr from a simple transcription tool into a knowledge base of all your recordings. When enabled, you can search across all your transcriptions using natural language questions:
+Ask Ambrose transforms Speakr from a simple transcription tool into a knowledge base of all your recordings. When enabled, you can search across all your transcriptions using natural language questions:
 
 ```bash
 ENABLE_INQUIRE_MODE=true
 ```
 
-With Inquire Mode active, Speakr creates embeddings of your transcriptions that enable semantic search. This means you can ask questions like "When did we discuss the marketing budget?" and find relevant recordings even if those exact words weren't used. The feature requires additional processing during transcription but provides powerful search capabilities that become more valuable as your recording library grows.
+With Ask Ambrose active, Speakr creates embeddings of your transcriptions that enable semantic search. This means you can ask questions like "When did we discuss the marketing budget?" and find relevant recordings even if those exact words weren't used. The feature requires additional processing during transcription but provides powerful search capabilities that become more valuable as your recording library grows.
 
 #### Automated File Processing
 
@@ -415,7 +475,14 @@ Watched files are processed like uploads, without the upload size limits. A file
 
 Only files with one of these extensions are picked up, in any letter case: `aac`, `aiff`, `amr`, `asf`, `avi`, `caf`, `flac`, `flv`, `m4a`, `m4v`, `mkv`, `mov`, `mp3`, `mp4`, `mpeg`, `mpg`, `mts`, `oga`, `ogg`, `ogv`, `opus`, `ts`, `vob`, `wav`, `weba`, `webm`, `wma`, `wmv`, `3gp` and `3gpp`. A file with any other extension stays in the folder and is reported once in the log, at INFO level.
 
-To use this feature, you'll need to mount an additional volume in your Docker Compose configuration, which we'll cover in the next steps.
+To use this feature, mount an additional volume in your Docker Compose configuration and create the host directory in Step 6:
+
+```yaml
+volumes:
+  - ./auto-process:/data/auto-process
+```
+
+Keep `AUTO_PROCESS_WATCH_DIR` at its default of `/data/auto-process` while using this mount.
 
 #### File Storage Backend (Local / S3-Compatible)
 
@@ -508,13 +575,13 @@ Monitor the startup process to ensure everything is working correctly:
 docker compose logs -f app
 ```
 
-Watch the logs for any error messages. You should see messages about database initialization, admin user creation, and finally a message indicating the Flask application is running on port 8899. Press Ctrl+C to stop following the logs (this won't stop the container, just the log viewing).
+Watch the logs for any error messages. You should see messages about database initialization, admin user creation, and finally a Gunicorn message indicating that the server is listening on port 8899. Press Ctrl+C to stop following the logs (this won't stop the container, just the log viewing).
 
 ### Step 8: Verify Installation
 
 Open your web browser and navigate to `http://your-server:8899`, replacing `your-server` with your actual server address or `localhost` if you're running locally. You should see the Speakr sign-in page with its distinctive gradient design.
 
-Sign in with the admin credentials you configured in the environment file. If sign-in fails, check your Docker logs to ensure the admin user was created successfully. Sometimes typos in the environment file can cause issues.
+Sign in with the email address and password from Step 4. The sign-in form asks for an email address, so use `ADMIN_EMAIL` and `ADMIN_PASSWORD`, not `ADMIN_USERNAME`. If sign-in fails, check your Docker logs to ensure the admin user was created successfully. Sometimes typos in the environment file can cause issues.
 
 Once logged in, test the installation by creating a test recording or uploading a sample audio file. The recording interface should show options for microphone, system audio, or both. Try uploading a small audio file first to verify that your API keys are working correctly. The transcription process should complete within a few moments for short files, and you should see the transcribed text appear along with an AI-generated summary.
 
@@ -530,21 +597,25 @@ network should confirm the following.
 `SECRET_KEY` signs session cookies and email / password-reset tokens. If you
 leave it unset, Speakr now generates a strong random key on first start and
 persists it to `instance/secret_key` inside your data volume, so a deployment
-is never silently exploitable. The old built-in default key is refused at
-startup.
+is never silently exploitable. Speakr cannot be started with
+the old built-in default key or a placeholder from the example files. If you set
+`SECRET_KEY` yourself, use a random value of at least 32 bytes. A warning is
+logged at startup for a shorter key.
 
 For most single-host installs the auto-generated key is fine and is captured
 by any normal backup of the data volume. Set `SECRET_KEY` explicitly when you
 run multiple app hosts that must share sessions, or when you want to control
-key rotation:
+key rotation. Create a random value with this command and enter the result as
+`SECRET_KEY` in `.env`:
 
 ```bash
-SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-The key does **not** encrypt stored data — losing it only forces users to log
-in again and invalidates outstanding reset links, never any recordings or
-transcripts. You do not need to archive it separately to restore your data.
+Recordings and transcripts are **not** encrypted with this key. After a change
+or loss of the key, users must sign in again, outstanding reset links are
+invalid, and Outlook calendars must be connected again. You do not need to
+archive the key separately to restore your data.
 
 ### HTTPS and the session cookie
 
@@ -555,8 +626,9 @@ HTTPS. When you do, set:
 SESSION_COOKIE_SECURE=true
 ```
 
-so the session cookie is only ever sent over TLS. It defaults to `false` so
-plain-HTTP LAN installs keep working out of the box.
+so the session cookie is only ever sent over TLS. The default is `true` when
+`APP_BASE_URL` is an https address and `false` otherwise, so that sign-in over
+plain HTTP is possible in a LAN.
 
 ### Security headers
 
@@ -587,16 +659,21 @@ whose `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
 of proxies in front of Speakr.
 
 When Speakr is reachable directly, without a proxy, set `TRUSTED_PROXY_HOPS=0`
-so that these headers cannot be forged, and set `APP_BASE_URL` so that the links
-in password-reset and verification emails and public share links always use your
-address.
+so that these headers cannot be forged, and set `APP_BASE_URL` so that public
+share links always use your address. Password-reset and verification emails are
+sent only when `APP_BASE_URL` is set.
 
 `TRUSTED_PROXIES` names the proxies themselves: a comma-separated list of
 addresses or CIDR ranges, such as `172.16.0.0/12` for the default Docker
 networks. When it is set, the forwarded headers are read only from requests whose
 connection comes from one of those addresses; a client that reaches Speakr
 directly cannot set its own address, scheme or host. When it is unset, the
-headers are read from any client, and Speakr logs a warning at startup.
+headers are read from connections of loopback and private network addresses only
+(`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, link-local
+addresses and their IPv6 equivalents), and a warning is logged at startup. A
+reverse proxy that connects from a public address must be listed in
+`TRUSTED_PROXIES`. Set the list on a network shared with other people as well: a
+client with a private address could otherwise set these headers itself.
 The client address is also used for the
 [login lock](../admin-guide/system-settings.md#login-lock).
 
@@ -696,6 +773,10 @@ services:
       - COMPUTE_TYPE=float16
       - BATCH_SIZE=16
       - HF_TOKEN=your_huggingface_token_here
+      # Optional: require a key on this service (0.5.3 or later), and set the same
+      # value as ASR_API_KEY in Speakr's .env. See the API key section of the
+      # WhisperX setup guide.
+      # - API_KEY=long-random-value
       # Store all Hugging Face downloads (including the pyannote diarization
       # model) in the cache volume below. Without this, the diarization model
       # is cached inside the container filesystem and is lost whenever the
@@ -748,6 +829,7 @@ volumes:
 In Speakr's `.env` file:
 ```bash
 ASR_BASE_URL=http://whisperx-asr:9000
+# ASR_API_KEY=the_key_of_the_service  # only when the service requires a key
 ```
 
 > **Note for Mac users:** GPU passthrough doesn't work on macOS due to Docker's architecture. Use CPU mode by setting `DEVICE=cpu` and `COMPUTE_TYPE=float32` in the environment variables. The ASR service will use CPU processing, which is slower but fully functional.
@@ -892,7 +974,7 @@ docker compose -f docker-compose.asr.yml up -d
 docker compose up -d
 ```
 
-Make sure port 9000 is accessible between the machines (check firewall rules if needed).
+Make sure port 9000 is accessible between the machines (check firewall rules if needed). With the WhisperX ASR Service, access to the port can be limited with an [API key](../admin-guide/whisperx-setup.md#api-key).
 
 ## Production Considerations
 
@@ -931,12 +1013,13 @@ server {
         # that would otherwise exhaust the proxy's temp space.
         proxy_request_buffering off;
 
-        # WebSocket support for live features. Forward the client's
-        # Connection header verbatim ($http_connection) so a regular POST
-        # upload keeps `Connection: keep-alive` and an actual WebSocket
-        # handshake keeps `Connection: upgrade`. Setting it to a literal
-        # "upgrade" on every request causes Gunicorn (Speakr's WSGI server)
-        # to return 500 errors on uploads.
+        # Forward the client's Connection header verbatim
+        # ($http_connection) so a regular POST upload keeps
+        # `Connection: keep-alive`. Setting it to a literal "upgrade" on
+        # every request causes Gunicorn (Speakr's WSGI server) to return
+        # 500 errors on uploads. Speakr has no WebSocket endpoint: live
+        # answers stream over Server-Sent Events and the rest refreshes
+        # by polling.
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $http_connection;
@@ -958,11 +1041,11 @@ server {
 !!! warning "If your existing nginx config sets `Connection: "upgrade"` unconditionally"
     A common pitfall: setting `proxy_set_header Connection "upgrade"` directly inside `location /` forwards `Connection: upgrade` on every request, including plain POST uploads. Gunicorn does not handle this gracefully on non-WebSocket requests and may return 500 errors with "Service unavailable" when uploading files through the proxy. The fix is to forward the client's actual Connection header instead: change the line to `proxy_set_header Connection $http_connection;` (a single-word change). An equivalent and slightly stricter alternative is the `map $http_upgrade $connection_upgrade { default upgrade; '' close; }` block in the http section paired with `proxy_set_header Connection $connection_upgrade;` inside `location /`. Both approaches work; the `$http_connection` form is what Nginx Proxy Manager uses internally and needs no http-block changes.
 
-The WebSocket configuration is important for real-time features in Speakr. The timeout settings ensure large file uploads don't get interrupted. You can obtain free SSL certificates from Let's Encrypt using Certbot, making HTTPS accessible for everyone.
+The timeout settings ensure large file uploads don't get interrupted. You can obtain free SSL certificates from Let's Encrypt using Certbot, making HTTPS accessible for everyone.
 
 #### Nginx Proxy Manager
 
-Nginx Proxy Manager handles the WebSocket-upgrade pattern correctly in its default templates (it uses `proxy_set_header Connection $http_connection` in each generated proxy host), so a vanilla NPM proxy host pointed at `http://<speakr-host>:8899` typically works without any custom nginx tuning. Three notes worth knowing:
+Nginx Proxy Manager forwards the client's Connection header correctly in its default templates (it uses `proxy_set_header Connection $http_connection` in each generated proxy host), so a vanilla NPM proxy host pointed at `http://<speakr-host>:8899` typically works without any custom nginx tuning. Three notes worth knowing:
 
 - NPM bakes `client_max_body_size 2000m` into its main `nginx.conf`, so every proxy host inherits a 2 GB default unless you override it. Plenty for normal Speakr uploads. If you need higher (or unlimited), put `client_max_body_size 0;` in the **Advanced** tab on the Speakr proxy host.
 - Anything pasted into a proxy host's Advanced tab is rendered into the per-host `.conf` file under `/data/nginx/proxy_host/`. Use this for per-host tweaks like `proxy_request_buffering off;` on a constrained proxy host.
@@ -987,15 +1070,14 @@ If you prefer Apache, here's an equivalent configuration:
     ProxyPreserveHost On
     ProxyRequests Off
 
-    # Handle WebSockets for real-time features
-    RewriteEngine On
-    RewriteCond %{HTTP:Upgrade} websocket [NC]
-    RewriteCond %{HTTP:Connection} upgrade [NC]
-    RewriteRule ^/?(.*) "ws://localhost:8899/$1" [P,L]
-
     <Location />
         ProxyPass http://localhost:8899/
         ProxyPassReverse http://localhost:8899/
+
+        # Pass the client address, not the proxy's, so Speakr sees the real
+        # client for rate limiting and the login lock. `set` replaces any
+        # X-Forwarded-For the client sent.
+        RequestHeader set "X-Forwarded-For" expr=%{REMOTE_ADDR}
         RequestHeader set "X-Forwarded-Proto" expr=%{REQUEST_SCHEME}
     </Location>
 
@@ -1012,32 +1094,53 @@ If you prefer Apache, here's an equivalent configuration:
 </VirtualHost>
 ```
 
-Apache requires these modules: `sudo a2enmod ssl proxy proxy_http proxy_wstunnel rewrite headers`
+Apache requires these modules: `sudo a2enmod ssl proxy proxy_http rewrite headers remoteip`
+
+Each example above puts exactly one proxy between the client and Speakr, so the `TRUSTED_PROXY_HOPS=1` default is correct. The nginx example appends the address it received the request from to `X-Forwarded-For`, so if you add another trusted proxy that also appends an entry, raise `TRUSTED_PROXY_HOPS` to the number of proxies in that chain. The same count applies to `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Prefix`: Speakr takes the value that many entries from the end of each header and leaves the header alone when it holds fewer. A two-proxy chain must therefore send two entries in each, for example `X-Forwarded-Proto: https, http`. With a single `X-Forwarded-Proto` value Speakr stops treating the request as HTTPS, so it does not send HSTS. The Apache example replaces the header with `%{REMOTE_ADDR}`, so a front proxy needs `mod_remoteip` (`RemoteIPHeader X-Forwarded-For` with the front proxy listed in `RemoteIPInternalProxy`) to make `%{REMOTE_ADDR}` the client address; leave the hop count at 1.
+
+Text responses (HTML, CSS, JavaScript, JSON and SVG of 500 bytes or more) are compressed with gzip by the app itself when the browser accepts gzip, so no `gzip on` is needed in the proxy for them. Media, streamed answers and responses with `Cache-Control: no-transform` are not compressed. Behind a proxy that compresses with brotli or zstd, or that rewrites response bodies (for example `sub_filter` in nginx), set `RESPONSE_COMPRESSION=false`: the proxy then receives uncompressed bodies and the headers of earlier releases. The variable is read at startup.
 
 ### Backup Strategy
 
-Regular backups are essential for production deployments. Your Speakr data consists of three critical components that need backing up: the SQLite database in the `instance` directory, the audio files in the `uploads` directory (when using local storage), and your configuration in the `.env` file. If you use S3 storage, audio files are managed by your S3 provider's durability guarantees and do not need to be included in local backups.
+Regular backups are essential for production deployments. Your Speakr data consists of three critical components that need backing up: the SQLite database in the `instance` directory, the audio files in the `uploads` directory (when using local storage), and your configuration in the `.env` file. Keep `instance/secret_key` with the backup as well, because it signs sessions and password-reset links; `instance/huggingface` holds only a downloaded embedding model and can be left out.
 
-Create a backup script that captures all three components:
+Do not copy `instance/transcriptions.db` on its own while Speakr is running. The database runs in WAL mode, and a live copy of the main file can miss the changes still held in `transcriptions.db-wal`, which restores an inconsistent or older state. Use SQLite's online backup API, which writes a consistent copy while Speakr keeps accepting writes, or stop the container before copying and include the `-wal` and `-shm` files too. The script below uses the online backup.
 
 ```bash
 #!/bin/bash
+set -euo pipefail
+
 BACKUP_DIR="/backup/speakr"
 DATE=$(date +%Y%m%d_%H%M%S)
+STAGE="$BACKUP_DIR/speakr_$DATE"
+SPEAKR_DIR="/opt/speakr"
 
-# Create backup directory if it doesn't exist
-mkdir -p "$BACKUP_DIR"
+mkdir -p "$STAGE"
+cd "$SPEAKR_DIR"
 
-# Create the backup
-tar czf "$BACKUP_DIR/speakr_backup_$DATE.tar.gz" \
-    /opt/speakr/instance \
-    /opt/speakr/uploads \
-    /opt/speakr/.env
+# A consistent copy of the database through SQLite's backup API.
+# The copy lands in the mounted data volume, then moves to the backup folder.
+docker compose exec -T app python - <<'PY'
+import sqlite3
+source = sqlite3.connect('/data/instance/transcriptions.db')
+target = sqlite3.connect('/data/instance/speakr_backup.sqlite')
+source.backup(target)
+target.close()
+source.close()
+PY
+mv instance/speakr_backup.sqlite "$STAGE/transcriptions.db"
 
-# Optional: Keep only last 30 days of backups
-find "$BACKUP_DIR" -name "speakr_backup_*.tar.gz" -mtime +30 -delete
+# Local audio, the configuration and the session signing key
+tar czf "$STAGE/uploads.tar.gz" uploads
+cp .env "$STAGE/.env"
+if [ -f instance/secret_key ]; then
+    cp instance/secret_key "$STAGE/secret_key"
+fi
 
-echo "Backup completed: speakr_backup_$DATE.tar.gz"
+# Optional: keep only the last 30 days of backups
+find "$BACKUP_DIR" -maxdepth 1 -type d -name "speakr_*" -mtime +30 -exec rm -rf {} +
+
+echo "Backup completed: $STAGE"
 ```
 
 Make the script executable and schedule it with cron for automated daily backups:
@@ -1049,7 +1152,31 @@ crontab -e
 0 2 * * * /opt/speakr/backup.sh
 ```
 
-For critical deployments, consider copying backups to remote storage or cloud services for additional redundancy. The compressed backup size is typically much smaller than the original data, as audio files compress well.
+If the container is stopped, copy `instance/transcriptions.db` together with `instance/transcriptions.db-wal` and `instance/transcriptions.db-shm` when those files exist, or reopen the database and run `PRAGMA wal_checkpoint(TRUNCATE)` before copying. A copy of the main file alone is not a backup.
+
+In WAL mode Speakr lets SQLite write the database to disk at each checkpoint and not at each commit (`synchronous = NORMAL`). After a power loss or a crash of the host, the last commits before it can be missing when Speakr starts again. The database itself stays consistent. A crash or a restart of Speakr alone loses nothing. PostgreSQL is not affected.
+
+With S3 storage, the audio lives in the bucket instead of `uploads`, so the local archive does not contain it. Provider durability is not a backup: it protects against the loss of a disk, not against deletion of an object or a bucket, a mistaken lifecycle rule, ransomware, or a defect in the application that deletes objects. Turn on bucket versioning and object retention (Object Lock) where the provider offers them, or copy the bucket to independent storage on a schedule, and keep the database and `.env` backups in a separate account or failure domain from the bucket.
+
+#### Test the restore
+
+An untested backup is not known to be usable. Restore the files into a scratch directory, never over the live data, and check the database before relying on it:
+
+```bash
+RESTORE="/tmp/speakr-restore-$(date +%Y%m%d)"
+mkdir -p "$RESTORE/instance"
+cp /backup/speakr/speakr_20261128_020000/transcriptions.db "$RESTORE/instance/transcriptions.db"
+cp /backup/speakr/speakr_20261128_020000/.env "$RESTORE/.env"
+if [ -f /backup/speakr/speakr_20261128_020000/secret_key ]; then
+    cp /backup/speakr/speakr_20261128_020000/secret_key "$RESTORE/instance/secret_key"
+fi
+tar xzf /backup/speakr/speakr_20261128_020000/uploads.tar.gz -C "$RESTORE"
+python3 -c "import sqlite3; print(sqlite3.connect('$RESTORE/instance/transcriptions.db').execute('PRAGMA integrity_check').fetchone()[0])"
+```
+
+The last command must print `ok`. Restoring `secret_key` as well means the test copy can be signed in with an existing session and keeps password-reset links valid. Without that file the restored instance generates a new key, and a `SECRET_KEY` set in `.env` is used instead of the file. Either way, a key that differs from the original invalidates old sessions and outstanding reset links. Then start a disposable instance against the restored copy on a spare port, sign in with a known account, open a recording and play its audio. If the copy is incomplete, this is the moment to find out.
+
+The database and the configuration compress well. Audio is compressed by default, so on most deployments the archive ends up close to the size of `uploads`; WAV and AIFF files that were never compressed, for example with `AUDIO_COMPRESS_UPLOADS=false`, still shrink a lot in the archive. Keep at least one copy outside the host that runs Speakr.
 
 ### Monitoring and Maintenance
 
@@ -1077,12 +1204,28 @@ ufw allow from 192.168.1.0/24 to any port 8899
 ufw deny 8899
 ```
 
-Implement rate limiting at the reverse proxy level to prevent abuse and API exhaustion. In nginx, you can add:
+Implement rate limiting at the reverse proxy level to prevent abuse and API exhaustion. In nginx, define the zone in the `http` block and set `limit_req` only in the `location` blocks of the application, not at the `http` or `server` level. The static files under `/static` are loaded with every page and are kept out of the limit:
 
 ```nginx
+# http block
 limit_req_zone $binary_remote_addr zone=speakr:10m rate=10r/s;
-limit_req zone=speakr burst=20;
+
+# server block
+location / {
+    limit_req zone=speakr burst=20;
+    # The proxy settings of the example above
+}
+
+location = /static {
+    # The proxy settings of the example above, without limit_req
+}
+
+location ^~ /static/ {
+    # The proxy settings of the example above, without limit_req
+}
 ```
+
+The two `/static` blocks cover `/static` and every path under it. A `limit_req` at the `server` or `http` level also applies to these blocks, so it is not set there.
 
 Keep the Docker image updated with the latest security patches. Check for updates regularly and plan maintenance windows for updates. Always backup before updating, and test updates in a staging environment first if possible.
 
@@ -1090,32 +1233,34 @@ Keep the Docker image updated with the latest security patches. Check for update
 
 Keeping Speakr updated ensures you have the latest features and security patches. The update process is straightforward but should be done carefully to avoid data loss.
 
-First, always create a backup before updating:
+First, always create a backup before updating. Stop Speakr before copying so the database is consistent:
 
 ```bash
-# Create a backup
+# Create a backup; the container is stopped so no write is in flight
+docker compose down
 tar czf speakr_backup_before_update.tar.gz uploads/ instance/ .env
 
-# Pull the latest image
+# Pull the latest image and start it
 docker compose pull
-
-# Stop the current container
-docker compose down
-
-# Start with the new image
 docker compose up -d
 
 # Check the logs to ensure successful startup
 docker compose logs -f app
 ```
 
+For a backup of a running instance, use the online database backup in [Backup Strategy](#backup-strategy) instead of the `tar` command above.
+
 The update process preserves all your data since it's stored in mounted volumes outside the container. However, checking the release notes is important as some updates might require configuration changes or have breaking changes that need attention.
 
 If an update causes issues, you can rollback by specifying the previous version in your docker-compose.yml file:
 
 ```yaml
-image: learnedmachine/speakr:v1.2.3  # Replace with your previous version
+# The publish workflow tags a release with its version minus the leading `v`,
+# so release v0.12.9 produces learnedmachine/speakr:0.12.9.
+image: learnedmachine/speakr:0.12.9  # Replace with your previous version
 ```
+
+The tag has to exist in the registry. The release workflow publishes `<version>`, `sha-<short SHA>` and `latest` for the full image (and `lite`, `<version>-lite` and `sha-<short SHA>-lite` for the lite image); it does not publish `v<version>`, so `learnedmachine/speakr:v0.12.9` is not published by it. Check Docker Hub or the Actions run before pinning a tag you are unsure about.
 
 ## Troubleshooting Common Issues
 
@@ -1196,6 +1341,17 @@ git clone https://github.com/murtaza-nasir/speakr.git
 cd speakr
 ```
 
+Docker must be able to reach the internet during the build: it downloads the base images, the locked Python packages and the vendor assets (FFmpeg, Tailwind CSS, esbuild and the speaker model). The build cache takes several GB of disk space on top of the final image.
+
+Create your environment file and the data directories first. Both directories are mounted by the Compose file below:
+
+```bash
+cp config/env.example .env
+mkdir -p uploads instance
+```
+
+Then edit `.env` as in Step 3 and Step 4 above — at minimum `ADMIN_PASSWORD` and the API keys for your chosen providers — before launching.
+
 Modify the docker-compose.yml to build locally instead of using the pre-built image:
 
 ```yaml
@@ -1228,6 +1384,8 @@ To build a lightweight image without PyTorch directly:
 ```bash
 docker build --build-arg LIGHTWEIGHT=1 -t speakr:lite .
 ```
+
+An image built that way is only run if the Compose file points at it: either set `image: speakr:lite` and remove the `build:` section, or — simpler — keep the Compose snippet above, set `LIGHTWEIGHT: 1` under `build.args`, and use `docker compose up -d --build`.
 
 The `--build` flag forces Docker to rebuild the image even if one exists. This is useful when you've made code changes and want to test them.
 

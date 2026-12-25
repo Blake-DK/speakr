@@ -48,7 +48,7 @@ class GroupMembership(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     group_id = db.Column(db.Integer, db.ForeignKey('group.id', ondelete='CASCADE'), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=False, index=True)
     role = db.Column(db.String(20), default='member')  # 'admin' or 'member'
     joined_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -81,6 +81,14 @@ class RecordingTag(db.Model):
     tag_id = db.Column(db.Integer, db.ForeignKey('tag.id'), primary_key=True)
     added_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=True)
     order = db.Column(db.Integer, nullable=False, default=0)
+    # Whether the recording's owner put the tag on it. Only such a tag takes
+    # part in the recording's retention (src/services/retention.py). NULL: a
+    # group tag from before the column existed.
+    applied_by_owner = db.Column(db.Boolean, nullable=True)
+    # Whom the tag's share settings included when the tag was put on: 0 nobody,
+    # 1 the group's admins, 2 every member. NULL: as the tag's settings say.
+    # Kept by src/services/auto_shares.py (share_level_on).
+    share_level = db.Column(db.Integer, nullable=True)
 
     # The primary key starts with recording_id; tag counts read by tag (D#483)
     __table_args__ = (db.Index('ix_recording_tags_tag_id', 'tag_id'),)
@@ -95,7 +103,7 @@ class Folder(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(50), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     group_id = db.Column(db.Integer, db.ForeignKey('group.id', ondelete='CASCADE'), nullable=True)  # Group-scoped folder
     # Parent folder (#585). NULL is a top-level folder. A parent is always in
     # the same scope: the same user's personal folders, or the same group.
@@ -223,7 +231,7 @@ class Tag(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(50), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     group_id = db.Column(db.Integer, db.ForeignKey('group.id', ondelete='CASCADE'), nullable=True)  # Group-scoped tag
     color = db.Column(db.String(7), default='#3B82F6')  # Hex color for UI
 

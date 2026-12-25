@@ -14,8 +14,9 @@ from datetime import datetime
 
 from sqlalchemy import func, or_
 
+from src.config import settings_spec
 from src.database import db
-from src.utils.search import LIKE_ESCAPE, contains_pattern
+from src.utils.search import text_contains, transcript_contains
 
 FIELDS = ('title', 'participants', 'notes', 'summary', 'transcript')
 WEIGHTS = {'title': 1.0, 'summary': 0.9, 'notes': 0.8, 'participants': 0.8, 'transcript': 0.7}
@@ -73,7 +74,7 @@ def _lines(text):
             yield line.strip()
 
 
-def _hit(recording, field, text, terms, when, notes_for, segment=None):
+def _hit(recording, field, text, terms, when, segment=None):
     spans = _spans(text, terms)
     if not spans:
         return None
@@ -112,68 +113,172 @@ def _parse_date(value, end_of_day=False):
     return parsed, False
 
 
-def candidate_query(user, terms, fields, recording_ids=None, tag_id=None, folder_id=None,
-                    date_from=None, date_to=None, date_field='meeting_date', scope='own'):
+def folder_condition(folder_id, include_children=False, viewer_id=None):
+    """The folder filter of a search: none for no filter.
+
+    folder_id is an integer, 'none' for recordings in no folder, or None.
+    include_children adds the folder's descendants, as on /recordings
+    (#585, #799); it has no effect without an integer folder_id. With
+    viewer_id, a folder id matches a recording only while that user can see
+    the folder on it (src/services/library_labels.py): a folder of another
+    user matches nothing through a shared recording, and 'none' matches a
+    recording on which the user sees no folder.
+    """
+    from sqlalchemy import and_
+    from src.models import Recording
+    if folder_id is None:
+        return None
+    if folder_id == 'none':
+        if viewer_id is None:
+            return Recording.folder_id.is_(None)
+        from src.services.recording_access import no_visible_folder_condition
+        return no_visible_folder_condition(viewer_id)
+    if include_children:
+        from src.services.folder_tree import folder_filter_ids
+        condition = Recording.folder_id.in_(folder_filter_ids(folder_id))
+    else:
+        condition = Recording.folder_id == folder_id
+    if viewer_id is not None:
+        from src.services.library_labels import visible_folder_condition
+        condition = and_(condition, visible_folder_condition(viewer_id))
+    return condition
+
+
+def tag_condition(tag_id, viewer_id):
+    """The tag filter of a search: a tag the user cannot see matches nothing
+    (src/services/library_labels.py)."""
+    from sqlalchemy import false
     from src.models import Recording, RecordingTag
+    from src.services.library_labels import visible_tag_ids
+    if not visible_tag_ids(viewer_id, [tag_id]):
+        return false()
+    return Recording.id.in_(
+        db.session.query(RecordingTag.recording_id).filter(RecordingTag.tag_id == tag_id))
+
+
+def date_column(date_field='meeting_date'):
+    """The date a search filters and sorts by: the meeting date, or the day a
+    recording without one was added; for 'created_at' always that day."""
+    from src.models import Recording
+    return (func.coalesce(Recording.meeting_date, Recording.created_at) if date_field == 'meeting_date'
+            else Recording.created_at)
+
+
+def date_conditions(date_from=None, date_to=None, date_field='meeting_date'):
+    """The date filter of a search, as conditions on Recording. A date_to of
+    a bare day includes that day."""
+    when = date_column(date_field)
+    conditions = []
+    if date_from:
+        start, _ = _parse_date(date_from)
+        conditions.append(when >= start)
+    if date_to:
+        end, exclusive = _parse_date(date_to, end_of_day=True)
+        conditions.append(when < end if exclusive else when <= end)
+    return conditions
+
+
+def candidate_query(user, terms, fields, recording_ids=None, tag_id=None, folder_id=None,
+                    date_from=None, date_to=None, date_field='meeting_date', scope='own',
+                    include_children=False):
+    from src.models import Recording
     from src.services.recording_scope import scope_condition
     query = Recording.query.filter(scope_condition(user.id, scope))
     if recording_ids:
         query = query.filter(Recording.id.in_(recording_ids))
     if tag_id:
-        query = query.filter(Recording.id.in_(
-            db.session.query(RecordingTag.recording_id).filter(RecordingTag.tag_id == tag_id)))
-    if folder_id is not None:
-        query = query.filter(Recording.folder_id.is_(None) if folder_id == 'none'
-                             else Recording.folder_id == folder_id)
-    when = (func.coalesce(Recording.meeting_date, Recording.created_at) if date_field == 'meeting_date'
-            else Recording.created_at)
-    if date_from:
-        start, _ = _parse_date(date_from)
-        query = query.filter(when >= start)
-    if date_to:
-        end, exclusive = _parse_date(date_to, end_of_day=True)
-        query = query.filter(when < end if exclusive else when <= end)
-    columns = {'title': Recording.title, 'participants': Recording.participants, 'notes': Recording.notes,
+        query = query.filter(tag_condition(tag_id, user.id))
+    folder = folder_condition(folder_id, include_children, viewer_id=user.id)
+    if folder is not None:
+        query = query.filter(folder)
+    when = date_column(date_field)
+    query = query.filter(*date_conditions(date_from, date_to, date_field))
+    from src.services.recording_state import user_notes_condition
+    columns = {'title': Recording.title, 'participants': Recording.participants,
                'summary': Recording.summary, 'transcript': Recording.transcription}
+
+    def contains(field, term):
+        if field == 'transcript':
+            return transcript_contains(columns[field], term)
+        if field == 'notes':
+            # The caller's own notes only: on a shared recording their
+            # personal notes, never the owner's notes column
+            return user_notes_condition(Recording, user.id, lambda column: text_contains(column, term))
+        return text_contains(columns[field], term)
+
     for term in terms:
-        pattern = contains_pattern(term)
-        query = query.filter(or_(*[columns[f].ilike(pattern, escape=LIKE_ESCAPE) for f in fields]))
+        query = query.filter(or_(*[contains(f, term) for f in fields]))
     return query.order_by(when.desc(), Recording.id.desc()), when
 
 
+def _personal_notes_by_recording(user, recordings, fields):
+    """The caller's personal notes on the shared recordings among candidates,
+    read in one query instead of one SharedRecordingState query per candidate."""
+    if 'notes' not in fields:
+        return {}
+    from src.models import SharedRecordingState
+    from src.services.recording_access import is_owner
+    shared_ids = [recording.id for recording in recordings if not is_owner(recording, user)]
+    if not shared_ids:
+        return {}
+    return dict(db.session.query(SharedRecordingState.recording_id, SharedRecordingState.personal_notes)
+                .filter(SharedRecordingState.user_id == user.id,
+                        SharedRecordingState.recording_id.in_(shared_ids)).all())
+
+
 def keyword_search(user, query_text, fields=FIELDS, speaker=None, limit=20, page=1, **filters):
+    from src.services.recording_access import is_owner
     from src.services.transcript_segments import segments_of
     terms = parse_terms(query_text)
     if not terms:
         raise SearchError('q must contain a word')
     if speaker:
         fields = ('transcript',)
+    from sqlalchemy.orm import defer
+    from src.models import Recording
     candidates, _ = candidate_query(user, terms, fields, **filters)
+    deferred = [
+        Recording.transcription_translation, Recording.speaker_embeddings,
+        Recording.speaker_label_map, Recording.prompt_variables,
+        Recording.resolved_hotwords, Recording.resolved_initial_prompt,
+        Recording.summary_prompt_used, Recording.summary_prompt_source_name,
+    ]
+    if 'transcript' not in fields:
+        deferred.append(Recording.transcription)
+    if 'summary' not in fields:
+        deferred.append(Recording.summary)
+    if 'notes' not in fields:
+        deferred.append(Recording.notes)
+    candidates = candidates.options(*(defer(col) for col in deferred))
+    recordings = candidates.limit(MAX_CANDIDATES).all()
+    personal_notes = _personal_notes_by_recording(user, recordings, fields)
     hits = []
-    for recording in candidates.limit(MAX_CANDIDATES).all():
+    for recording in recordings:
         when = recording.meeting_date or recording.created_at or datetime.min
         found = []
         if 'title' in fields and recording.title:
-            found.append(_hit(recording, 'title', recording.title, terms, when, None))
+            found.append(_hit(recording, 'title', recording.title, terms, when))
         if 'participants' in fields and recording.participants:
-            found.append(_hit(recording, 'participants', recording.participants, terms, when, None))
+            found.append(_hit(recording, 'participants', recording.participants, terms, when))
         if 'notes' in fields:
-            for line in _lines(recording.get_user_notes(user)):
-                found.append(_hit(recording, 'notes', line, terms, when, None))
+            notes = (recording.notes if is_owner(recording, user)
+                     else personal_notes.get(recording.id))
+            for line in _lines(notes):
+                found.append(_hit(recording, 'notes', line, terms, when))
         if 'summary' in fields:
             for line in _lines(recording.summary):
-                found.append(_hit(recording, 'summary', line, terms, when, None))
+                found.append(_hit(recording, 'summary', line, terms, when))
         if 'transcript' in fields and recording.transcription:
             segments = segments_of(recording.transcription)
             if segments is None:
                 if not speaker:
                     for line in _lines(recording.transcription):
-                        found.append(_hit(recording, 'transcript', line, terms, when, None))
+                        found.append(_hit(recording, 'transcript', line, terms, when))
             else:
                 for seg in segments:
                     if speaker and (seg['speaker'] or '').strip().lower() != speaker.strip().lower():
                         continue
-                    hit = _hit(recording, 'transcript', seg['text'], terms, when, None, segment=seg)
+                    hit = _hit(recording, 'transcript', seg['text'], terms, when, segment=seg)
                     found.append(hit)
         found = [h for h in found if h]
         # Every term must appear somewhere in this recording's real text (the
@@ -193,28 +298,31 @@ def keyword_search(user, query_text, fields=FIELDS, speaker=None, limit=20, page
 
 def semantic_available():
     from src.services import embeddings as emb
-    import os
-    inquire = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
+    inquire = settings_spec.ENABLE_INQUIRE_MODE.read()
     return inquire and bool(emb.EMBEDDINGS_AVAILABLE)
 
 
 def semantic_search(user, query_text, limit=20, recording_ids=None, tag_id=None, date_from=None,
-                    date_to=None, speaker=None, scope='own', **_ignored):
+                    date_to=None, speaker=None, scope='own', folder_id=None, include_children=False,
+                    date_field='meeting_date', **_ignored):
     from src.models import Recording
-    from src.services.embeddings import semantic_search_chunks
+    from src.services.embeddings import SearchResults, search_mode_of, semantic_search_chunks
     from src.services.recording_scope import scope_condition
-    own = [rid for (rid,) in db.session.query(Recording.id).filter(scope_condition(user.id, scope))]
+    candidates = db.session.query(Recording.id).filter(scope_condition(user.id, scope))
+    folder = folder_condition(folder_id, include_children, viewer_id=user.id)
+    if folder is not None:
+        candidates = candidates.filter(folder)
+    # The dates are applied here, as in a keyword search. The chunk search
+    # takes date objects and reads the meeting date only.
+    candidates = candidates.filter(*date_conditions(date_from, date_to, date_field))
+    own = [rid for (rid,) in candidates]
     if recording_ids:
         own = [rid for rid in own if rid in set(recording_ids)]
     if not own:
-        return []
+        return SearchResults()
     chunk_filters = {'recording_ids': own}
     if tag_id:
         chunk_filters['tag_ids'] = [tag_id]
-    if date_from:
-        chunk_filters['date_from'] = date_from[:10]
-    if date_to:
-        chunk_filters['date_to'] = date_to[:10]
     results = semantic_search_chunks(user.id, query_text, chunk_filters, top_k=limit * 3 if speaker else limit)
     hits = []
     for chunk, similarity in results:
@@ -236,4 +344,6 @@ def semantic_search(user, query_text, limit=20, recording_ids=None, tag_id=None,
         })
         if len(hits) >= limit:
             break
-    return hits
+    # A keyword fallback of semantic_search_chunks() is reported as such (#723).
+    search_mode, reason = search_mode_of(results)
+    return SearchResults(hits, search_mode=search_mode, reason=reason)

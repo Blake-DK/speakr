@@ -16,157 +16,39 @@ import os
 import secrets
 import sys
 import time
-from unittest.mock import patch
 
 import pytest
-from flask import g, has_app_context
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from joserfc import jwt as jose_jwt
-from joserfc.jwk import ECKey, RSAKey
+from joserfc.jwk import RSAKey
 
 from src.app import app, db
 from src.auth import sso_access_tokens as sat
 from src.models import APIToken, Recording, SystemSetting, User
 from src.utils.token_auth import hash_token
 
+
 app.config["WTF_CSRF_ENABLED"] = False
 
-ISSUER = "https://id.example.test"
-DISCOVERY = f"{ISSUER}/.well-known/openid-configuration"
-JWKS_URI = f"{ISSUER}/.well-known/jwks.json"
-CLIENT = "openwebui-client"
-MAILR = "mailr-client"
-SETTING_KEYS = ("sso_api_tokens_enabled", "sso_api_allowed_clients", "sso_api_scopes",
-                "sso_api_exchange_clients")
+from tests.sso_support import ISSUER, DISCOVERY, JWKS_URI, CLIENT, MAILR, _b64, provider, settings, world, _bearer, _alice, _invalid_token_answer, _mailr, _exchange  # noqa: F401  (fixture)
 
 
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        if has_app_context():
-            g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
 
 
-def _b64(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-class Provider:
-    """Discovery document and JWKS, counted per URL."""
-
-    def __init__(self):
-        self.rsa = RSAKey.generate_key(2048, parameters={"kid": "rsa-1"}, private=True)
-        self.ec = ECKey.generate_key("P-256", parameters={"kid": "ec-1"}, private=True)
-        self.keys = [self.rsa, self.ec]
-        self.calls = {DISCOVERY: 0, JWKS_URI: 0}
-
-    def fetch(self, url):
-        self.calls[url] = self.calls.get(url, 0) + 1
-        if url == DISCOVERY:
-            return {"issuer": ISSUER, "jwks_uri": JWKS_URI, "authorization_endpoint": f"{ISSUER}/authorize"}
-        if url == JWKS_URI:
-            return {"keys": [k.as_dict(private=False) for k in self.keys]}
-        raise AssertionError(f"unexpected fetch of {url}")
-
-    def token(self, sub, key=None, alg="RS256", typ="JWT", **claims):
-        key = key or self.rsa
-        now = int(time.time())
-        body = {"iss": ISSUER, "sub": sub, "aud": CLIENT, "iat": now, "exp": now + 300}
-        body.update(claims)
-        body = {k: v for k, v in body.items() if v is not None}
-        header = {"alg": alg, "typ": typ}
-        if key.kid:
-            header["kid"] = key.kid
-        return jose_jwt.encode(header, body, key, algorithms=[alg])
 
 
-@pytest.fixture
-def provider(monkeypatch):
-    p = Provider()
-    sat.clear_cache()
-    monkeypatch.setattr(sat, "_http_get_json", p.fetch)
-    yield p
-    sat.clear_cache()
 
 
-@pytest.fixture
-def settings(monkeypatch):
-    """SSO on, the three settings from .env (rows hold no value)."""
-    monkeypatch.setenv("ENABLE_SSO", "true")
-    monkeypatch.setenv("SSO_DISCOVERY_URL", DISCOVERY)
-    monkeypatch.setenv("SSO_API_TOKENS_ENABLED", "true")
-    monkeypatch.setenv("SSO_API_ALLOWED_CLIENTS", f"{CLIENT}, mailr-client")
-    monkeypatch.setenv("SSO_API_SCOPES", "read")
-    monkeypatch.setenv("SSO_API_EXCHANGE_CLIENTS", MAILR)
-    with app.app_context():
-        saved = {r.key: (r.value, r.setting_type) for r in
-                 SystemSetting.query.filter(SystemSetting.key.in_(SETTING_KEYS)).all()}
-        for key in SETTING_KEYS:
-            SystemSetting.set_setting(key, None, None, "boolean" if key.endswith("enabled") else "string")
-    yield monkeypatch
-    with app.app_context():
-        for key in SETTING_KEYS:
-            if key in saved:
-                SystemSetting.set_setting(key, saved[key][0], None, saved[key][1])
-            else:
-                row = SystemSetting.query.filter_by(key=key).first()
-                if row is not None:
-                    db.session.delete(row)
-                    db.session.commit()
 
 
-@pytest.fixture
-def world(provider, settings):
-    made = {}
-    with app.app_context():
-        users = {}
-        for label in ("alice", "bob"):
-            n = f"sso_{label}_{secrets.token_hex(4)}"
-            u = User(username=n, email=f"{n}@local.test", password="x",
-                     sso_provider="SSO", sso_subject=f"sub-{n}")
-            db.session.add(u)
-            db.session.commit()
-            users[label] = (u.id, u.sso_subject, u.username)
-        r = Recording(user_id=users["alice"][0], title="Original title", status="COMPLETED",
-                      original_filename="s.wav", transcription="Speaker 1: hello.")
-        db.session.add(r)
-        db.session.commit()
-        made.update(users=users, rec=r.id)
-    app.test_client_class = _Client
-    made["client"] = app.test_client()
-    made["provider"] = provider
-    made["settings"] = settings
-    yield made
-    with app.app_context():
-        db.session.rollback()
-        for uid, _, _ in made["users"].values():
-            APIToken.query.filter_by(user_id=uid).delete()
-        obj = db.session.get(Recording, made["rec"])
-        if obj is not None:
-            db.session.delete(obj)
-        for uid, _, _ in made["users"].values():
-            obj = db.session.get(User, uid)
-            if obj is not None:
-                db.session.delete(obj)
-        db.session.commit()
 
 
-def _bearer(token):
-    return {"Authorization": f"Bearer {token}"}
 
 
-def _alice(world):
-    return world["users"]["alice"]
-
-
-def _invalid_token_answer(world):
-    """What a request with an unknown API token gets."""
-    resp = world["client"].get("/api/v1/users/me", headers=_bearer("not-a-real-token"))
-    assert resp.status_code == 401
-    return resp.get_json()
 
 
 # --- Accepted ----------------------------------------------------------------
@@ -249,6 +131,56 @@ def test_jwks_and_discovery_are_cached(world):
         assert world["client"].get("/api/v1/users/me", headers=_bearer(p.token(sub))).status_code == 200
     assert p.calls[DISCOVERY] == 1
     assert p.calls[JWKS_URI] == 1
+
+
+def test_discovery_issuer_pinned(provider, settings, monkeypatch, caplog):
+    """SSO_EXPECTED_ISSUER pins the issuer of the discovery document."""
+    fetch = provider.fetch
+
+    def other_issuer(url):
+        doc = fetch(url)
+        if url == DISCOVERY:
+            doc = dict(doc, issuer="https://public.example.test/")
+        return doc
+
+    # Without the setting, an issuer that is not the address of the discovery
+    # URL (a discovery URL with an internal address) is accepted as before,
+    # with a warning.
+    monkeypatch.delenv("SSO_EXPECTED_ISSUER", raising=False)
+    monkeypatch.setattr(sat, "_http_get_json", other_issuer)
+    sat.clear_cache()
+    with caplog.at_level("WARNING", logger=sat.logger.name):
+        assert sat._discovery()["issuer"] == "https://public.example.test/"
+    assert "SSO_EXPECTED_ISSUER" in caplog.text
+
+    # With it, that document is refused, and one naming the issuer is accepted
+    # (a trailing slash on either side does not matter).
+    monkeypatch.setenv("SSO_EXPECTED_ISSUER", ISSUER)
+    sat.clear_cache()
+    with pytest.raises(sat.SSOTokenError):
+        sat._discovery()
+    monkeypatch.setenv("SSO_EXPECTED_ISSUER", "https://public.example.test")
+    sat.clear_cache()
+    assert sat._discovery()["issuer"] == "https://public.example.test/"
+
+    # The document of the provider, whose issuer is the address of the
+    # discovery URL, logs nothing.
+    monkeypatch.delenv("SSO_EXPECTED_ISSUER", raising=False)
+    monkeypatch.setattr(sat, "_http_get_json", fetch)
+    sat.clear_cache()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=sat.logger.name):
+        assert sat._discovery()["issuer"] == ISSUER
+    assert "SSO_EXPECTED_ISSUER" not in caplog.text
+
+    monkeypatch.setenv("SSO_EXPECTED_ISSUER", "https://other.example.test")
+    sat.clear_cache()
+    with pytest.raises(sat.SSOTokenError):
+        sat._discovery()
+
+    monkeypatch.setenv("SSO_EXPECTED_ISSUER", ISSUER)
+    sat.clear_cache()
+    assert sat._discovery()["issuer"] == ISSUER
 
 
 def test_unknown_kid_refetches_once_for_a_rotated_key(world):
@@ -420,14 +352,8 @@ def test_provider_unreachable_is_401_not_500(world, monkeypatch):
 
 # --- Exchange ----------------------------------------------------------------
 
-def _mailr(world, sub, **claims):
-    """An access token issued to the app that may exchange."""
-    claims.setdefault("aud", MAILR)
-    return world["provider"].token(sub, **claims)
 
 
-def _exchange(world, token, **body):
-    return world["client"].post("/api/v1/tokens/exchange", json=body, headers=_bearer(token))
 
 
 def test_exchange_creates_a_usable_scoped_api_token(world):
@@ -490,6 +416,30 @@ def test_exchange_validates_its_body(world, body):
     assert _exchange(world, _mailr(world, sub), **body).status_code == 400
 
 
+@pytest.mark.parametrize("expires_in_days", [36501, 10 ** 12, -1, True, "30", 30.0, 30.5, None])
+def test_exchange_refuses_invalid_and_unbounded_expiry(world, expires_in_days):
+    uid, sub, _ = _alice(world)
+    resp = _exchange(world, _mailr(world, sub), name="t", expires_in_days=expires_in_days)
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "invalid_expires_in_days"
+    with app.app_context():
+        assert APIToken.query.filter_by(user_id=uid).count() == 0
+
+
+@pytest.mark.parametrize("expires_in_days", [0, 30, 36500])
+def test_exchange_accepts_expiry_within_the_limit(world, expires_in_days):
+    uid, sub, _ = _alice(world)
+    resp = _exchange(world, _mailr(world, sub), name="t", expires_in_days=expires_in_days)
+    assert resp.status_code == 201
+    body = resp.get_json()
+    if expires_in_days == 0:
+        assert body["expires_at"] is None
+    else:
+        assert body["expires_at"] is not None
+    with app.app_context():
+        assert APIToken.query.filter_by(user_id=uid).count() == 1
+
+
 def test_exchange_refuses_an_api_token(world):
     uid, _, _ = _alice(world)
     plain = f"tok-{secrets.token_urlsafe(16)}"
@@ -549,9 +499,32 @@ def test_exchange_needs_a_client_in_both_lists(world, exchange_clients):
 
 def test_exchange_records_the_exchanging_client_from_an_aud_list(world):
     uid, sub, _ = _alice(world)
-    tok = world["provider"].token(sub, aud=["openwebui-client", MAILR])
+    # MAILR is the primary client (first matched aud) and may exchange.
+    tok = world["provider"].token(sub, aud=[MAILR, "openwebui-client"])
     body = _exchange(world, tok, name="both").get_json()
     assert body["sso_client_id"] == MAILR
+
+
+def test_primary_client_not_exchange_capable_rejected(world):
+    uid, sub, _ = _alice(world)
+    # The primary client (openwebui-client) may not exchange; MAILR being in
+    # aud as a secondary audience must not be selected for the exchange.
+    tok = world["provider"].token(sub, aud=["openwebui-client", MAILR])
+    resp = _exchange(world, tok, name="both")
+    assert resp.status_code == 403
+    assert resp.get_json()["code"] == "sso_exchange_not_allowed"
+    with app.app_context():
+        assert APIToken.query.filter_by(user_id=uid).count() == 0
+
+
+def test_single_exchange_capable_client_still_works(world):
+    uid, sub, _ = _alice(world)
+    resp = _exchange(world, _mailr(world, sub), name="single")
+    assert resp.status_code == 201
+    body = resp.get_json()
+    assert body["sso_client_id"] == MAILR and body["scopes"] == ["read"]
+    with app.app_context():
+        assert APIToken.query.filter_by(user_id=uid, sso_client_id=MAILR).count() == 1
 
 
 def test_exchange_with_an_invalid_sso_token_is_401(world):
@@ -605,6 +578,7 @@ def test_openapi_served_without_a_token_and_leaves_out_the_exchange(world):
 def test_openapi_with_an_sso_token_lists_only_what_it_may_call(world):
     _, sub, _ = _alice(world)
     spec = world["client"].get("/api/v1/openapi.json", headers=_bearer(_mailr(world, sub))).get_json()
+    assert "get" in spec["paths"]["/recordings"]
     for operations in spec["paths"].values():
         for op in operations.values():
             assert set(op["x-required-scopes"]) <= {"read"}
@@ -719,3 +693,136 @@ def test_self_revoke_is_in_the_spec_and_capabilities(world):
     assert "delete" in spec["paths"]["/tokens/current"]
     body = world["client"].get("/api/v1/capabilities", headers=_bearer(world["provider"].token(sub))).get_json()
     assert body["features"]["token_self_revoke"] is True
+
+
+# --- Group rules (#839) -------------------------------------------------------
+
+@pytest.fixture
+def groups(world):
+    """SSO_ALLOWED_GROUPS is set; the access token must have the group claim."""
+    world["settings"].setenv("SSO_ALLOWED_GROUPS", "staff, speakr-users")
+    world["settings"].delenv("SSO_GROUPS_CLAIM", raising=False)
+    world["settings"].delenv("SSO_ADMIN_GROUPS", raising=False)
+    return world
+
+
+def _me(world, token):
+    return world["client"].get("/api/v1/users/me", headers=_bearer(token))
+
+
+def test_group_rules_unset_ignore_the_group_claim(world):
+    world["settings"].delenv("SSO_ALLOWED_GROUPS", raising=False)
+    uid, sub, _ = _alice(world)
+    assert _me(world, world["provider"].token(sub)).status_code == 200
+    assert _me(world, world["provider"].token(sub, groups=["guests"])).status_code == 200
+    assert _exchange(world, _mailr(world, sub), name="sync").status_code == 201
+
+
+def test_access_token_of_a_member_is_accepted(groups):
+    uid, sub, _ = _alice(groups)
+    assert _me(groups, groups["provider"].token(sub, groups=["other", "staff"])).status_code == 200
+    assert _me(groups, groups["provider"].token(sub, groups="speakr-users")).status_code == 200
+
+
+@pytest.mark.parametrize("claims, reason", [
+    ({"groups": ["guests"]}, "none of the 1 values"),
+    ({"groups": []}, "none of the 0 values"),
+    ({}, "claim (SSO_GROUPS_CLAIM) is missing"),
+    ({"roles": ["staff"]}, "claim (SSO_GROUPS_CLAIM) is missing"),
+    ({"_claim_names": {"groups": "src1"}}, "too many groups"),
+    ({"hasgroups": True}, "too many groups"),
+])
+def test_access_token_outside_the_groups_answers_like_an_invalid_token(groups, caplog, claims, reason):
+    uid, sub, _ = _alice(groups)
+    expected = _invalid_token_answer(groups)
+    with caplog.at_level("INFO"):
+        resp = _me(groups, groups["provider"].token(sub, **claims))
+    assert resp.status_code == 401 and resp.get_json() == expected
+    assert reason in caplog.text
+    assert f"user {uid} is in none of SSO_ALLOWED_GROUPS" in caplog.text
+
+
+def test_access_token_with_a_nested_or_roles_claim(groups):
+    uid, sub, _ = _alice(groups)
+    groups["settings"].setenv("SSO_GROUPS_CLAIM", "realm_access.roles")
+    assert _me(groups, groups["provider"].token(sub, realm_access={"roles": ["staff"]})).status_code == 200
+    assert _me(groups, groups["provider"].token(sub, groups=["staff"])).status_code == 401
+    groups["settings"].setenv("SSO_GROUPS_CLAIM", "roles")
+    assert _me(groups, groups["provider"].token(sub, roles=["speakr-users"])).status_code == 200
+
+
+def test_rfc9068_token_outside_the_groups_is_refused(groups):
+    uid, sub, _ = _alice(groups)
+    assert _me(groups, _rfc9068(groups, sub, groups=["staff"])).status_code == 200
+    assert _me(groups, _rfc9068(groups, sub, groups=["guests"])).status_code == 401
+
+
+def test_exchange_of_a_member_creates_a_token(groups):
+    uid, sub, _ = _alice(groups)
+    resp = _exchange(groups, _mailr(groups, sub, groups=["staff"]), name="sync")
+    assert resp.status_code == 201
+
+
+@pytest.mark.parametrize("claims", [{"groups": ["guests"]}, {}, {"_claim_names": {"groups": "src1"}}])
+def test_exchange_outside_the_groups_is_refused_with_a_code(groups, claims):
+    uid, sub, _ = _alice(groups)
+    resp = _exchange(groups, _mailr(groups, sub, **claims), name="sync")
+    assert resp.status_code == 403
+    assert resp.get_json() == {
+        "error": "This SSO identity is not in a group that is allowed to use Speakr",
+        "code": "sso_group_not_allowed"}
+    with app.app_context():
+        assert APIToken.query.filter_by(user_id=uid).count() == 0
+
+
+def test_exchange_outside_the_groups_by_a_client_that_may_not_exchange(groups):
+    uid, sub, _ = _alice(groups)
+    resp = _exchange(groups, groups["provider"].token(sub, groups=["guests"]), name="sync")
+    assert resp.status_code == 403 and resp.get_json()["code"] == "sso_exchange_not_allowed"
+
+
+def test_token_from_an_earlier_exchange_keeps_working_after_removal_from_the_groups(groups):
+    """The documented limit: membership is checked when the SSO token is
+    presented, not for a stored API token."""
+    uid, sub, _ = _alice(groups)
+    api_token = _exchange(groups, _mailr(groups, sub, groups=["staff"]), name="sync").get_json()["token"]
+    assert _exchange(groups, _mailr(groups, sub, groups=["guests"]), name="sync 2").status_code == 403
+    assert _me(groups, api_token).status_code == 200
+
+
+def test_access_token_never_changes_the_admin_right(groups):
+    groups["settings"].setenv("SSO_ADMIN_GROUPS", "speakr-admins")
+    uid, sub, _ = _alice(groups)
+    assert _me(groups, groups["provider"].token(sub, groups=["staff", "speakr-admins"])).status_code == 200
+    assert _exchange(groups, _mailr(groups, sub, groups=["staff", "speakr-admins"]), name="s").status_code == 201
+    with app.app_context():
+        user = db.session.get(User, uid)
+        assert not user.is_admin
+        user.is_admin = True
+        db.session.commit()
+    assert _me(groups, groups["provider"].token(sub, groups=["staff"])).status_code == 200
+    with app.app_context():
+        assert db.session.get(User, uid).is_admin is True
+
+
+def test_refused_access_token_is_recorded_in_the_audit_log(groups):
+    from src.services import audit
+    from tests.audit_log_support import max_id, reset_audit_settings, rows_after
+    uid, sub, _ = _alice(groups)
+    with app.app_context():
+        reset_audit_settings()
+        audit.flush()
+        audit.reset_memory()
+        start = max_id()
+    token = groups["provider"].token(sub, groups=["guests"])
+    # One row per minute for each address and account; the address is new,
+    # because ids of deleted accounts are given out again on SQLite.
+    h = secrets.token_hex(4)
+    address = {"REMOTE_ADDR": f"2001:db8:{h[:4]}:{h[4:]}::1"}
+    for _ in range(2):
+        resp = groups["client"].get("/api/v1/users/me", headers=_bearer(token), environ_base=address)
+        assert resp.status_code == 401
+    with app.app_context():
+        rows = rows_after(start, event="auth.login.failed")
+        assert [(r.target_user_id, r.outcome, r.details) for r in rows] == [
+            (uid, "failed", {"reason": "sso_group_not_allowed", "method": "sso_token"})]

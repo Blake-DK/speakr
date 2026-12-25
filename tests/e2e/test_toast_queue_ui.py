@@ -57,14 +57,14 @@ pytestmark = pytest.mark.skipif(os.environ.get("SPEAKR_BROWSER_SMOKE") != "1",
 
 playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("SPEAKR_BROWSER_SMOKE") == "1" else None
 
-from browser_checks import PageProblems, check_common, en, login  # noqa: E402
+from browser_checks import PageProblems, check_common, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import TITLES, write_tone  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 LONG_TITLE, MEETING_TITLE = TITLES
@@ -356,7 +356,8 @@ class App:
             }""", args)
         else:
             self.page.evaluate(SHOW, args)
-        return self.page.locator(TOAST).filter(has_text=re.sub(r"<[^>]+>.*", "", message).strip())
+        text = message["text"] if isinstance(message, dict) else message
+        return self.page.locator(TOAST).filter(has_text=text.strip())
 
     def toasts_settled(self):
         """The toasts have finished moving in."""
@@ -455,7 +456,7 @@ def desk(browser):
     session = App(browser)
     if set(session.ids) != set(TITLES):
         session.close()
-        pytest.skip("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
+        precondition_unmet("no seeded recordings on this instance (tests/e2e/seed_recordings.py)")
     session.open()
     saved = session.page.evaluate("() => [document.documentElement.dataset.uiTheme || 'default', document.documentElement.classList.contains('dark')]")
     session.set_prefs(ui_theme="default", dark_mode=False)
@@ -486,7 +487,7 @@ def test_each_toast_type_has_its_color_badge_role_and_time(desk):
     desk.toast("Summary reprocessing started", "fa-info-circle", 3000, "info")
     desk.toast("Transcript saved", "fa-check-circle", 3000, "success")
     desk.toast("The screen may lock. Keep it on while you record.", "fa-exclamation-triangle", 3000, "warning")
-    desk.toast('Transcription failed <span class="toast__action">Retry</span>', "fa-exclamation-circle", 3000, "error", action=True)
+    desk.toast({"text": "Transcription failed", "actionLabel": "Retry"}, "fa-exclamation-circle", 3000, "error", action=True)
     page.locator(TOAST).nth(3).wait_for(state="visible", timeout=WAIT)
     desk.toasts_settled()
     look = page.evaluate(TOAST_LOOK)
@@ -663,7 +664,7 @@ def test_toasts_in_every_theme(browser, desk, theme, dark):
         session.toast("Transcript saved", "fa-check-circle", 600000, "success")
         session.toast("Transcript saved", "fa-check-circle", 600000, "success")
         session.toast("The screen may lock. Keep it on while you record.", "fa-exclamation-triangle", 600000, "warning")
-        session.toast('Transcription failed <span class="toast__action">Retry</span>', "fa-exclamation-circle", 3000, "error", action=True)
+        session.toast({"text": "Transcription failed", "actionLabel": "Retry"}, "fa-exclamation-circle", 3000, "error", action=True)
         page.locator(TOAST).nth(3).wait_for(state="visible", timeout=WAIT)
         session.toasts_settled()
         look = page.evaluate(TOAST_LOOK)
@@ -808,7 +809,6 @@ def test_a_real_number_or_a_moving_bar_with_the_elapsed_time(desk):
     """A number only where the server has one; nothing is estimated."""
     desk.jobs = mixed(desk)
     desk.open()
-    page = desk.page
     desk.indicator_text("3 processing · 2 queued · 1 failed")
     panel = desk.open_panel()
 
@@ -1023,7 +1023,7 @@ def test_retry_delete_clear_failed_and_clear_finished(desk):
     desk.check("queue retry and clear")
 
 
-def test_a_finished_row_opens_its_recording_and_the_last_row_leaves_the_empty_state(desk):
+def test_a_finished_row_opens_its_recording_and_the_panel_is_removed_with_the_last_row(desk):
     desk.jobs = [job(7, desk.ids[LONG_TITLE], LONG_TITLE, "completed", ago=60)]
     desk.open(MEETING_TITLE)
     page = desk.page
@@ -1040,17 +1040,17 @@ def test_a_finished_row_opens_its_recording_and_the_last_row_leaves_the_empty_st
     row.locator("[data-queue-open]").click()
     desk.wait("(title) => document.querySelector('#app > header h1').textContent.trim() === title", LONG_TITLE)
 
-    # The last row is cleared: the open panel says that the queue is empty
+    # The last row is cleared: the open panel is removed with it, and
+    # nothing of the queue is left on the page
+    list_before = desk.rects("aside.sidebar .sidebar-list")[0]
+    desk.jobs = []
     panel.locator("[data-queue-clear-finished]").click()
-    empty = panel.locator("[data-queue-empty]")
-    empty.wait_for(state="visible", timeout=WAIT)
-    assert en("progressQueue.empty") in empty.inner_text() and en("progressQueue.emptyHint") in empty.inner_text()
-    assert page.locator(f"{PANEL} {ROW}").count() == 0
-    desk.shot("toast-queue-test-empty")
-    # Minimized, nothing of the queue is left on the page
-    panel.locator("[data-queue-minimize]").click()
     page.locator(PANEL).wait_for(state="detached", timeout=WAIT)
     assert page.locator("[data-queue-indicator]").count() == 0 and page.locator("[data-queue-dock]").count() == 0
+    assert page.locator("[data-queue-empty]").count() == 0
+    list_after = desk.rects("aside.sidebar .sidebar-list")[0]
+    assert list_after["bottom"] > list_before["bottom"], "the list did not get the room of the panel back"
+    desk.shot("toast-queue-test-empty")
     desk.check("queue empty")
 
 
@@ -1508,7 +1508,11 @@ def test_a_real_upload_goes_through_the_queue_of_the_instance(browser, desk):
             session.wait("async (id) => (await fetch(`/api/recordings/${id}`)).status === 404", recording_id)
             uploaded.clear()
         else:
-            assert record.get("error_message") == "Processing was canceled."
+            # The recording API has no error_message; the canceled card is
+            # stored in place of the transcript (src/services/job_cancel.py).
+            transcription = record.get("transcription") or ""
+            assert transcription.startswith("ERROR_JSON:"), transcription[:200]
+            assert json.loads(transcription[len("ERROR_JSON:"):]).get("y") == "canceled", transcription[:200]
             # The stored card of a canceled first transcription, in the recording view
             page.goto(f"{BASE}/recordings/{recording_id}")
             notice = page.locator(".error-display-container .notice").first

@@ -151,10 +151,7 @@ If WhisperX is running on the same machine as Speakr:
 Update Speakr's `.env` file:
 
 ```bash
-# Enable ASR endpoint
-USE_ASR_ENDPOINT=true
-
-# Point to WhisperX service
+# Point to WhisperX service; ASR mode is enabled automatically
 ASR_BASE_URL=http://whisperx-asr-api:9000
 
 # Enable voice profile features (speaker embeddings)
@@ -191,12 +188,36 @@ If WhisperX is on a dedicated GPU server:
 Update Speakr's `.env`:
 
 ```bash
-USE_ASR_ENDPOINT=true
+# Point to the GPU machine; ASR mode is enabled automatically
 ASR_BASE_URL=http://GPU_MACHINE_IP:9000
 ASR_RETURN_SPEAKER_EMBEDDINGS=true
 ```
 
 Replace `GPU_MACHINE_IP` with actual IP address.
+
+### API Key
+
+From version 0.5.3, the WhisperX ASR service can require an API key. The key is optional, and recommended when port 9000 can be reached from other machines.
+
+1. Set `API_KEY` in the `.env` file of the WhisperX service and recreate its container. A long random value can be created with `openssl rand -hex 32`.
+2. Enter the same key in Speakr, in one of two places:
+    - **In `.env`:** set `ASR_API_KEY`, or set `ASR_API_KEY_FILE` to the path of a mounted file that contains the key. Recreate the container.
+    - **In the admin settings:** open the model in **System settings > Transcription models** and enter the key in the **API key** field. No restart is needed.
+3. Select **Test connection**. The result states whether a key is required and whether the key was accepted.
+
+```bash
+ASR_BASE_URL=http://GPU_MACHINE_IP:9000
+ASR_API_KEY=the_key_of_the_service
+```
+
+The key is sent as `Authorization: Bearer <key>` with every request to the service. The same setting is used for a compatible service behind a reverse proxy that checks a bearer token. Without a key, no such header is sent.
+
+- **The key is stored for one address.** A stored key is removed when the base URL of the model is changed. `ASR_API_KEY` is sent only to the address in `ASR_BASE_URL`.
+- **Redirects are not followed.** Enter the final address as the base URL, for example the `https://` address of a proxy that redirects from `http://`.
+- **The key is not encrypted over `http://`.** On a network that is not trusted, place the service behind a proxy with HTTPS.
+- **A missing or wrong key is not retried.** The recording is marked failed and can be reprocessed after the key is corrected.
+
+If `ASR_API_KEY` is already set in `.env` and was ignored in earlier releases, the key is now sent to the service. Remove the variable when a key is not required.
 
 ### Asynchronous Jobs
 
@@ -254,7 +275,7 @@ WhisperX supports both **hotwords** and **initial_prompt** parameters to improve
 - **Hotwords** - Comma-separated terms the model should prioritize (brand names, acronyms, jargon). Passed as the `hotwords` query parameter to the ASR endpoint.
 - **Initial Prompt** - Context text that guides the model's word choices. Passed as the `initial_prompt` query parameter.
 
-Set these at any level in Speakr: per-user defaults, per-tag, per-folder, or per-upload in the Advanced ASR options. See the [Custom Vocabulary feature docs](../features.md#custom-vocabulary--transcription-hints) for details on the precedence hierarchy.
+Set these at any level in Speakr: per-user defaults, per-tag, per-folder, or per-upload in the Advanced ASR options. See the [Custom Vocabulary feature docs](../features.md#custom-vocabulary-transcription-hints) for details on the precedence hierarchy.
 
 !!! note "ASR Service Compatibility"
     The WhisperX ASR service (`learnedmachine/whisperx-asr-service`) fully supports both `hotwords` and `initial_prompt` parameters. The community `whisper-asr-webservice` by ahmetoner supports `initial_prompt` but does not currently expose a `hotwords` parameter through its API.
@@ -333,6 +354,21 @@ curl http://ASR_BASE_URL/health
 - Check network connectivity
 - Ensure service is running
 - Try IP address instead of hostname
+
+### The API Key Is Required or Not Accepted
+
+With `API_KEY` set on the WhisperX service, requests without the correct key are refused with the status 401. The error of the recording, in its technical details and in the log, is one of these:
+
+| Error | Solution |
+|---|---|
+| `The transcription service requires an API key (status 401)` | No key is set in Speakr for this address. Enter the key as described under [API Key](#api-key). After a change of the base URL, the key must be entered again. |
+| `The transcription service did not accept the API key (status 401)` | The key differs from the one of the service. Enter the key again. |
+
+`/health` is open without a key. Its field `capabilities.api_key_required` states whether a key is required:
+
+```bash
+curl http://GPU_MACHINE_IP:9000/health
+```
 
 ### Slow Processing
 

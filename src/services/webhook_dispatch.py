@@ -23,8 +23,10 @@ Security:
   and cheap routing.
 - ``Speakr-Timestamp`` so receivers can reject stale deliveries.
 - SSRF guard: outbound URLs are resolved and validated against a
-  private-network blocklist. ``allow_http`` only opens the http://
-  scheme; private hosts still require the admin allowlist.
+  private-network blocklist, and the delivery connects only to the
+  addresses that were validated (no second DNS lookup, #694).
+  ``allow_http`` only opens the http:// scheme; private hosts still
+  require the admin allowlist.
 """
 
 import hashlib
@@ -35,11 +37,11 @@ import logging
 import os
 import re
 import socket
+from socket import timeout as SocketTimeout
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta
-from typing import Iterable
 from urllib.parse import urlparse
 
 import requests
@@ -47,6 +49,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.poolmanager import PoolManager
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from src.database import db
 from src.models import Webhook, WebhookDelivery, WEBHOOK_EVENT_TYPES
@@ -64,6 +67,22 @@ def _delivery_timeout() -> float:
         return 10.0
 
 
+def _delivery_deadline() -> float:
+    """Total seconds for one delivery attempt: connecting, sending and
+    reading the response (#752). The timeout above bounds each socket
+    operation only, so a receiver that sends a byte now and then could
+    otherwise hold the dispatcher for as long as it likes."""
+    try:
+        return float(os.environ.get('WEBHOOK_DELIVERY_DEADLINE_SECONDS', '30'))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+# Bytes of the response body that are read: enough for the stored preview of
+# 2,000 characters in any UTF-8 text. The rest is never read (#752).
+_RESPONSE_READ_LIMIT = 8192
+
+
 def _max_attempts() -> int:
     try:
         return max(1, int(os.environ.get('WEBHOOK_MAX_ATTEMPTS', '5')))
@@ -76,6 +95,11 @@ def _autopause_failures() -> int:
         return max(1, int(os.environ.get('WEBHOOK_AUTOPAUSE_FAILURES', '10')))
     except (TypeError, ValueError):
         return 10
+
+
+# With trials switched off, how long a delivery of an auto-paused webhook
+# waits before the dispatcher looks at it again.
+PAUSED_RECHECK_SECONDS = 300
 
 
 def _trial_interval_seconds() -> int:
@@ -110,30 +134,16 @@ def _global_enabled() -> bool:
     return os.environ.get('WEBHOOK_GLOBAL_ENABLED', 'true').lower() != 'false'
 
 
-def _env_backed(key):
-    """An env-backed system setting (System Settings first, then .env)."""
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS[key][:2]
-    fallback = env_fallback(env_var, default)
-    try:
-        value = SystemSetting.get_setting(key, fallback)
-    except Exception:
-        return fallback
-    return fallback if value is None else value
-
-
 def delivery_retention_days() -> int:
     """webhook_delivery_retention_days; 0 (or less) keeps delivery records without limit."""
-    try:
-        return max(0, int(_env_backed('webhook_delivery_retention_days')))
-    except (TypeError, ValueError):
-        return 30
+    from src.utils import system_settings
+    return max(0, system_settings.get('webhook_delivery_retention_days'))
 
 
 def omit_titles() -> bool:
     """webhook_omit_titles: leave the title and the original filename out of payloads."""
-    return bool(_env_backed('webhook_omit_titles'))
+    from src.utils import system_settings
+    return bool(system_settings.get('webhook_omit_titles'))
 
 
 # The payload fields that name a recording in the words of its owner.
@@ -174,8 +184,14 @@ def _delay_for_attempt(attempt_count: int) -> int:
 
 # ---- URL safety / SSRF guard ----------------------------------------------
 
+# The platform service of Azure virtual machines: a public address by its
+# number, answered by the host of the virtual machine.
+_AZURE_PLATFORM = ipaddress.ip_address('168.63.129.16')
+_NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
+
 def _is_blocked_ip(ip_str) -> bool:
-    """True if ``ip_str`` is a private/loopback/link-local/reserved/etc. address.
+    """True unless ``ip_str`` is an address on the public internet.
 
     Fails closed: an unparseable value is treated as blocked. Shared by the
     URL validation (below) and the connect-time peer check (SSRFGuardAdapter)
@@ -185,34 +201,70 @@ def _is_blocked_ip(ip_str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip == _AZURE_PLATFORM:
+        return True
+    if ip.version == 6 and (ip.sixtofour is not None or ip.teredo is not None
+                            or any(ip in net for net in _NAT64_NETWORKS)):
+        # A 6to4 (2002::/16), Teredo (2001::/32) or NAT64 address names an
+        # IPv4 host that a relay or gateway would reach, a private one
+        # included. Whether is_private covers these ranges depends on the
+        # Python version, so they are refused here by name
+        # (GHSA-qgv9-7c2w-4cpj).
+        return True
+    # is_global is the rule: a range missing from the other properties is
+    # refused too, such as 100.64.0.0/10 (carrier-grade NAT, Tailscale and the
+    # metadata service of Alibaba Cloud), which is_private leaves out.
     return (
-        ip.is_loopback or ip.is_private or ip.is_link_local
+        not ip.is_global
+        or ip.is_loopback or ip.is_private or ip.is_link_local
         or ip.is_reserved or ip.is_multicast or ip.is_unspecified
         or (ip.version == 6 and ip.is_site_local)
     )
 
 
 class _WebhookSSRFError(Exception):
-    """Raised at connect time when a webhook's real peer IP is a blocked address."""
+    """Raised at connect time when a webhook connection would reach an address
+    that was not validated, or a blocked one."""
+
+
+def _normalize_host(host) -> str:
+    """Lower-cased host without IPv6 brackets or a trailing dot, so the URL
+    host and the connection host compare equal."""
+    return (host or '').strip('[]').rstrip('.').lower()
 
 
 def _guard_peer(conn) -> None:
-    """Abort the connection if its actual peer IP is blocked.
+    """Abort the connection unless its actual peer IP is acceptable.
 
     Runs after ``connect()`` (TCP + TLS) but before any HTTP request bytes are
-    sent, so a rebound host is dropped before it can receive the payload or leak
-    a response. This closes the DNS-rebinding TOCTOU window that a separate
-    validate-then-``requests.post`` (two independent DNS lookups) leaves open
-    (GHSA-2m89-mxcv-gv93).
+    sent, so an unexpected peer is dropped before it can receive the payload or
+    leak a response (GHSA-2m89-mxcv-gv93). A pinned connection (#694) must end
+    at one of the addresses validated for its host; any connection to a blocked
+    address is refused unless the host is on the intranet allowlist.
     """
     try:
         peer_ip = conn.sock.getpeername()[0]
     except Exception as e:  # pragma: no cover - defensive
         _quiet_close(conn)
         raise _WebhookSSRFError(f'could not determine peer address: {e}')
-    if _is_blocked_ip(peer_ip):
+    pins = getattr(conn, '_ssrf_pins', None)
+    if pins is not None:
+        allowed = pins.get(_normalize_host(conn.host), ())
+        if not any(_same_ip(peer_ip, ip) for ip in allowed):
+            _quiet_close(conn)
+            raise _WebhookSSRFError(f'connection reached an unvalidated address ({peer_ip})')
+    if _is_blocked_ip(peer_ip) and not getattr(conn, '_ssrf_allow_private', False):
         _quiet_close(conn)
         raise _WebhookSSRFError(f'connection resolved to a blocked address ({peer_ip})')
+
+
+def _same_ip(a, b) -> bool:
+    try:
+        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return False
 
 
 def _quiet_close(conn) -> None:
@@ -222,15 +274,145 @@ def _quiet_close(conn) -> None:
         pass
 
 
-class _GuardedHTTPConnection(HTTPConnection):
+def _open_pinned_socket(ip, port, timeout, source_address=None, socket_options=None):
+    """A TCP socket connected to the literal address ``ip``.
+
+    No name resolution takes place here: the address is the one validated
+    before the request, so a DNS change between validation and connection
+    cannot retarget it (#694).
+    """
+    family = socket.AF_INET6 if ':' in ip else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        for opt in socket_options or ():
+            sock.setsockopt(*opt)
+        if isinstance(timeout, (int, float)):
+            sock.settimeout(timeout)
+        if source_address:
+            sock.bind(source_address)
+        sock.connect((ip, port))
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+class _WebhookDeadlineError(requests.ConnectionError):
+    """The delivery attempt ran past its total deadline: a network error,
+    retried like one."""
+
+
+# The deadline of the delivery running on this thread (see _Deadline).
+_active_deadline = threading.local()
+
+
+class _Deadline:
+    """Shuts down the sockets of one delivery attempt when its total time is
+    up, so a read that is blocked or keeps receiving a byte at a time ends
+    (#752). Connections register their sockets as they open them."""
+
+    def __init__(self, seconds):
+        self.expired = False
+        self._socks = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(max(seconds, 0), self._expire)
+        self._timer.daemon = True
+
+    def __enter__(self):
+        _active_deadline.current = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+        _active_deadline.current = None
+        return False
+
+    @staticmethod
+    def _shut(sock):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def add(self, sock):
+        with self._lock:
+            self._socks.append(sock)
+            if self.expired:
+                self._shut(sock)
+
+    def _expire(self):
+        with self._lock:
+            self.expired = True
+            for sock in self._socks:
+                self._shut(sock)
+
+
+def _track_socket(sock):
+    deadline = getattr(_active_deadline, 'current', None)
+    if deadline is not None and sock is not None:
+        deadline.add(sock)
+
+
+class _PinnedConnectionMixin:
+    """Connect to the validated addresses of the host instead of resolving it
+    again. The URL host stays the HTTP Host header, the TLS SNI name and the
+    name the certificate is verified against; only the TCP target is pinned.
+
+    ``_ssrf_pins`` maps a normalized host to its validated addresses; None
+    keeps the default resolution (the peer is still checked after connect).
+    A host that is not pinned, such as a redirect target, fails closed.
+    """
+    _ssrf_pins = None
+    _ssrf_allow_private = False
+
+    def _new_conn(self):
+        sock = self._open_conn()
+        _track_socket(sock)
+        return sock
+
+    def _open_conn(self):
+        if self._ssrf_pins is None:
+            return super()._new_conn()
+        host = _normalize_host(self.host)
+        if host not in self._ssrf_pins:
+            raise _WebhookSSRFError(f'no validated address for host {self.host}')
+        addresses = self._ssrf_pins[host]
+        if not addresses:
+            # The host did not resolve at validation: a normal, retryable
+            # network error, never a fresh lookup.
+            raise NewConnectionError(self, f'Failed to resolve {self.host}')
+        error = None
+        for ip in addresses:
+            try:
+                sock = _open_pinned_socket(
+                    ip, self.port, self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except SocketTimeout as e:
+                error = ConnectTimeoutError(
+                    self, f'Connection to {self.host} ({ip}) timed out. (connect timeout={self.timeout})')
+                error.__cause__ = e
+            except OSError as e:
+                error = NewConnectionError(self, f'Failed to establish a new connection to {ip}: {e}')
+                error.__cause__ = e
+            else:
+                return sock
+        raise error
+
+
+class _GuardedHTTPConnection(_PinnedConnectionMixin, HTTPConnection):
     def connect(self):
         super().connect()
+        _track_socket(self.sock)
         _guard_peer(self)
 
 
-class _GuardedHTTPSConnection(HTTPSConnection):
+class _GuardedHTTPSConnection(_PinnedConnectionMixin, HTTPSConnection):
     def connect(self):
         super().connect()
+        _track_socket(self.sock)
         _guard_peer(self)
 
 
@@ -243,29 +425,53 @@ class _GuardedHTTPSConnectionPool(HTTPSConnectionPool):
 
 
 class _SSRFGuardPoolManager(PoolManager):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, pins=None, allow_private=False, **kwargs):
         super().__init__(*args, **kwargs)
-        self.pool_classes_by_scheme = {
-            'http': _GuardedHTTPConnectionPool,
-            'https': _GuardedHTTPSConnectionPool,
-        }
+        if pins is None and not allow_private:
+            http_pool, https_pool = _GuardedHTTPConnectionPool, _GuardedHTTPSConnectionPool
+        else:
+            settings = {'_ssrf_pins': pins, '_ssrf_allow_private': allow_private}
+            http_conn = type('_PinnedHTTPConnection', (_GuardedHTTPConnection,), settings)
+            https_conn = type('_PinnedHTTPSConnection', (_GuardedHTTPSConnection,), settings)
+            http_pool = type('_PinnedHTTPConnectionPool', (HTTPConnectionPool,), {'ConnectionCls': http_conn})
+            https_pool = type('_PinnedHTTPSConnectionPool', (HTTPSConnectionPool,), {'ConnectionCls': https_conn})
+        self.pool_classes_by_scheme = {'http': http_pool, 'https': https_pool}
 
 
 class SSRFGuardAdapter(HTTPAdapter):
-    """requests adapter that verifies the socket's real peer IP after connect
-    and aborts on a private/loopback/etc. address (see _guard_peer)."""
+    """requests adapter whose connections go to pinned, validated addresses
+    (when ``pins`` is given) and whose real peer IP is verified after connect
+    (see _guard_peer)."""
+
+    def __init__(self, *args, pins=None, allow_private=False, **kwargs):
+        self._ssrf_pins = pins
+        self._ssrf_allow_private = allow_private
+        super().__init__(*args, **kwargs)
 
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
         self.poolmanager = _SSRFGuardPoolManager(
-            num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs
+            num_pools=connections, maxsize=maxsize, block=block,
+            pins=getattr(self, '_ssrf_pins', None),
+            allow_private=getattr(self, '_ssrf_allow_private', False),
+            **pool_kwargs
         )
 
 
-def ssrf_guarded_session() -> requests.Session:
+def ssrf_guarded_session(pins=None, allow_private=False) -> requests.Session:
     """A requests Session whose connections are peer-IP-verified. Retries are
-    disabled so a blocked connection fails fast rather than re-resolving."""
+    disabled so a blocked connection fails fast rather than re-resolving.
+
+    ``pins`` ({host: [validated IPs]}) makes every connection go to those
+    addresses only (#694); ``allow_private`` relaxes the blocked-address check
+    for an allowlisted intranet host, never the pinning.
+    """
     session = requests.Session()
-    adapter = SSRFGuardAdapter(max_retries=0)
+    # A proxy from HTTP(S)_PROXY would make the connection in place of the
+    # guarded adapter, to an address that nobody validated, and .netrc would
+    # add credentials. The CA bundle variables are kept.
+    session.trust_env = False
+    session.verify = os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE') or True
+    adapter = SSRFGuardAdapter(max_retries=0, pins=pins, allow_private=allow_private)
     session.mount('http://', adapter)
     session.mount('https://', adapter)
     return session
@@ -274,7 +480,8 @@ def ssrf_guarded_session() -> requests.Session:
 def _host_is_allowlisted(url: str) -> bool:
     """True if the URL's host matches WEBHOOK_INTRANET_HOST_ALLOWLIST — an
     operator opt-in that intentionally permits an internal host, so the
-    connect-time peer guard is relaxed for it (matching is_url_safe_for_webhook)."""
+    blocked-address check is relaxed for it (matching is_url_safe_for_webhook).
+    Pinning to the validated addresses still applies."""
     try:
         host = (urlparse(url).hostname or '').lower()
     except Exception:
@@ -283,23 +490,68 @@ def _host_is_allowlisted(url: str) -> bool:
     return bool(host and allowlist and allowlist.search(host))
 
 
-def _http_post(url, **kwargs):
+def _http_post(url, pinned_ips=None, **kwargs):
     """The single outbound-POST seam for webhook delivery.
 
-    Public hosts go through the SSRF-guard session, which verifies the real
-    connected peer IP and aborts on a private/loopback address (closing the
-    DNS-rebinding TOCTOU window). Explicitly allowlisted intranet hosts use the
-    plain client by operator choice. Tests patch this function.
+    The request connects only to ``pinned_ips``, the addresses validated for
+    the URL host by resolve_webhook_target(); without them the URL is resolved
+    and validated here, once. No second DNS lookup takes place, so a rebound
+    hostname cannot retarget the request (#694). Allowlisted intranet hosts get
+    the same pinning; only the private-address check is relaxed for them.
+    Redirects are never followed. Tests patch this function.
 
     Every call is bounded: a caller that passes no timeout (or None) gets the
-    delivery timeout, so a slow destination cannot hold a worker (#568).
+    delivery timeout, so a slow destination cannot hold a worker (#568). The
+    whole attempt also has a total deadline, and only the first
+    _RESPONSE_READ_LIMIT bytes of the response are read; ``resp.text`` holds
+    that part (#752).
     """
     timeout = kwargs.pop('timeout', None)
     if timeout is None:
         timeout = _delivery_timeout()
-    if _host_is_allowlisted(url):
-        return requests.post(url, timeout=timeout, **kwargs)
-    return ssrf_guarded_session().post(url, timeout=timeout, **kwargs)
+    kwargs['allow_redirects'] = False
+    if pinned_ips is None:
+        problem, pinned_ips = resolve_webhook_target(url, allow_http=True)
+        if problem and problem[0] == 'webhook_url_private_address':
+            raise _WebhookSSRFError(f"URL resolves to a blocked address ({problem[1]['ip']})")
+    host = _normalize_host(urlparse(url).hostname)
+    session = ssrf_guarded_session(
+        pins={host: list(pinned_ips)},
+        allow_private=_host_is_allowlisted(url),
+    )
+    with _Deadline(_delivery_deadline()) as deadline:
+        late = f'no response within the delivery deadline of {_delivery_deadline():g} seconds'
+        try:
+            resp = session.post(url, timeout=timeout, stream=True, **kwargs)
+        except requests.RequestException as e:
+            if deadline.expired:
+                raise _WebhookDeadlineError(late) from e
+            raise
+        if deadline.expired:
+            # Headers cut off by the deadline read as complete ones
+            resp.close()
+            raise _WebhookDeadlineError(late)
+        try:
+            resp._content = _read_limited(resp, deadline)
+        finally:
+            resp.close()
+    return resp
+
+
+def _read_limited(resp, deadline):
+    """The first _RESPONSE_READ_LIMIT bytes of the body, or what arrived of
+    them before the deadline. The status is known by then, so a body cut short
+    leaves the attempt as it is."""
+    body = bytearray()
+    try:
+        for chunk in resp.iter_content(chunk_size=1024):
+            body += chunk
+            if len(body) >= _RESPONSE_READ_LIMIT or deadline.expired:
+                break
+    except requests.RequestException:
+        if not deadline.expired:
+            raise
+    return bytes(body[:_RESPONSE_READ_LIMIT])
 
 
 def is_url_safe_for_webhook(url: str, allow_http: bool = False, language=None) -> tuple:
@@ -322,22 +574,33 @@ def is_url_safe_for_webhook(url: str, allow_http: bool = False, language=None) -
 def webhook_url_problem(url: str, allow_http: bool = False):
     """The check behind is_url_safe_for_webhook: None for a safe URL, else
     (server.apiError code, placeholder values)."""
+    return resolve_webhook_target(url, allow_http)[0]
+
+
+def resolve_webhook_target(url: str, allow_http: bool = False):
+    """Resolve the URL host once and validate every address it maps to.
+
+    Returns ``(problem, addresses)``: ``problem`` is None for a safe URL, else
+    (server.apiError code, placeholder values); ``addresses`` lists the
+    validated IPs in resolution order, empty when there is a problem. Delivery
+    connects to exactly these addresses (#694).
+    """
     if not url:
-        return 'url_required', {}
+        return ('url_required', {}), []
     try:
         parsed = urlparse(url)
     except Exception:
-        return 'webhook_url_unparseable', {}
+        return ('webhook_url_unparseable', {}), []
 
     scheme = (parsed.scheme or '').lower()
     if scheme not in ('http', 'https'):
-        return 'webhook_url_bad_scheme', {}
+        return ('webhook_url_bad_scheme', {}), []
     if scheme == 'http' and not allow_http:
-        return 'webhook_url_http_not_allowed', {}
+        return ('webhook_url_http_not_allowed', {}), []
 
     host = parsed.hostname
     if not host:
-        return 'webhook_url_missing_host', {}
+        return ('webhook_url_missing_host', {}), []
 
     # Always resolve and inspect every address the hostname maps to,
     # THEN decide whether the allowlist permits a private/loopback IP.
@@ -350,12 +613,13 @@ def webhook_url_problem(url: str, allow_http: bool = False):
     try:
         addrinfos = socket.getaddrinfo(host, None)
     except socket.gaierror:
-        return 'webhook_dns_failed', {'host': host}
+        return ('webhook_dns_failed', {'host': host}), []
 
     allowlist = _intranet_host_allowlist()
     host_lower = host.lower()
     allowlist_matches = bool(allowlist and allowlist.search(host_lower))
 
+    addresses = []
     for _af, _stype, _proto, _name, sockaddr in addrinfos:
         ip_str = sockaddr[0]
         try:
@@ -363,9 +627,11 @@ def webhook_url_problem(url: str, allow_http: bool = False):
         except ValueError:
             continue
         if _is_blocked_ip(ip_str) and not allowlist_matches:
-            return 'webhook_url_private_address', {'ip': ip_str}
+            return ('webhook_url_private_address', {'ip': ip_str}), []
+        if ip_str not in addresses:
+            addresses.append(ip_str)
 
-    return None
+    return None, addresses
 
 
 # ---- Signing & headers -----------------------------------------------------
@@ -487,21 +753,51 @@ def _merge_pending_update(session, webhook_id, data):
     return False
 
 
+# What recording.updated names that belongs to the owner alone: the owner's
+# notes, flags, folder and references, and settings only the owner sees.
+OWNER_ONLY_FIELDS = frozenset({
+    'notes', 'is_inbox', 'is_highlighted', 'is_archived', 'folder_id', 'deletion_exempt',
+    'prompt_variables', 'external_refs',
+})
+
+
+def _recipient_data(event_type, data):
+    """data of a recording.* event for a recipient of the recording, or None
+    when the event is the owner's alone, as a public link created or revoked
+    is. Owner-only fields are left out of fields_changed."""
+    if event_type.startswith('recording.share.'):
+        return None
+    if event_type != 'recording.updated' or 'fields_changed' not in data:
+        return data
+    return dict(data, fields_changed=[field for field in data['fields_changed'] if field not in OWNER_ONLY_FIELDS])
+
+
+def _viewer_fields(data, viewer, tag_owners):
+    """data with 'tags' in fields_changed also for a viewer whose personal
+    tags changed, or None when nothing the viewer sees changed."""
+    if 'fields_changed' not in data:
+        return data
+    fields = list(data['fields_changed'])
+    if viewer in tag_owners and 'tags' not in fields:
+        fields = sorted([*fields, 'tags'])
+    return dict(data, fields_changed=fields) if fields else None
+
+
 def _shared_targets(session, event_type, data):
     """(webhook, recipient id) for recipients of a shared recording whose
     webhook asks for shared recordings (spec W6)."""
     rid = data.get('recording_id') if isinstance(data, dict) else None
     if not event_type.startswith('recording.') or not rid:
         return []
-    from src import app as app_module
-    if not getattr(app_module, 'ENABLE_INTERNAL_SHARING', False):
+    from src.models import Recording
+    from src.services.recording_access import recipient_ids, sharing_enabled
+    if not sharing_enabled():
         return []
-    from src.models import InternalShare, Recording
+    # Recipients' webhooks hear of a recording once it is completed (spec W6)
     recording = session.get(Recording, rid)
     if recording is None or recording.status != 'COMPLETED':
         return []
-    recipients = [uid for (uid,) in session.query(InternalShare.shared_with_user_id)
-                  .filter(InternalShare.recording_id == rid)]
+    recipients = recipient_ids(rid, session)
     if not recipients:
         return []
     hooks = (session.query(Webhook)
@@ -510,28 +806,38 @@ def _shared_targets(session, event_type, data):
     return [(wh, wh.user_id) for wh in hooks if event_type in wh.event_list]
 
 
-def enqueue_event(session, user_id, event_type, data):
+def enqueue_event(session, user_id, event_type, data, tag_owners=frozenset()):
     """Write one pending delivery per subscribed webhook through ``session``
     and commit it: the owner's webhooks, and recipients' webhooks that ask for
-    shared recordings. Returns the number of deliveries written or merged."""
+    shared recordings. Returns the number of deliveries written or merged.
+    tag_owners: the users whose personal tags on the recording changed."""
     subscriptions = session.query(Webhook).filter_by(user_id=user_id, enabled=True).all()
     targets = [(w, user_id) for w in subscriptions if event_type in w.event_list]
-    if targets and isinstance(data, dict) and any(field in data for field in TITLE_FIELDS) and omit_titles():
-        # The receiver identifies the recording by recording_id.
-        data = {key: value for key, value in data.items() if key not in TITLE_FIELDS}
-    targets += _shared_targets(session, event_type, data)
+    recipient_data = _recipient_data(event_type, data) if isinstance(data, dict) else None
+    if recipient_data is not None:
+        targets += _shared_targets(session, event_type, recipient_data)
     if not targets:
         return 0
+    # Applies to every delivery of the event, the recipients' webhooks
+    # included (#745). The receiver identifies the recording by recording_id.
+    if isinstance(data, dict) and any(field in data for field in TITLE_FIELDS) and omit_titles():
+        data = {key: value for key, value in data.items() if key not in TITLE_FIELDS}
+        if recipient_data is not None:
+            recipient_data = {key: value for key, value in recipient_data.items() if key not in TITLE_FIELDS}
     event_id = str(uuid.uuid4())
     first_attempt_at = datetime.utcnow()
     created = 0
     per_user = {}
     for wh, viewer in targets:
         if viewer not in per_user:
-            viewer_data = _with_updated_at(session, event_type, data, viewer)
-            if viewer != user_id:
-                viewer_data = dict(viewer_data, owner_user_id=user_id)
-            per_user[viewer] = viewer_data
+            if viewer == user_id:
+                viewer_data = _with_updated_at(session, event_type, data, viewer)
+            else:
+                viewer_data = dict(_with_updated_at(session, event_type, recipient_data, viewer),
+                                   owner_user_id=user_id)
+            per_user[viewer] = _viewer_fields(viewer_data, viewer, tag_owners)
+        if per_user[viewer] is None:
+            continue
         if _deliver_one(session, wh, viewer, event_type, per_user[viewer], event_id, first_attempt_at):
             created += 1
     if created:
@@ -564,19 +870,20 @@ def _post_delivery(delivery: WebhookDelivery, webhook: Webhook) -> tuple:
     """
     body_bytes = (delivery.payload or '').encode('utf-8')
 
-    # Re-validate the URL at SEND time, not just at create/update. The
-    # create-time check can be defeated by DNS rebinding: register a webhook on
-    # a domain that resolves to a public IP when validated, then repoint it at
-    # 127.0.0.1 / 169.254.169.254 / an internal host before delivery. Re-running
-    # the resolve-and-block check immediately before the POST closes that window
-    # (the stored response preview is readable back via the deliveries API, so
-    # an internal target would otherwise be an exfiltration channel). A transient
-    # DNS failure is NOT treated as a block — no resolution means no connection
-    # and thus no SSRF; we let requests surface it as a normal network error.
-    # English: the reason goes into the stored delivery log, and the check
-    # below matches its text.
-    safe, reason = is_url_safe_for_webhook(webhook.url, allow_http=bool(webhook.allow_http), language='en')
-    if not safe and 'resolves to a private' in reason:
+    # Re-validate the URL at SEND time, not just at create/update, and keep
+    # the validated addresses: the POST connects to exactly those (no second,
+    # independent DNS lookup), so a domain repointed at 127.0.0.1 /
+    # 169.254.169.254 / an internal host after validation is never reached
+    # (#694). This applies to allowlisted intranet hosts too. (The stored
+    # response preview is readable back via the deliveries API, so an internal
+    # target would otherwise be an exfiltration channel.) A transient DNS
+    # failure is NOT treated as a block: no address is pinned, so the POST
+    # fails as a normal, retryable network error.
+    # English: the reason goes into the stored delivery log.
+    problem, addresses = resolve_webhook_target(webhook.url, allow_http=bool(webhook.allow_http))
+    if problem and problem[0] == 'webhook_url_private_address':
+        from src.utils.localization import translate
+        reason = translate(f'server.apiError.{problem[0]}', 'en', **problem[1])
         return None, None, f'blocked at delivery: {reason}'[:500]
 
     signature = sign_payload(webhook.secret, body_bytes)
@@ -592,13 +899,13 @@ def _post_delivery(delivery: WebhookDelivery, webhook: Webhook) -> tuple:
         'Speakr-Event': delivery.event_type,
         'Speakr-Timestamp': datetime.utcnow().isoformat() + 'Z',
     }
-    # Delivery goes through _http_post, which verifies the ACTUAL connected peer
-    # IP (not a fresh, separate DNS lookup) and aborts on a private/loopback
-    # address — closing the rebinding window left by the resolve-and-block check
-    # above. Allowlisted intranet hosts are exempt by operator choice.
+    # Delivery goes through _http_post, which connects only to the validated
+    # addresses and then verifies the ACTUAL connected peer IP before any byte
+    # of the request is sent.
     try:
         resp = _http_post(
             webhook.url,
+            pinned_ips=addresses,
             data=body_bytes,
             headers=headers,
             timeout=_delivery_timeout(),
@@ -611,9 +918,38 @@ def _post_delivery(delivery: WebhookDelivery, webhook: Webhook) -> tuple:
     except requests.RequestException as e:
         # urllib3 may surface the connect-time abort wrapped as a ConnectionError.
         msg = str(e)
-        if 'blocked address' in msg or 'peer address' in msg:
+        if 'blocked address' in msg or 'peer address' in msg or 'unvalidated address' in msg:
             return None, None, f'blocked at delivery: {msg}'[:500]
         return None, None, msg[:500]
+
+
+def refuse_without_access(delivery: WebhookDelivery, webhook: Webhook) -> bool:
+    """End a delivery as refused when it names a recording of someone else
+    that the webhook's user may no longer see. Returns True when it did.
+
+    Asked before every attempt and at a replay: a share can end while a
+    delivery waits or long after it was sent. The events of a recipient have
+    data.owner_user_id; the events of the user's own recordings do not and are
+    always sent, those of a deleted recording included. The caller commits.
+    """
+    from src.models import Recording, User
+    from src.services.recording_access import VIEW, can
+    try:
+        data = json.loads(delivery.payload).get('data') or {}
+        owner_id, recording_id = data.get('owner_user_id'), data.get('recording_id')
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if owner_id is None or recording_id is None:
+        return False
+    recording = db.session.get(Recording, recording_id)
+    user = db.session.get(User, webhook.user_id)
+    # Another owner: the id was given to a later recording
+    if recording is not None and recording.user_id == owner_id and user is not None and can(user, recording, VIEW):
+        return False
+    delivery.status = 'refused'
+    delivery.next_retry_at = None
+    delivery.error_message = 'refused: the recording is no longer shared with the user of this webhook'
+    return True
 
 
 def _is_retryable_status(status_code) -> bool:
@@ -695,6 +1031,8 @@ def run_dispatcher_pass(app=None, limit: int = 100) -> dict:
                 delivery.status = 'permanent_failure'
                 delivery.next_retry_at = None
                 continue
+            if refuse_without_access(delivery, webhook):
+                continue  # neither an attempt nor a failure of the endpoint
             if not webhook.enabled:
                 if not webhook.auto_paused:
                     # User explicitly disabled; abandon queued rows.
@@ -705,6 +1043,14 @@ def run_dispatcher_pass(app=None, limit: int = 100) -> dict:
                 # pass as a trial. Subsequent queued deliveries for the
                 # same webhook are pushed past the trial interval so
                 # we recheck them after the next trial window.
+                if trial_interval_s == 0:
+                    # Trials are switched off: the webhook stays paused
+                    # until its owner enables it, and the delivery is
+                    # looked at again later so that it does not fill
+                    # every batch.
+                    delivery.next_retry_at = now + timedelta(seconds=PAUSED_RECHECK_SECONDS)
+                    delivery.status = 'failed'
+                    continue
                 if webhook.id in trialed_this_pass:
                     delivery.next_retry_at = now + timedelta(seconds=trial_interval_s)
                     delivery.status = 'failed'
@@ -741,7 +1087,9 @@ def run_dispatcher_pass(app=None, limit: int = 100) -> dict:
                     # next trial forward by the interval.
                     delivery.next_retry_at = now + timedelta(seconds=trial_interval_s)
 
-        if attempted or trialed_this_pass:
+        # Also without an attempt: an abandoned or postponed delivery is
+        # stored, or it would be read again on every pass.
+        if due:
             db.session.commit()
         return {'attempted': attempted, **outcomes}
 

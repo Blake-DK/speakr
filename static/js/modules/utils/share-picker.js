@@ -98,11 +98,32 @@ export function summarizeBatchResults(results) {
 }
 
 /**
+ * Whether the signed-in user may create public links now (#685): public
+ * sharing is on and the user has the permission. Anything but a clear yes
+ * from the server counts as no, so the dialog never offers a link the server
+ * refuses.
+ */
+export async function fetchPublicSharing(fetchFn) {
+    const denied = { links: false, attachments: false };
+    try {
+        const response = await fetchFn('/api/permissions/can-share-publicly');
+        if (!response.ok) return denied;
+        const data = await response.json();
+        if (data.can_share_publicly !== true) return denied;
+        return { links: true, attachments: data.can_share_attachments === true };
+    } catch (_) {
+        return denied;
+    }
+}
+
+/**
  * Whether a permission can be switched on for an existing share: it is already
- * on, or the person changing it holds that permission.
+ * on, or the person changing it holds that permission. The owner of the
+ * recording only turns off what someone else granted (permissions_lower_only).
  */
 export function canGrantPermission(current, ceiling, flag) {
-    return Boolean((current && current[flag]) || (ceiling && ceiling[flag]));
+    if (current && current[flag]) return true;
+    return Boolean(ceiling && ceiling[flag]) && !(current && current.permissions_lower_only);
 }
 
 /** The flags that differ between a share and its edited copy, or null. */

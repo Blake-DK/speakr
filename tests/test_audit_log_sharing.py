@@ -21,7 +21,7 @@ from tests.audit_log_support import (  # noqa: E402
     anonymous_client, api_token, app, audit, bearer, client_for, db, make_recording, make_user,
     max_id, names, remove_users, reset_audit_settings, rows_after, set_setting,
 )
-from src.models import AuditEvent, InternalShare, Recording, Share, ShareAuditLog, SystemSetting  # noqa: E402
+from src.models import InternalShare, Recording, Share, ShareAuditLog, SystemSetting  # noqa: E402
 from src.services.audit_import import copy_share_audit_log  # noqa: E402
 
 app.config['WTF_CSRF_ENABLED'] = False
@@ -180,9 +180,9 @@ def test_public_link_lifecycle_never_records_the_public_id(created):
     in_tx = [r for r in rows if r.event != 'share.public.opened']
     assert names(in_tx) == ['share.public.created', 'share.public.changed', 'share.public.changed',
                             'share.public.revoked']
-    assert in_tx[0].details == {'share_id': share_id, 'share_summary': True, 'share_notes': False, 'expires': False}
-    assert in_tx[1].details == {'share_id': share_id, 'share_summary': False, 'share_notes': False, 'expires': False}
-    assert in_tx[2].details == {'share_id': share_id, 'share_summary': False, 'share_notes': True, 'expires': False}
+    assert in_tx[0].details == {'share_id': share_id, 'share_summary': True, 'share_notes': False, 'share_attachments': False, 'expires': False}
+    assert in_tx[1].details == {'share_id': share_id, 'share_summary': False, 'share_notes': False, 'share_attachments': False, 'expires': False}
+    assert in_tx[2].details == {'share_id': share_id, 'share_summary': False, 'share_notes': True, 'share_attachments': False, 'expires': False}
     assert in_tx[3].details == {'share_id': share_id}
     assert all(r.recording_id == recording.id and r.recording_owner_id == owner.id for r in rows)
     opened = [r for r in rows if r.event == 'share.public.opened']
@@ -279,9 +279,6 @@ def test_the_copy_keeps_the_values_and_runs_twice_without_duplicates(created):
 
 
 def test_the_copy_is_registered_once_in_the_ledger():
-    source = (ROOT / 'src' / 'init_db.py').read_text(encoding='utf-8')
-    assert "run_once(engine, '0009_copy_share_audit_log_to_audit_event'" in source
-    assert source.count("'0009_") == 1
     with app.app_context():
         assert db.session.execute(text(
             "SELECT COUNT(*) FROM schema_migrations WHERE migration_id = "
@@ -293,6 +290,7 @@ sqlite_only = pytest.mark.skipif(
     reason='boots three processes on a database file of its own')
 
 
+@pytest.mark.slow
 @sqlite_only
 def test_three_concurrent_boots_copy_every_row_once(tmp_path):
     """Three processes run initialize_database() at the same time on a

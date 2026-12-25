@@ -13,9 +13,18 @@ src/services/transcription/
 ├── exceptions.py        # Custom exceptions
 └── connectors/
     ├── __init__.py
-    ├── openai_whisper.py    # OpenAI Whisper connector
-    ├── openai_transcribe.py # OpenAI GPT-4o transcribe connector
-    └── asr_endpoint.py      # Self-hosted ASR connector
+    ├── openai_whisper.py              # OpenAI Whisper connector
+    ├── openai_transcribe.py           # OpenAI GPT-4o transcribe connector
+    ├── azure_openai_transcribe.py     # Azure OpenAI transcribe connector
+    ├── mistral.py                     # Mistral Voxtral connector
+    ├── vibevoice.py                   # VibeVoice ASR connector
+    ├── alibaba_funasr.py              # Alibaba FunASR connector
+    ├── mossland.py                    # Mossland connector
+    ├── assemblyai.py                  # AssemblyAI connector
+    ├── tencent_asr.py                 # Tencent Cloud ASR connector
+    ├── openasr.py                     # OpenASR connector
+    ├── audiocpp.py                    # audio.cpp connector
+    └── asr_endpoint.py                # Self-hosted ASR connector
 ```
 
 ## Base Classes
@@ -32,9 +41,13 @@ class TranscriptionCapability(Enum):
     CHUNKING = auto()              # Automatic file chunking for large files
     TIMESTAMPS = auto()            # Word/segment timestamps
     LANGUAGE_DETECTION = auto()    # Auto language detection
+    LANGUAGE_SELECTION = auto()    # Accepts an explicit language (request.language)
     KNOWN_SPEAKERS = auto()        # Support for known speaker references
     SPEAKER_EMBEDDINGS = auto()    # Return speaker embeddings
     SPEAKER_COUNT_CONTROL = auto() # Support for min/max speaker count
+    EXACT_SPEAKER_COUNT = auto()   # Accepts exactly-N speakers only (no range)
+    HOTWORDS = auto()              # Hotword/keyword biasing (or prompt-based equivalent)
+    INITIAL_PROMPT = auto()        # Free-text initial prompt / context hint
     STREAMING = auto()             # Real-time streaming transcription
 ```
 
@@ -44,7 +57,7 @@ Provider-specific constraints and requirements:
 
 ```python
 from dataclasses import dataclass
-from typing import Optional, FrozenSet
+from typing import Callable, Dict, FrozenSet, List, Optional
 
 @dataclass
 class ConnectorSpecifications:
@@ -63,6 +76,7 @@ class ConnectorSpecifications:
     # Audio format support
     supported_codecs: Optional[FrozenSet[str]] = None    # Override defaults
     unsupported_codecs: Optional[FrozenSet[str]] = None  # Exclude from defaults
+    preserve_original_audio: bool = False  # Provider accepts the original audio; do not transcode it
 ```
 
 ### Request/Response Types
@@ -79,12 +93,23 @@ class TranscriptionRequest:
     diarize: bool = False
     min_speakers: Optional[int] = None
     max_speakers: Optional[int] = None
+    known_speaker_names: Optional[List[str]] = None
+    known_speaker_references: Optional[Dict[str, Any]] = None
 
     # Advanced options
     prompt: Optional[str] = None          # Initial prompt for context/guidance
     hotwords: Optional[str] = None        # Comma-separated words to bias recognition
     temperature: Optional[float] = None
+    model: Optional[str] = None           # Per-request model override, where supported
     extra_options: Dict[str, Any] = field(default_factory=dict)
+
+    # Submit-and-poll hooks, set by the processing job; None outside one
+    provider_task: Optional[Dict[str, Any]] = None
+    save_provider_task: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None
+    task_key: Optional[str] = None
+    report_progress: Optional[Callable[[int, int], None]] = None
+    report_stage: Optional[Callable[[Optional[str]], None]] = None
+    should_cancel: Optional[Callable[[], bool]] = None
 
 
 @dataclass
@@ -95,6 +120,7 @@ class TranscriptionSegment:
     end_time: Optional[float] = None
     confidence: Optional[float] = None
     words: Optional[List[Dict[str, Any]]] = None
+    identified_speaker: Optional[str] = None  # Enrolled identity, independent of the chunk-local label
 
 
 @dataclass
@@ -108,6 +134,7 @@ class TranscriptionResponse:
     provider: str = ""
     model: str = ""
     raw_response: Optional[Dict[str, Any]] = None
+    speaker_embeddings_space_id: Optional[int] = None  # Set by the worker for local vectors
 ```
 
 ## Creating a Custom Connector
@@ -448,6 +475,7 @@ CAPABILITIES: Set[TranscriptionCapability] = {
     TranscriptionCapability.DIARIZATION,      # If you support speaker labels
     TranscriptionCapability.TIMESTAMPS,        # If you return timing info
     TranscriptionCapability.LANGUAGE_DETECTION,# If you can detect language
+    TranscriptionCapability.LANGUAGE_SELECTION,# If you send request.language to the provider
     TranscriptionCapability.SPEAKER_COUNT_CONTROL, # If you support min/max speakers
 }
 ```

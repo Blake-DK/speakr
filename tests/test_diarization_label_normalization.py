@@ -14,7 +14,6 @@ import json
 import os
 import sys
 import time
-import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -23,11 +22,9 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app import app, db
-from src.models import Recording, User
+from src.models import Recording
 import src.tasks.processing as proc
-from src.services.transcription.base import (
-    ConnectorSpecifications, TranscriptionResponse, TranscriptionSegment,
-)
+from src.services.transcription.base import TranscriptionResponse, TranscriptionSegment
 from src.utils.speaker_labels import diarization_label_map, is_generic_speaker_label, raw_label_scheme
 
 
@@ -131,8 +128,7 @@ def _response(labels, **fields):
                                  segments=segments, **fields)
 
 
-def _stored_speakers(response):
-    return [segment['speaker'] for segment in json.loads(response.to_storage_format())]
+from tests.diarization_support import _FakeConnector, recording, _ingest, _stored, _chunks, _stored_speakers, _incognito  # noqa: F401  (fixture)
 
 
 def test_segments_speakers_embeddings_and_text_agree_after_storage():
@@ -320,77 +316,16 @@ def test_openasr_labels_and_embeddings_stay_in_step():
 # The paths that store a result
 # ---------------------------------------------------------------------------
 
-class _FakeConnector:
-    """Returns a prepared response per call and records the requests."""
-    PROVIDER_NAME = 'label-test'
-    SUPPORTS_TASK_RESUME = False
-    specifications = ConnectorSpecifications()
-    supports_diarization = True
-    default_diarize = True
-    model = 'label-test-model'
-
-    def __init__(self, *responses):
-        self.responses = list(responses)
-        self.requests = []
-
-    def supports(self, capability):
-        return False
-
-    def transcribe(self, request):
-        self.requests.append(SimpleNamespace(known_speaker_names=request.known_speaker_names,
-                                             known_speaker_references=request.known_speaker_references))
-        return self.responses.pop(0)
 
 
 def _letters_response(labels=('A', 'B', 'A'), embeddings=None):
     return _response(list(labels), speakers=sorted(set(labels)), speaker_embeddings=embeddings)
 
 
-@pytest.fixture
-def recording():
-    with app.app_context():
-        suffix = uuid.uuid4().hex[:8]
-        user = User(username=f'dln_{suffix}', email=f'dln_{suffix}@local.test', password='x')
-        db.session.add(user)
-        db.session.commit()
-        rec = Recording(user_id=user.id, title='labels', original_filename='labels.mp3',
-                        audio_path='local://labels.mp3', status='PENDING')
-        db.session.add(rec)
-        db.session.commit()
-        path = os.path.join(app.config['UPLOAD_FOLDER'], f'dln_{rec.id}.mp3')
-        with open(path, 'wb') as handle:
-            handle.write(b'\x00' * 1024)
-        yield SimpleNamespace(id=rec.id, path=path)
-        if os.path.exists(path):
-            os.remove(path)
 
 
-def _ingest(recording, connector, needs_chunking=False, task=None):
-    converted = MagicMock()
-    converted.was_converted = False
-    with patch('src.services.transcription.get_connector', return_value=connector), \
-         patch.object(proc, 'is_video_file', return_value=False), \
-         patch.object(proc, 'convert_if_needed', return_value=converted), \
-         patch.object(proc, 'client', MagicMock()), \
-         patch.object(proc, 'ENABLE_INQUIRE_MODE', False), \
-         patch.object(proc, 'generate_title_task'), \
-         patch.object(proc, 'generate_summary_only_task'), \
-         patch.object(proc, 'chunking_service') as chunker:
-        chunker.needs_chunking.return_value = needs_chunking
-        chunker.get_audio_duration.return_value = 120.0
-        if task is not None:
-            return task(chunker)
-        return proc.transcribe_with_connector(
-            app.app_context(), recording.id, recording.path, 'labels.mp3', time.time(), mime_type='audio/mpeg')
 
 
-def _stored(recording_id):
-    db.session.expire_all()
-    rec = db.session.get(Recording, recording_id)
-    embeddings = rec.speaker_embeddings
-    if isinstance(embeddings, str):
-        embeddings = json.loads(embeddings)
-    return [s['speaker'] for s in json.loads(rec.transcription)], embeddings
 
 
 def test_upload_stores_normalized_labels_and_embedding_keys(recording):
@@ -414,7 +349,7 @@ def test_reprocessing_stores_normalized_labels(recording):
         with patch('src.services.transcription.get_connector', return_value=connector), \
              patch.object(proc, 'is_video_file', return_value=False), \
              patch.object(proc, 'convert_if_needed', return_value=MagicMock(was_converted=False)), \
-             patch.object(proc, 'client', MagicMock()), \
+             patch.object(proc.llm_config, 'is_configured', return_value=True), \
              patch.object(proc, 'ENABLE_INQUIRE_MODE', False), \
              patch.object(proc, 'generate_title_task'), \
              patch.object(proc, 'generate_summary_only_task'), \
@@ -428,14 +363,6 @@ def test_reprocessing_stores_normalized_labels(recording):
         assert embeddings == {'SPEAKER_00': [0.1], 'SPEAKER_01': [0.3]}
 
 
-def _chunks(tmp_path, count):
-    chunks = []
-    for index in range(count):
-        path = tmp_path / f'chunk{index}.mp3'
-        path.write_bytes(b'chunk audio %d' % index)
-        chunks.append({'index': index, 'path': str(path), 'filename': path.name, 'size_mb': 0.1,
-                       'start_time': index * 10.0, 'end_time': (index + 1) * 10.0, 'duration': 10.0})
-    return chunks
 
 
 def test_chunked_file_is_merged_with_normalized_labels(recording, tmp_path, monkeypatch):
@@ -475,23 +402,65 @@ def test_chunk_merge_returns_normalized_text_and_speakers(tmp_path, monkeypatch)
     assert merged.text == '[SPEAKER_01]: turn 0\n[SPEAKER_02]: turn 1\n[SPEAKER_03]: turn 0'
     assert [s['speaker'] for s in json.loads(merged.to_storage_format())] == [
         'SPEAKER_01', 'SPEAKER_02', 'SPEAKER_03']
+    assert merged.speaker_embeddings is None
 
 
-def _incognito(tmp_path, connector, needs_chunking=False, chunker=None):
-    upload = tmp_path / 'visit.mp3'
-    upload.write_bytes(b'\x00' * 2048)
-    registry = SimpleNamespace(get_active_connector=lambda: connector)
-    from src.utils.audio_conversion import ConversionResult
-    same = ConversionResult(output_path=str(upload), mime_type='audio/mpeg', was_converted=False,
-                            was_compressed=False, original_size=1, final_size=1,
-                            original_codec='mp3', final_codec='mp3')
-    with app.app_context(), \
-         patch('src.services.transcription.get_registry', return_value=registry), \
-         patch.object(proc, 'convert_if_needed', return_value=same), \
-         patch.object(proc, 'client', None), \
-         patch.object(proc, 'chunking_service', chunker or MagicMock()) as service:
-        service.needs_chunking.return_value = needs_chunking
-        return proc.transcribe_incognito(str(upload), 'visit.mp3', language='en')
+def _merge_voices(tmp_path, *embeddings):
+    connector = _FakeConnector(*(_letters_response(tuple(chunk), chunk) for chunk in embeddings))
+    # The turns of these responses are one second long: the speech gate of
+    # the match is lowered, and the calibration of the shared database is left out.
+    with app.app_context(), patch.object(proc, 'chunking_service') as chunker, \
+         patch('src.audio_chunking.extract_speaker_samples', return_value={}), \
+         patch('src.services.voice_profiles.MIN_SPEECH_SECONDS', 0.5), \
+         patch('src.services.voice_profiles.calibrated_threshold', return_value=None), \
+         patch.object(proc.time, 'sleep'):
+        chunker.create_chunks.return_value = _chunks(tmp_path, len(embeddings))
+        return proc.transcribe_chunks_with_connector(
+            connector, str(tmp_path / 'long.mp3'), 'long.mp3', 'audio/mpeg', 'en', diarize=True)
+
+
+def test_chunk_voice_match_handles_swapped_labels_and_a_new_voice(tmp_path):
+    merged = _merge_voices(tmp_path, {'A': [2, 0, 0], 'B': [0, 1, 0]},
+                          {'A': [0, 3, 0], 'B': [4, 0, 0], 'C': [0, 0, 1]})
+    expected = ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_01', 'SPEAKER_00', 'SPEAKER_02']
+    assert _stored_speakers(merged) == expected
+    assert [line.split(']')[0][1:] for line in merged.text.splitlines()] == expected
+    assert [s.start_time for s in merged.segments] == [0, 1, 10, 11, 12]
+    assert merged.speakers == ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02']
+    assert merged.speaker_embeddings == {
+        'SPEAKER_00': [1, 0, 0], 'SPEAKER_01': [0, 1, 0], 'SPEAKER_02': [0, 0, 1]}
+
+
+def test_chunk_voice_match_uses_each_prior_label_once_and_averages_unit_vectors(tmp_path):
+    merged = _merge_voices(tmp_path, {'A': [10, 0]}, {'A': [1, 0.5], 'B': [4, 1]})
+    assert _stored_speakers(merged) == ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_00']
+    assert merged.speaker_embeddings['SPEAKER_00'] == pytest.approx([0.992508, 0.122183], abs=1e-6)
+
+
+def test_chunk_voice_match_rejects_a_close_runner_up(tmp_path):
+    merged = _merge_voices(tmp_path, {'A': [1, 0], 'B': [0, 1]}, {'A': [1, 1]})
+    assert _stored_speakers(merged) == ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02']
+
+
+def test_chunk_voice_match_ignores_metadata_only_labels():
+    first = {'segments': [{'speaker': 'SPEAKER_00', 'text': 'one'}],
+             'speaker_embeddings': {'SPEAKER_00': [1, 0]}}
+    later = {'segments': [{'speaker': 'SPEAKER_01', 'text': 'two'}], 'start_time': 10,
+             'speakers': ['SPEAKER_00', 'SPEAKER_01'],
+             'speaker_embeddings': {'SPEAKER_00': [1, 0], 'SPEAKER_01': [4, 1]}}
+    _, segments, labels = proc.merge_diarized_chunks([later, first])
+    assert labels == ['SPEAKER_00']
+    assert [s.speaker for s in segments] == ['SPEAKER_00', 'SPEAKER_00']
+
+
+@pytest.mark.parametrize('bad', [None, [], [0, 0], [float('nan'), 1], [float('inf'), 0],
+                                 [1, 0, 0], '1', [[1, 0]], ['bad', 0]])
+def test_bad_chunk_vector_leaves_a_gap_in_voice_data_only(tmp_path, bad):
+    merged = _merge_voices(tmp_path, {'A': [1, 0]}, {'A': bad}, {'A': [1, 0]})
+    assert _stored_speakers(merged) == ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_00']
+    assert merged.speaker_embeddings == {'SPEAKER_00': [1, 0]}
+
+
 
 
 def test_incognito_result_carries_normalized_labels(tmp_path):

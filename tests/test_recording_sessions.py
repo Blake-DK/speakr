@@ -29,6 +29,8 @@ from src.app import app, db
 from src.models import User, Recording, RecordingSession
 
 
+from tests.support import login_clearing as _login
+
 app.config["WTF_CSRF_ENABLED"] = False
 
 
@@ -42,28 +44,6 @@ def _setup_user(prefix):
     db.session.add(user)
     db.session.commit()
     return user
-
-
-def _login(client, user):
-    """Swap the test_client session to a given user.
-
-    Tests that switch users between requests need to invalidate
-    Flask-Login's per-request cache on ``g``, which leaks across
-    test_client calls when the outer test wraps in ``with
-    app.app_context()`` (the cache is bound to the app context, not the
-    request context). Pop ``_login_user`` so the next request re-runs
-    the user_loader against the freshly-written session.
-    """
-    from flask import g
-    with client.session_transaction() as sess:
-        sess.clear()
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    try:
-        g.pop("_login_user", None)
-    except RuntimeError:
-        # Outside of an app context; not in a switching scenario.
-        pass
 
 
 def _make_tmp_upload_folder():
@@ -319,6 +299,8 @@ def test_finalize_rejects_finalizing_into_other_users_personal_folder():
     upload_folder = _make_tmp_upload_folder()
     with app.app_context():
         app.config["UPLOAD_FOLDER"] = upload_folder
+        from src.models import SystemSetting
+        SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
         victim = _setup_user("sess_idor_victim")
         attacker = _setup_user("sess_idor_attacker")
         victim_folder = Folder(name="victim-private", user_id=victim.id)
@@ -374,6 +356,8 @@ def test_finalize_returns_404_for_nonexistent_folder():
     upload_folder = _make_tmp_upload_folder()
     with app.app_context():
         app.config["UPLOAD_FOLDER"] = upload_folder
+        from src.models import SystemSetting
+        SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
         user = _setup_user("sess_bad_folder")
         client = app.test_client()
         _login(client, user)
@@ -593,17 +577,3 @@ def teardown_module(module):
                 db.session.delete(s)
             db.session.delete(u)
         db.session.commit()
-
-
-if __name__ == "__main__":
-    test_create_session_returns_session_id_and_makes_dir()
-    test_create_session_rejects_unsupported_mime_type()
-    test_chunk_upload_in_order_succeeds_and_advances_counter()
-    test_chunk_upload_out_of_order_returns_409_with_expected_index()
-    test_chunk_upload_rejects_empty_body()
-    test_finalize_creates_recording_and_enqueues_stitch_job()
-    test_finalize_rejects_when_no_chunks()
-    test_abort_removes_session_dir()
-    test_ownership_enforced_other_user_gets_404()
-    test_cleanup_auto_finalizes_with_chunks_expires_empty_and_rekicks_stalled()
-    print("All recording-session tests passed.")

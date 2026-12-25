@@ -4,20 +4,12 @@ Application configuration and initialization.
 
 import os
 import sys
-import httpx
-from openai import OpenAI
 
 from src.audio_chunking import AudioChunkingService
+from src.config import settings_spec
 from src.config.version import get_version
+from src.utils.secret_env import secret_file_errors, secret_from_env
 
-# Configuration from environment
-TEXT_MODEL_API_KEY = os.environ.get("TEXT_MODEL_API_KEY")
-TEXT_MODEL_BASE_URL = os.environ.get("TEXT_MODEL_BASE_URL", "https://openrouter.ai/api/v1")
-if TEXT_MODEL_BASE_URL:
-    TEXT_MODEL_BASE_URL = TEXT_MODEL_BASE_URL.split('#')[0].strip()
-TEXT_MODEL_NAME = os.environ.get("TEXT_MODEL_NAME", "openai/gpt-3.5-turbo")
-
-transcription_api_key = os.environ.get("TRANSCRIPTION_API_KEY", "")
 transcription_base_url = os.environ.get("TRANSCRIPTION_BASE_URL", "")
 if transcription_base_url:
     transcription_base_url = transcription_base_url.split('#')[0].strip()
@@ -84,7 +76,7 @@ else:
 ASR_ENABLE_CHUNKING = os.environ.get('ASR_ENABLE_CHUNKING', 'false').lower() == 'true'
 ASR_MAX_DURATION_SECONDS = int(os.environ.get('ASR_MAX_DURATION_SECONDS', '7200'))  # 2 hours default
 
-ENABLE_CHUNKING = os.environ.get('ENABLE_CHUNKING', 'true').lower() == 'true'
+ENABLE_CHUNKING = settings_spec.ENABLE_CHUNKING.read()
 CHUNK_SIZE_MB = int(os.environ.get('CHUNK_SIZE_MB', '20'))
 CHUNK_OVERLAP_SECONDS = int(os.environ.get('CHUNK_OVERLAP_SECONDS', '3'))
 
@@ -109,9 +101,9 @@ if S3_ENDPOINT_URL and not S3_ENDPOINT_URL.startswith(('http://', 'https://')):
 S3_INTRANET_ENDPOINT_URL = os.environ.get('S3_INTRANET_ENDPOINT_URL', '').strip() or None
 if S3_INTRANET_ENDPOINT_URL and not S3_INTRANET_ENDPOINT_URL.startswith(('http://', 'https://')):
     S3_INTRANET_ENDPOINT_URL = f'https://{S3_INTRANET_ENDPOINT_URL}'
-S3_ACCESS_KEY_ID = os.environ.get('S3_ACCESS_KEY_ID', '').strip() or None
-S3_SECRET_ACCESS_KEY = os.environ.get('S3_SECRET_ACCESS_KEY', '').strip() or None
-S3_SESSION_TOKEN = os.environ.get('S3_SESSION_TOKEN', '').strip() or None
+S3_ACCESS_KEY_ID = secret_from_env('S3_ACCESS_KEY_ID').strip() or None
+S3_SECRET_ACCESS_KEY = secret_from_env('S3_SECRET_ACCESS_KEY').strip() or None
+S3_SESSION_TOKEN = secret_from_env('S3_SESSION_TOKEN').strip() or None
 S3_USE_PATH_STYLE = os.environ.get('S3_USE_PATH_STYLE', 'false').lower() == 'true'
 S3_VERIFY_SSL = os.environ.get('S3_VERIFY_SSL', 'true').lower() == 'true'
 S3_PRESIGN_TTL_SECONDS = int(os.environ.get('S3_PRESIGN_TTL_SECONDS', '900'))
@@ -127,7 +119,7 @@ AUDIO_UNSUPPORTED_CODECS = {c.strip().lower() for c in _unsupported_codecs_str.s
 SMTP_HOST = os.environ.get('SMTP_HOST', '')
 SMTP_PORT = int(os.environ.get('SMTP_PORT', '587'))
 SMTP_USERNAME = os.environ.get('SMTP_USERNAME', '')
-SMTP_PASSWORD = os.environ.get('SMTP_PASSWORD', '')
+SMTP_PASSWORD = secret_from_env('SMTP_PASSWORD')
 SMTP_USE_TLS = os.environ.get('SMTP_USE_TLS', 'true').lower() == 'true'
 SMTP_USE_SSL = os.environ.get('SMTP_USE_SSL', 'false').lower() == 'true'
 SMTP_FROM_ADDRESS = os.environ.get('SMTP_FROM_ADDRESS', 'noreply@yourdomain.com')
@@ -142,24 +134,27 @@ chunking_service = AudioChunkingService(CHUNK_SIZE_MB, CHUNK_OVERLAP_SECONDS)
 
 def initialize_config(app):
     """Initialize application configuration."""
-    app_headers = {
-        "HTTP-Referer": "https://github.com/murtaza-nasir/speakr",
-        "X-Title": "Speakr - AI Audio Transcription",
-        "User-Agent": "Speakr/1.0 (https://github.com/murtaza-nasir/speakr)"
-    }
+    # A NAME_FILE variable that is in use and gives no secret (file missing,
+    # unreadable, not UTF-8, or without a value) stops the start here, like
+    # the other configuration errors below. The message names the variable
+    # only: the path and the file content can hold part of a credential.
+    secret_errors = secret_file_errors()
+    if secret_errors:
+        for message in secret_errors:
+            app.logger.error(f"ERROR: {message}")
+        sys.exit(1)
 
-    http_client_no_proxy = httpx.Client(verify=True, headers=app_headers)
-
-    client = None
     try:
-        from src.services.llm import llm_timeout, LLM_MAX_RETRIES, TEXT_MODEL_CONFIGURED
-        if not TEXT_MODEL_CONFIGURED:
-            raise RuntimeError("no text model configured (set TEXT_MODEL_BASE_URL, and TEXT_MODEL_API_KEY for a hosted service)")
-        api_key = TEXT_MODEL_API_KEY or "not-needed"
-        client = OpenAI(api_key=api_key, base_url=TEXT_MODEL_BASE_URL, http_client=http_client_no_proxy, timeout=llm_timeout, max_retries=LLM_MAX_RETRIES)
-        app.logger.info(f"LLM client initialized: {TEXT_MODEL_BASE_URL} / {TEXT_MODEL_NAME}")
+        from src.services import llm_config
+        # This runs at import time, outside a Flask app context, so the
+        # saved configuration can only be read inside one.
+        with app.app_context():
+            config = llm_config.resolve_config('text', reveal_key=True)
+            if not config['configured']:
+                raise RuntimeError("no text model configured (set TEXT_MODEL_BASE_URL, and TEXT_MODEL_API_KEY for a hosted service)")
+            app.logger.info(f"LLM configured: {config['base_url']} / {config['model_name']}")
     except Exception as e:
-        app.logger.error(f"Failed to initialize LLM client: {e}")
+        app.logger.error(f"Failed to read the LLM configuration: {e}")
 
     # Use module-level chunking_service (already created above)
     version = get_version()
@@ -171,7 +166,7 @@ def initialize_config(app):
         try:
             from src.services.transcription import get_registry
             registry = get_registry()
-            connector = registry.initialize_from_env()
+            connector = registry.initialize_from_env(log_failure=False)
             connector_name = registry.get_active_connector_name()
             capabilities = [c.name for c in connector.get_capabilities()]
             app.logger.info(f"Transcription connector initialized: {connector_name}")
@@ -187,36 +182,96 @@ def initialize_config(app):
                 app.logger.info("Speaker diarization: ENABLED")
 
         except Exception as e:
-            app.logger.error(f"Failed to initialize transcription connector: {e}")
-            app.logger.error("Falling back to legacy transcription configuration validation")
-            # Fall through to legacy validation
-            _validate_legacy_transcription_config(app)
+            _report_environment_without_connector(app, str(e))
     else:
         # Legacy configuration validation
-        _validate_legacy_transcription_config(app)
+        cause = _validate_legacy_transcription_config(app)
+        if cause:
+            _report_environment_without_connector(app, cause)
 
-    return client, chunking_service, version
+    return chunking_service, version
+
+
+# The one error line of a start without any transcription connector.
+NO_DEFAULT_TRANSCRIPTION_MODEL = (
+    "No default transcription model is configured. Add one in Admin > System settings > "
+    "Transcription models and mark it as default, or set TRANSCRIPTION_API_KEY "
+    "(ASR_BASE_URL for a self-hosted service) in .env. Recordings without a chosen "
+    "model cannot be transcribed until then."
+)
+
+
+def _report_environment_without_connector(app, cause):
+    """Log what recordings use when the environment configures no connector.
+
+    The start continues in every case, so that an administrator can add or
+    correct a transcription model in System settings:
+
+    - a default model saved in System settings is used (one info line);
+    - a saved default that cannot be built is one error line that names it;
+    - with no saved default, one error line says that no transcription
+      model is configured.
+
+    ``cause`` is the reason the environment gave no connector. A NAME_FILE
+    secret file that gives no secret is a different error and still stops
+    the start.
+    """
+    secret_errors = secret_file_errors(('TRANSCRIPTION_API_KEY', 'ASR_API_KEY'))
+    if secret_errors:
+        for message in secret_errors:
+            app.logger.error(f"ERROR: {message}")
+        sys.exit(1)
+
+    from src.services import asr_config
+    try:
+        with app.app_context():
+            # Built exactly as a job builds it, without a request to the provider.
+            connector = asr_config.default_connector()
+    except asr_config.ASRProfileUnavailable as error:
+        app.logger.error(f"{error} The environment configures no transcription service ({cause}).")
+        return
+    except Exception as error:
+        app.logger.error(f"{NO_DEFAULT_TRANSCRIPTION_MODEL} The saved transcription models "
+                         f"could not be read ({error}). Environment: {cause}")
+        return
+    if connector is not None:
+        app.logger.info("The environment configures no transcription service "
+                        f"({cause}). The default transcription model saved in System settings is used.")
+        return
+    app.logger.error(f"{NO_DEFAULT_TRANSCRIPTION_MODEL} Environment: {cause}")
 
 
 def _validate_legacy_transcription_config(app):
-    """Validate legacy transcription configuration (backwards compatibility)."""
+    """Validate legacy transcription configuration (backwards compatibility).
+
+    Returns None for a usable configuration, else the reason as text: the
+    caller reports it and the start continues. Only a
+    TRANSCRIPTION_API_KEY_FILE that gives no key stops the start.
+    """
     if USE_ASR_ENDPOINT:
         if not ASR_BASE_URL:
-            app.logger.error("ERROR: ASR enabled but ASR_BASE_URL not configured!")
-            sys.exit(1)
+            return "USE_ASR_ENDPOINT is true and ASR_BASE_URL is not set"
         app.logger.info(f"Using ASR endpoint: {ASR_BASE_URL}")
     else:
-        if not transcription_base_url or not transcription_api_key:
-            app.logger.error("ERROR: No transcription service configured!")
+        from src.services.transcription.exceptions import ConfigurationError
+        from src.services.transcription.registry import transcription_api_key_from_env
+        try:
+            api_key = transcription_api_key_from_env()
+        except ConfigurationError as e:
+            # TRANSCRIPTION_API_KEY_FILE gives no key: a configuration error
+            # with the usual exit, not a traceback.
+            app.logger.error(f"ERROR: {e}")
             sys.exit(1)
+        if not transcription_base_url or not api_key:
+            return "TRANSCRIPTION_BASE_URL or TRANSCRIPTION_API_KEY is not set"
         app.logger.info(f"Using Whisper API: {transcription_base_url}")
+    return None
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "VIDEO_PASSTHROUGH_ASR": ("video_passthrough_asr", "VIDEO_PASSTHROUGH_ASR", False),
-    "ENABLE_EMAIL_VERIFICATION": ("enable_email_verification", "ENABLE_EMAIL_VERIFICATION", False),
-    "REQUIRE_EMAIL_VERIFICATION": ("require_email_verification", "REQUIRE_EMAIL_VERIFICATION", False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_EMAIL_VERIFICATION',
+    'REQUIRE_EMAIL_VERIFICATION',
+)

@@ -101,6 +101,7 @@ describe('IndexedDB transaction lifetime', () => {
     let store;
     let storeFailedUpload;
     let updateRetryCount;
+    let markQuotaBlocked;
 
     const inactiveError = (op) => new DOMException(
         `Failed to execute '${op}' on 'IDBObjectStore': The transaction has finished.`,
@@ -178,7 +179,7 @@ describe('IndexedDB transaction lifetime', () => {
                 return request;
             }),
         };
-        ({ storeFailedUpload, updateRetryCount } = await import('./failed-uploads.js'));
+        ({ storeFailedUpload, updateRetryCount, markQuotaBlocked } = await import('./failed-uploads.js'));
     });
 
     afterEach(() => {
@@ -229,6 +230,59 @@ describe('IndexedDB transaction lifetime', () => {
         await expect(storeFailedUpload({ file, clientId: 'c', notes: 'n', incognito: true })).rejects.toThrow();
         expect(arrayBuffer).not.toHaveBeenCalled();
         expect(store.size).toBe(0);
+    });
+
+    it('storeFailedUpload keeps what ties the record to its recording and account (#650)', async () => {
+        const file = { name: 'recording.webm', size: 64, type: 'audio/webm', arrayBuffer: async () => new ArrayBuffer(4) };
+        const id = await storeFailedUpload({
+            file,
+            clientId: 'client-650',
+            fromRecorder: true,
+            recordingSessionStartTime: '2026-11-20T10:00:00.000Z',
+            serverSessionId: 'sess-1',
+            folderId: 7,
+            duration: 12.5,
+            ownerId: 3,
+            source: 'offline',
+            recordingMode: 'both',
+        });
+        expect(store.get(id)).toMatchObject({
+            clientId: 'client-650',
+            fromRecorder: true,
+            recordingSessionStartTime: '2026-11-20T10:00:00.000Z',
+            serverSessionId: 'sess-1',
+            folderId: 7,
+            duration: 12.5,
+            ownerId: '3',
+            source: 'offline',
+            recordingMode: 'both',
+            retryCount: 0,
+        });
+    });
+
+    it('storeFailedUpload stores the ties as empty for an upload of a file from disk', async () => {
+        const file = { name: 'talk.mp3', size: 64, type: 'audio/mpeg', arrayBuffer: async () => new ArrayBuffer(4) };
+        const id = await storeFailedUpload({ file, clientId: 'c' });
+        expect(store.get(id)).toMatchObject({
+            fromRecorder: false, recordingSessionStartTime: null, serverSessionId: null, recordingMode: null,
+            folderId: null, duration: null, ownerId: null, source: null,
+        });
+    });
+
+    it('markQuotaBlocked keeps the retry count, and a later retry count clears the mark (#744)', async () => {
+        const file = { name: 'r.webm', size: 10, type: 'audio/webm', arrayBuffer: async () => new ArrayBuffer(4) };
+        const id = await storeFailedUpload({ file, clientId: 'q', retryCount: 1 });
+        await markQuotaBlocked(id, { used: 9, quota: 10, file: 3 }, 'full');
+        expect(store.get(id)).toMatchObject({
+            retryCount: 1, reason: 'storage_quota', quota: { used: 9, quota: 10, file: 3 }, lastError: 'full' });
+        await updateRetryCount(id, 2, 'offline');
+        expect(store.get(id)).toMatchObject({ retryCount: 2, reason: null, quota: null });
+    });
+
+    it('storeFailedUpload keeps the storage refusal of a recording (#744)', async () => {
+        const file = { name: 'r.webm', size: 10, type: 'audio/webm', arrayBuffer: async () => new ArrayBuffer(4) };
+        const id = await storeFailedUpload({ file, clientId: 'q2', reason: 'storage_quota', quota: { used: 1, quota: 2, file: 3 } });
+        expect(store.get(id)).toMatchObject({ reason: 'storage_quota', quota: { used: 1, quota: 2, file: 3 }, retryCount: 0 });
     });
 
     it('updateRetryCount resolves without writing when the id is absent', async () => {

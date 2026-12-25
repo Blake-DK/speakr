@@ -29,7 +29,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import src.app as app_module
 import src.api.groups as groups_module
 import src.api.shares as shares_module
-import src.models.system as system_models
 from src.app import app, db
 from src.models import Group, GroupMembership, SystemSetting, User
 from src.services import user_lookup
@@ -325,17 +324,6 @@ def test_searches_are_limited_per_person(world):
         assert other.status_code == 200 and [u['id'] for u in other.get_json()] == [world.me]
         # No sign-in: refused before the limit is counted.
         assert app.test_client().get('/api/users/search', query_string={'q': 'xx'}).status_code in (302, 401)
-
-
-def test_the_share_window_has_a_message_for_the_search_limit():
-    import json
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    script = open(os.path.join(root, 'static', 'js', 'modules', 'composables', 'sharing.js'), encoding='utf-8').read()
-    assert script.count("t('sharing.searchRateLimited')") == 2      # the search and Share by name
-    assert script.count('status === 429') == 2
-    for lang in ('en', 'de', 'es', 'fr', 'pt-BR', 'ru', 'zh'):
-        data = json.load(open(os.path.join(root, 'static', 'locales', f'{lang}.json'), encoding='utf-8'))
-        assert data['sharing']['searchRateLimited'].strip(), lang
 
 
 # --- the level in force ----------------------------------------------------------

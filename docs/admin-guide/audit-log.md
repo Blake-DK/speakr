@@ -30,14 +30,16 @@ A row has no link to the recording, the account or the group it names. The rows 
 | Event | Recorded when | Details |
 |---|---|---|
 | `auth.login.succeeded` | A sign-in with a password or through SSO succeeded | `method`, `remember` |
-| `auth.login.failed` | A sign-in was refused. One row per minute for each address and account. | `method`, and `reason`: `bad_password`, `unknown_account`, `no_local_password`, `locked`, `password_login_disabled`, `unverified_email` or `sso_error`. The address that was typed is not stored. |
+| `auth.login.failed` | A sign-in was refused. One row per minute for each address and account. | `method`, and `reason`: `bad_password`, `unknown_account`, `no_local_password`, `locked`, `password_login_disabled`, `unverified_email`, `sso_error`, the reasons of an [LDAP sign-in](ldap-setup.md) (`method` is `ldap`: `ldap_unavailable`, `ldap_ambiguous`, `ldap_no_id`, `ldap_registration_closed`, `ldap_group_not_allowed`, `ldap_account_refused`) or `sso_group_not_allowed` (the SSO identity is in none of `SSO_ALLOWED_GROUPS`; for an SSO access token, `method` is `sso_token`). The address that was typed is not stored. |
 | `auth.login.locked` | The limit of wrong passwords was reached and sign-in was locked | `minutes` |
 | `auth.logout` | A signed-in user signed out | |
 | `auth.registered` | An account was created through the registration page | |
 | `auth.password.changed` | A user changed the password of the own account | |
 | `auth.password.reset_requested` | A password reset was requested. One row per five minutes for each address and account. | |
 | `auth.password.reset` | A password was set through a reset link | |
+| `auth.sign_out_everywhere.changed` | A user turned **Sign out of all browsers when I sign out** on or off | `enabled` |
 | `auth.sso.linked`, `auth.sso.unlinked` | An account was linked to, or unlinked from, the SSO provider | |
+| `auth.ldap.linked` | An existing account was linked to an entry of the LDAP directory at a sign-in. Its local password and its API tokens were removed. | |
 | `token.created`, `token.changed`, `token.revoked` | An API token was created, renamed or narrowed, or revoked | `token_id`, `scopes`, `expires`, `sso_client_id` |
 | `token.first_used` | An API token was used for the first time | `token_id` |
 
@@ -51,8 +53,9 @@ For every later request with an API token, the id of the token is stored in `act
 | `recording.content.read` | The transcript, summary, notes, speakers or events of a recording were read through API v1. One row per 30 minutes for each token, recording and part. | `part` |
 | `recording.media.played` | The audio or video was requested for playback, or a speaker sample was played. One row per 30 minutes. | |
 | `recording.media.downloaded` | The audio or video was requested as a download. One row per 5 minutes. | |
-| `recording.downloaded` | The transcript, summary, notes, chat or calendar events were downloaded as a file | `part`, `format` |
+| `recording.downloaded` | Someone downloaded the transcript, summary, notes, chat, calendar events or an attachment (including through a public link) | `part`, `format` |
 | `recording.exported` | Existing recordings were written to the export folder | `count` |
+| `voice.identified` | An API client sent voice embeddings to `POST /api/v1/speakers/identify`. One row per request; the outcome is `failed` when the embeddings were refused with `voice_space_mismatch`. The embeddings and the matches are not recorded. | `token_id`, `count` |
 
 With `recording.viewed`, the transcript, the summary and the notes were delivered to the browser. Text copied or saved in the browser afterwards is not visible to the server and is not recorded.
 
@@ -64,11 +67,27 @@ With media on S3 storage, a request is answered with a redirect to the storage. 
 
 | Event | Recorded when | Details |
 |---|---|---|
-| `recording.edited` | The title, participants, notes, summary, transcript, translation, speakers, meeting date or retention exemption of a recording were changed | `fields`: the names of the changed fields |
+| `recording.edited` | The title, participants, notes, attachments, summary, transcript, translation, speakers, meeting date or retention exemption of a recording were changed | `fields`: the names of the changed fields |
 | `recording.deleted` | A recording was deleted | `reason`: `user`, `retention`, `account_deleted`, `ownerless`, `upload_canceled` or `merged` |
 | `recording.audio.deleted` | The audio of a recording was deleted and the text was kept | `reason`: `user` or `retention` |
 | `recording.reprocessed` | A new transcription, summary, title or translation was started | `kind` |
 | `recording.job.canceled` | A waiting or running job of a recording was canceled | `kind` |
+| `recording.trimmed` | A trim of the audio and the transcript of a recording was started | `start` and `end` (seconds of the audio before the trim), `removed_segments` |
+| `recording.merged` | Recordings were merged into a new recording | `count`: the number of source recordings |
+| `meeting_bot.created` | A meeting bot was sent to a meeting: by hand or from the user's calendar | `bot_id`, `platform`, `provider`, `origin` (`web` or `calendar`) |
+| `meeting_bot.joined` | A user joined the request for a bot that was already in the meeting: by hand or from the user's calendar | `bot_id`, `platform`, `provider`, `origin` (`web` or `calendar`) |
+| `meeting_bot.asked` | A user without the same calendar invitation asked for the recording of a bot that another user sent | `bot_id`, `platform`, `provider`, `origin` (`web` or `calendar`) |
+| `meeting_bot.accepted`, `meeting_bot.declined` | The request for the recording was accepted or declined. The affected user is the one who asked. | `bot_id`, `platform` |
+| `meeting_bot.withdrawn` | A user withdrew the request for the recording | `bot_id`, `platform` |
+| `meeting_bot.refused` | No bot was sent, because of a limit, the storage quota, the transcription budget or an error of the meeting-bot service. One row for each user, meeting and reason, although a connected calendar tries again every minute; for bots sent by hand, one row per hour. The outcome is `failed` for `provider_error` and `provider_one_bot`, and `denied` otherwise. The link, the title and the calendar details are not recorded. | `reason` (`limit_user`, `limit_instance`, `quota`, `budget`, `provider_error` or `provider_one_bot`), `origin`, `platform` |
+| `meeting_bot.released` | A user left a meeting whose bot stays for the other users who asked | `bot_id`, `platform` |
+| `meeting_bot.left` | A user made a meeting bot leave its meeting | `bot_id`, `platform` |
+| `meeting_bot.failed` | A meeting bot ended without a recording, recorded once for each user who asked for the bot, with the actor `system` | `bot_id`, `platform`, `reason` |
+| `calendar.connected` | A user connected a calendar for meeting bots | `provider` |
+| `calendar.disconnected` | A user disconnected the calendar, or it was removed when an SSO or LDAP identity was linked to the account for the first time (then with the actor `system`), or when an administrator withdrew the permission to record meetings with the bot | `provider`, `reason` (`user`, `account_linked` or `permission_withdrawn`) |
+| `calendar.reauth_required` | The provider no longer accepted the stored token; the user has to connect again. Recorded with the actor `system` | `provider` |
+| `calendar.settings_changed` | A user changed which meetings of the calendar get a bot | `mode` |
+| `calendar.series_paused` | The bots of a recurring meeting were not admitted three times in a row, so the series gets no bot until the user resumes it. Recorded with the actor `system` | `series_id`, `count` |
 
 A deletion by a retention rule is recorded with the actor `system`.
 
@@ -77,7 +96,7 @@ A deletion by a retention rule is recorded with the actor `system`.
 | Event | Recorded when | Details |
 |---|---|---|
 | `share.internal.created`, `share.internal.changed`, `share.internal.revoked` | A recording was shared with another account, the permissions of the share were changed, or the share was revoked | `share_id`, `can_edit`, `can_reshare`, the earlier values on a change, `cascade` for a share that was revoked together with another one |
-| `share.public.created`, `share.public.changed`, `share.public.revoked` | A public link was created, its options were changed, or it was revoked | `share_id`, `share_summary`, `share_notes`, `expires` |
+| `share.public.created`, `share.public.changed`, `share.public.revoked` | A public link was created, its options were changed, or it was revoked | `share_id`, `share_summary`, `share_notes`, `share_attachments`, `expires` |
 | `share.public.opened` | The page of a public link was opened. One row per 30 minutes for each link and visitor. | `share_id` |
 | `share.public.media.played` | The audio of a public link was requested. One row per 30 minutes for each link and visitor. | `share_id` |
 
@@ -93,9 +112,20 @@ Rows with `imported` in the details were copied from the table `share_audit_log`
 | `admin.user.changed` | An administrator changed an account | `fields`: the names of the changed fields |
 | `admin.user.password_set` | An administrator set the password of an account | `self` |
 | `admin.user.unlocked` | An administrator ended the sign-in lock of an account | |
-| `admin.user.role_changed` | The administrator role was given or taken away | `old`, `new` |
-| `admin.setting.changed` | A system setting was saved or cleared | `key`. For settings that hold a switch, a number or a fixed choice: `old` and `new`. For every other setting, only the key. A key that is not a setting of the application is stored as `other`. |
+| `admin.user.role_changed` | The administrator role was given or taken away | `old`, `new`, and `source`: `sso_groups` when the role was changed at an SSO sign-in through `SSO_ADMIN_GROUPS`, `ldap_groups` when it was changed at an LDAP sign-in through `LDAP_ADMIN_GROUPS` |
+| `admin.setting.changed` | A system setting was saved or cleared | `key`. For settings that hold a switch, a number or a fixed choice: `old` and `new`. For every other setting, only the key. A key that is not a setting of the application is stored as `other`. For a [user default](system-settings.md#user-defaults): `old`, `new` and `users_updated`, the number of existing accounts that got the new default. |
+| `admin.llm_model.created` | An administrator added a configured language model | `model`, the id of the model, and `fields`, the names of the fields that were set. Labels, API keys and field values are never stored. |
+| `admin.llm_model.changed` | An administrator changed a configured language model | `model` and `fields`, the names of the fields that changed. Labels, API keys and field values are never stored. |
+| `admin.llm_model.deleted` | An administrator deleted an unassigned language model | `model` |
+| `admin.llm_role.assigned` | A language model was assigned to the text, chat or translation role | `role`, `model`, and `old`, the previous model id when there was one |
+| `admin.llm_role.reverted` | A role was returned to its environment configuration | `role` and `old`, the model id it used before |
+| `admin.asr_model.created`, `admin.asr_model.changed`, `admin.asr_model.deleted`, `admin.asr_model.imported` | An entry of the "Transcription models" section was added, changed, deleted or imported from the environment | `model`: the id of the entry. For created and changed: `fields`, the names of the changed fields. The label, the credentials and the connector configuration are never stored. |
+| `admin.asr_default.changed` | The default transcription model was changed | `old`, `new`: the id of the previous and the new default. An empty value means the environment. |
 | `admin.retention.run` | Automatic deletion was started by hand | Counts |
+| `admin.job.retried` | An administrator retried a job of the [Jobs](jobs.md) tab, or a job of another account, or let a job skip the wait before its next attempt | `job_id`, `kind` (the job type), `action` (`retry` or `retry_now`); for a refused action `reason` |
+| `admin.job.canceled` | An administrator canceled a waiting or running job | `job_id`, `kind`, `result` (`removed` or `cancel_requested`); for a refused action `reason` |
+| `admin.job.deleted` | An administrator deleted an ended job | `job_id`, `kind`, `recording_deleted` (the recording of a failed new upload went with it); for a refused action `reason` |
+| `admin.jobs.cleared` | An administrator cleared the completed or failed jobs of a selection on the Jobs tab, or retried its failures | `status`, `count`, `filters` (the names of the filters in use), `action` (`clear` or `retry`), `temporary_only` |
 | `admin.inquire.processed` | An administrator started the processing of recordings for Ask Ambrose on the admin page. The recordings of all accounts are processed. | `processed`, `failed`, `total`, `force` |
 | `group.created`, `group.changed`, `group.deleted` | A group was created, changed or deleted | `fields` |
 | `group.member.added`, `group.member.role_changed`, `group.member.removed` | A member was added to a group, changed in role, or removed | `role`, `old_role` |
@@ -150,9 +180,10 @@ The client address is the address received by the application. Behind a reverse 
 The tab is shown to site administrators. Group administrators have no access to it.
 
 - **Table.** The newest events are listed first, in the order in which they were written. An event of a read or a sign-in is written up to a second after it happened, so two events of the same second can be listed in either order; the time of each event is exact. A row is opened with a click and then shows the details, the affected account, the owner of the recording and the user agent. A deleted account is shown as "Deleted user" with its id.
+- **Refresh.** With **Refresh**, the page on screen is read again with the same filters. Events queued in the server process that answers the request are written before the list is read, so the list is complete up to the moment of the request for that process.
 - **Filters.** From, To, User (a username or an id; events by that account and events that concern it), Events (a group of events), Recording ID, Result and Access by. Dates are days in the time zone of the browser.
 - **Paging.** The result is paged with **Older** and **Newer**, 50 rows at a time.
-- **Export.** With **Export CSV** and **Export JSONL**, the rows of the current filter are downloaded as a file, with the columns of the table unchanged. In the CSV file, a text cell that begins with `=`, `+`, `-` or `@` is preceded by an apostrophe, so that it is not read as a formula in a spreadsheet.
+- **Export.** With **Export CSV** and **Export JSONL**, the rows of the current filter are downloaded as a file, with the columns of the table unchanged. In the CSV file, a text cell that begins with `=`, `+`, `-` or `@` is preceded by an apostrophe, so that it is not read as a formula in a spreadsheet. An export is a snapshot: queued events of the serving process are written first, and the file ends at the highest matching event id at the start of the export. An event written during the download is in the next export.
 - **View activity.** With the button of this name in a row of the user list, the tab is opened with the User filter set to that account.
 
 Administrators have no page on which the content of a recording of another user is shown. The events of one recording are found with the Recording ID filter.
@@ -186,6 +217,8 @@ A copy kept on another host is the protection against a later change of the tabl
 ## Failures
 
 Events of reads and sign-ins are written by a background writer, about once per second, so that a page is never delayed by the log. Events of changes, shares and administrative actions are written in the same database transaction as the action: such a row exists exactly when the action took effect.
+
+Each worker process of the server has its own queue. Before the list or an export is read, only the queue of the process that answers the request is written. An event of a read or a sign-in queued in another worker process can therefore arrive up to about a second later, and is listed after a refresh.
 
 A batch that cannot be written is tried again after 1, 5, 15 and 60 seconds. After that, every event of the batch is written to the application log as one line that begins with `AUDIT-FALLBACK`, at the level `ERROR`, and an `audit.write_failed` row with the number of events is added with the next batch that is written. An event for which the queue of the writer is full is written to the application log in the same way. The line holds the same values as the row, including the client address when addresses are stored. These lines should be kept by the collector of the container log.
 

@@ -13,6 +13,7 @@ it, and replace the checksum (sha256sum <file>).
 
 import hashlib
 import os
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -49,10 +50,6 @@ DEPENDENCIES = {
             "https://cdn.jsdelivr.net/npm/easymde@2.21.0/dist/easymde.min.js",
             "2c06bddfd0c89176db08ccf9d42e2beaa9b4f1a4ff8fb2ec0bf1bed25ce08e05",
         ),
-        "axios.min.js": (
-            "https://cdn.jsdelivr.net/npm/axios@1.20.0/dist/axios.min.js",
-            "7c433c881c3b0903317193a0dd5af714ce0f65cf77d5c7f067f18b96f0e8e2c7",
-        ),
         "chart.umd.min.js": (
             "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js",
             "d2af8974e95271638772e9e9524db5b9a6f58d6ec2d5d781400447b4a31c681e",
@@ -76,33 +73,17 @@ VUE_PRODUCTION = (
 
 # Font Awesome webfonts: file name -> (URL, SHA-256)
 FONTAWESOME_FONTS = {
-    "fa-brands-400.ttf": (
-        "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-brands-400.ttf",
-        "9e122861bc5f7d6190d580b22acc5b1c3f8cdba9f495593cccd3b47d2cbfa2fd",
-    ),
     "fa-brands-400.woff2": (
         "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-brands-400.woff2",
         "29bc44694c394921d1f00271128a2e4cd8293516216e24eac07a73fa821fc1f5",
-    ),
-    "fa-regular-400.ttf": (
-        "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-regular-400.ttf",
-        "709034805d10429d24862ad685d561808328329debdbca4f70487b508320a3ff",
     ),
     "fa-regular-400.woff2": (
         "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-regular-400.woff2",
         "fa79fc4f2559112ff3dd27cf5be216d9b5f88066ceef728264f5a3a1a195fc1e",
     ),
-    "fa-solid-900.ttf": (
-        "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-solid-900.ttf",
-        "1782156bfa2054db429277b42f143298a1ce03437c05e2779ca7875112b19d3c",
-    ),
     "fa-solid-900.woff2": (
         "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-solid-900.woff2",
         "1b099f88c06ed0869872561c157f0ec9cbe133a0939d9ece4ee1e1f54bd4683d",
-    ),
-    "fa-v4compatibility.ttf": (
-        "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-v4compatibility.ttf",
-        "fde941c0964fab984f6af0697b3fec92e7df384eec9941babfd3e4cbbd6211c2",
     ),
     "fa-v4compatibility.woff2": (
         "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-v4compatibility.woff2",
@@ -136,6 +117,49 @@ SOURCE_SERIF_FONTS = {
 }
 
 
+# License files of the libraries above: file name -> (URL, SHA-256). Each is the
+# file of the same release as the library, and it is placed in
+# static/vendor/licenses/, so the license text is distributed with the files.
+# When the version of a library changes, the version in its URL here changes
+# with it (tests/test_third_party_notices_contract.py compares them).
+# Source Serif 4 has its license beside the font files (OFL.txt above).
+VENDOR_LICENSES = {
+    "vue.LICENSE": (
+        "https://cdn.jsdelivr.net/npm/vue@3.5.43/LICENSE",
+        "1bb85cc9b13b81ef41c81c51866172fc345e0503c86726a6755b796590b70175",
+    ),
+    "marked.LICENSE": (
+        "https://cdn.jsdelivr.net/npm/marked@15.0.12/LICENSE.md",
+        "8e3a3f82f59a60958f56ca08f445647c32a4733dc7ca6c2c46f6eb898471ab9c",
+    ),
+    "easymde.LICENSE": (
+        "https://cdn.jsdelivr.net/npm/easymde@2.21.0/LICENSE",
+        "98eee44a1cdad5ad0bb0ea976791ab57b5eef7ac4cafeb162f30e3808564a564",
+    ),
+    "chart.js.LICENSE": (
+        "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/LICENSE.md",
+        "5a0877ad6d818529be4f33009d0942cdf7e2ed7656156f4aba7308459a546030",
+    ),
+    "dompurify.LICENSE": (
+        "https://cdn.jsdelivr.net/npm/dompurify@3.1.7/LICENSE",
+        "7de658e2401fe36e2a3965a5a11a560d2fffe768194849718a4b58c75bf84bda",
+    ),
+    "swagger-ui-dist.LICENSE": (
+        "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/LICENSE",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    ),
+    "swagger-ui-dist.NOTICE": (
+        "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/NOTICE",
+        "0d20d1adef18aee3f40dd258172155521ce702ac445cb5f7b7d60ed32dad2fb2",
+    ),
+    # Font Awesome Free: icons CC BY 4.0, fonts SIL OFL 1.1, code MIT
+    "font-awesome.LICENSE": (
+        "https://raw.githubusercontent.com/FortAwesome/Font-Awesome/6.0.0/LICENSE.txt",
+        "e779748dfe75e84f974df3c7bc07f842011a100159158b0f1f49b2f2a5a515cb",
+    ),
+}
+
+
 def download_file(url, sha256, filepath):
     """Download url to filepath; raise when it fails or the checksum differs."""
     print(f"Downloading {url} to {filepath}")
@@ -147,6 +171,13 @@ def download_file(url, sha256, filepath):
     filepath.parent.mkdir(parents=True, exist_ok=True)
     filepath.write_bytes(data)
     print(f"  ✓ Downloaded and verified {filepath.name}")
+
+
+def local_font_urls(css):
+    """The Font Awesome CSS with the fonts of static/vendor/ and without the
+    .ttf fallbacks, which are not downloaded."""
+    css = re.sub(r',\s*url\([^)]*\.ttf\)\s*format\("truetype"\)', '', css)
+    return re.sub(r'url\([^)]*/webfonts/', 'url(../fonts/webfonts/', css)
 
 
 def main():
@@ -179,6 +210,11 @@ def main():
         print("\nSource Serif 4 (Focus theme):")
         for filename, (url, sha256) in SOURCE_SERIF_FONTS.items():
             download_file(url, sha256, VENDOR_DIR / "fonts" / "source-serif-4" / filename)
+
+        # License files of the libraries
+        print("\nLicense files:")
+        for filename, (url, sha256) in VENDOR_LICENSES.items():
+            download_file(url, sha256, VENDOR_DIR / "licenses" / filename)
     except Exception as e:
         print(f"  ✗ {e}", file=sys.stderr)
         sys.exit(1)
@@ -190,20 +226,7 @@ def main():
         with open(fa_css_path, 'r') as f:
             content = f.read()
 
-        # Replace CDN URLs with local paths - handle both relative and absolute URLs
-        content = content.replace(
-            "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/",
-            "../fonts/webfonts/"
-        )
-        # Also replace any relative URLs that might be in the minified CSS
-        content = content.replace(
-            "../webfonts/",
-            "../fonts/webfonts/"
-        )
-        content = content.replace(
-            "./webfonts/",
-            "../fonts/webfonts/"
-        )
+        content = local_font_urls(content)
 
         with open(fa_css_path, 'w') as f:
             f.write(content)

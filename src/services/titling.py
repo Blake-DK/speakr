@@ -18,8 +18,7 @@ import os
 
 from flask import current_app
 
-from src.database import db
-from src.models import Folder, SystemSetting
+from src.models import SystemSetting
 
 
 def resolve_naming_template(recording):
@@ -32,10 +31,10 @@ def resolve_naming_template(recording):
     for tag in tags or []:
         if tag.naming_template_id and tag.naming_template:
             return tag.naming_template, 'tag'
-    if recording.folder_id:
-        folder = db.session.get(Folder, recording.folder_id)
-        if folder and folder.naming_template_id and folder.naming_template:
-            return folder.naming_template, 'folder'
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
+    if folder and folder.naming_template_id and folder.naming_template:
+        return folder.naming_template, 'folder'
     owner = recording.owner
     if owner and owner.default_naming_template_id and owner.default_naming_template:
         return owner.default_naming_template, 'user'
@@ -55,9 +54,10 @@ def compute_title(recording, *, raise_budget_errors=False):
     interactive endpoint shows the reason); background callers skip the AI
     title instead.
     """
-    # Read through the processing module so tests and callers that patch
-    # processing.client / processing._generate_ai_title affect this step too.
+    # The AI-title call goes through the processing module so tests and
+    # callers that patch processing._generate_ai_title affect this step too.
     from src.tasks import processing
+    from src.services import llm_config
     from src.services.llm import TokenBudgetExceeded
 
     template, source = resolve_naming_template(recording)
@@ -68,7 +68,7 @@ def compute_title(recording, *, raise_budget_errors=False):
     ai_title = None
     if template is not None and not template.needs_ai_title():
         current_app.logger.info(f"Naming template needs no AI title for recording {recording.id}")
-    elif processing.client is None:
+    elif not llm_config.is_configured('text'):
         current_app.logger.warning(f"Skipping AI title for {recording.id}: LLM client not configured.")
     elif not recording.transcription or len(recording.transcription.strip()) < 10:
         current_app.logger.warning(f"Transcription for recording {recording.id} is too short for an AI title.")
