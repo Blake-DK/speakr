@@ -82,6 +82,27 @@ def test_the_rule(world, off):
     assert not admin_owner.acts_as_owner(plain, 12345)
 
 
+
+def test_a_job_an_administrator_asked_for_runs_and_is_saved(people, monkeypatch):
+    """The worker knows only the id of who asked, and asks for the access again before and after."""
+    from src.models import ProcessingJob
+    from src.services.job_actions import may_run, may_save
+    recording = db.session.get(Recording, people['loose'])
+
+    def allowed(who, kind='reprocess_summary'):
+        job = ProcessingJob(user_id=people[who], recording_id=recording.id, job_type=kind)
+        return may_run(job, recording), may_save(job)
+    for kind in ('reprocess_summary', 'reprocess_transcription', 'translate_transcription'):
+        assert allowed('admin', kind) == (True, True)
+        assert allowed('owner', kind) == (True, True)
+        assert allowed('recipient', kind) == allowed('stranger', kind) == (False, False)
+    _user(people['admin']).is_admin = False
+    assert allowed('admin') == (False, False)
+    _user(people['admin']).is_admin = True
+    monkeypatch.setenv(admin_owner.SETTING, 'false')
+    assert allowed('admin') == (False, False)
+
+
 def test_every_effect_of_speakrs_table_is_decided_here():
     """An effect a new Speakr release adds is refused to an administrator until it is put in one of the two lists."""
     assert admin_owner.OWNERS_EFFECTS | admin_owner.OWNERS_ALONE == set(recording_access.EFFECTS)
