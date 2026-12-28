@@ -106,6 +106,23 @@ a comma-separated list of `id` or `id|Human label` entries, e.g.
 WHISPER_MODELS=OpenVINO/whisper-large-v3-fp16-ov|Large v3 (fp16),OpenVINO/whisper-large-v3-int8-ov|Large v3 (int8)
 ```
 
+### Freeing the GPU when idle
+
+By default the model stays loaded and keeps its GPU memory. Set
+**`WHISPER_IDLE_UNLOAD_SECONDS`** to drop it after that many seconds without a
+transcription, so other programs can use the card:
+
+```
+WHISPER_IDLE_UNLOAD_SECONDS=300
+```
+
+The next transcription loads the same model again first. On a B580 with
+`large-v3` fp16 that freed about 3 GB and added 3 to 5 seconds. A running
+transcription is never interrupted, and `GET /status` keeps reporting
+`ready: true` with the chosen model while it is unloaded. If something else has
+filled the card by then, transcribing still works but can be several times
+slower. Arc only; `0` (the default) turns it off.
+
 ## NVIDIA (`whisper-cuda`)
 
 **Host prerequisites:**
