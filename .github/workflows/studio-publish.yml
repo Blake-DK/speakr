@@ -188,6 +188,9 @@ jobs:
       - name: Test the OpenAI-compatible route (no GPU, a fake engine)
         run: docker run --rm -v "$PWD/whisper":/w:ro -w /w speakr-whisper-arc:ci python3 tests/test_openai_compat.py
 
+      - name: Test the idle unload
+        run: docker run --rm -v "$PWD/whisper":/w:ro -w /w speakr-whisper-arc:ci python3 tests/test_idle_unload.py
+
       - name: Log in to GHCR
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
